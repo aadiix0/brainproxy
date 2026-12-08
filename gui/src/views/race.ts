@@ -76,9 +76,9 @@ export function parseRaceCount(text: string, raw: string, http2 = false): number
  * timeout, Verify TLS, Don't record), plus --race.
  */
 export function raceArgs(target: string, n: number, options?: Partial<ReplayOptions>): string[] {
-  // A race goes over TCP: the tab's HTTP/3 option doesn't apply (send refuses --http3 with --race),
-  // and "as typed", which the tab shows off while HTTP/3 is on, stays off.
-  const tcp = { ...options, http3: false, verbatim: sendsAsTyped(options) };
+  // A race goes over TCP and does not follow redirects or stream SSEs: `send` refuses --http3,
+  // --follow-redirects, --redirect-cookies, --stream-wait, and --max-events with --race.
+  const tcp = { ...options, http3: false, verbatim: sendsAsTyped(options), followRedirects: "never" as const, redirectCookies: false, streamWait: "", maxEvents: "" };
   return ["send", `--target=${target}`, `--race=${n}`, ...optionArgs(tcp, "http"), "-"];
 }
 
@@ -140,9 +140,10 @@ export function shapeLabel(r: RaceItem): string {
 }
 
 export function raceRows(r: RaceResult): RaceRow[] {
-  const at = baselineOf(r.results);
-  const base = at == null ? "" : shapeOf(r.results[at]);
-  return r.results.map((item, idx) =>
+  const results = r.results ?? [];
+  const at = baselineOf(results);
+  const base = at == null ? "" : shapeOf(results[at]);
+  return results.map((item, idx) =>
     isRaceError(item)
       ? { idx, id: item.id ?? null, status: null, length: null, duration_ms: null, error: item.error, differs: shapeOf(item) !== base }
       : { idx, id: item.id, status: item.status, length: item.length, duration_ms: item.duration_ms, error: null, differs: shapeOf(item) !== base },
@@ -164,6 +165,7 @@ export interface RaceSummary {
 }
 
 export function raceSummary(r: RaceResult): RaceSummary {
+  const results = r.results ?? [];
   const rows = raceRows(r);
   const times = rows.flatMap((x) => (x.duration_ms == null ? [] : [x.duration_ms]));
   const fastest = times.length ? Math.min(...times) : null;
@@ -175,15 +177,16 @@ export function raceSummary(r: RaceResult): RaceSummary {
     fastest,
     slowest,
     differing: rows.filter((x) => x.differs).length,
-    distinct: new Set(r.results.map(shapeOf)).size,
-    baseline: baselineOf(r.results),
+    distinct: new Set(results.map(shapeOf)).size,
+    baseline: baselineOf(results),
   };
 }
 
 /** A note when a single-packet race couldn't put every final frame in the one packet. */
 export function syncNote(r: RaceResult): string | null {
-  if (r.sync !== "single-packet" || r.synced == null || r.synced >= (r.total ?? r.results.length)) return null;
-  return `${r.synced} of ${r.total ?? r.results.length} final frames went in the single packet; the rest were sent separately`;
+  const total = r.total ?? (r.results ?? []).length;
+  if (r.sync !== "single-packet" || r.synced == null || r.synced >= total) return null;
+  return `${r.synced} of ${total} final frames went in the single packet; the rest were sent separately`;
 }
 
 /** Whether a row has a recorded response to open with `history show` (a failure has only its error). */
@@ -229,7 +232,7 @@ export function parseGroupRaceCount(text: string, raw: string[], http2 = false):
 
 /** One tab's results, so comparisons and response selection stay within that request. */
 export function raceResultForRequest(result: RaceResult, request: number): RaceResult {
-  const results = result.results.filter((r) => (r.request ?? 0) === request);
+  const results = (result.results ?? []).filter((r) => (r.request ?? 0) === request);
   const distinct: Record<string, number> = {};
   for (const item of results) {
     const key = isRaceError(item) ? `error: ${item.kind}` : `${item.status ?? 0} ${item.length ?? 0}B`;

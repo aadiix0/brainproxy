@@ -194,8 +194,8 @@ export function rulesSummary(rules: readonly Pick<SuppressionRule, "findings">[]
 }
 
 /** Alert refs to their names, from the findings loaded, for the rules dialog. */
-export function alertNames(items: readonly Pick<FindingItem, "alert_ref" | "name">[]): Map<string, string> {
+export function alertNames(items: readonly Pick<FindingItem, "alert_ref" | "name">[] | null | undefined): Map<string, string> {
   const names = new Map<string, string>();
-  for (const f of items) if (!names.has(f.alert_ref)) names.set(f.alert_ref, f.name);
+  for (const f of items ?? []) if (!names.has(f.alert_ref)) names.set(f.alert_ref, f.name);
   return names;
 }

@@ -53,15 +53,15 @@ export function inView(f: FindingItem, v: ListView): boolean {
 }
 
 /** The findings per risk that the list would show with that risk's toggle on: the chips' counts. */
-export function riskCounts(items: FindingItem[], v: ListView): Record<string, number> {
+export function riskCounts(items: FindingItem[] | null | undefined, v: ListView): Record<string, number> {
   const c: Record<string, number> = {};
-  for (const f of items) if (inView(f, v)) c[f.risk] = (c[f.risk] ?? 0) + 1;
+  for (const f of items ?? []) if (inView(f, v)) c[f.risk] = (c[f.risk] ?? 0) + 1;
   return c;
 }
 
 /** The hosts findings were raised on, sorted, for the host filter. */
-export function hostsOf(items: FindingItem[]): string[] {
-  return [...new Set(items.map((f) => f.host))].filter(Boolean).sort();
+export function hostsOf(items: FindingItem[] | null | undefined): string[] {
+  return [...new Set((items ?? []).map((f) => f.host))].filter(Boolean).sort();
 }
 
 /** Findings marked per command: one call is all or nothing, and a few hundred ids keep it short. */
@@ -218,8 +218,8 @@ export function narrativeCredit(n: Narrative): string {
 }
 
 /** An agent trail in a line, or "" when no agent was involved. */
-export function trailLine(t: Trail): string {
-  if (!t.agent_involved) return "";
+export function trailLine(t: Trail | null | undefined): string {
+  if (!t?.agent_involved) return "";
   const sent = `An agent sent ${t.requests_total} request${t.requests_total === 1 ? "" : "s"} for this finding`;
   return t.reviewed_by ? `${sent}; a person looked at it after (${t.reviewed_by}).` : `${sent}; no person has looked at it since.`;
 }

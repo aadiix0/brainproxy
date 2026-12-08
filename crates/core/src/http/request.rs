@@ -286,6 +286,17 @@ pub fn origin_form(after_scheme: &str) -> String {
     }
 }
 
+/// Resolves a `Location` redirect target against the request URL.
+pub fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String> {
+    let parsed = url::Url::parse(base_url)
+        .and_then(|u| u.join(location.trim()))
+        .map_err(|e| Error::Protocol(format!("bad redirect Location {location:?}: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(Error::Protocol(format!("unsupported redirect scheme {:?}", parsed.scheme())));
+    }
+    Ok(parsed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +370,16 @@ mod tests {
     fn build_without_scheme_says_how_to_fix() {
         let e = RawRequest::build("GET", "10.0.0.5:8100", &[], b"").unwrap_err().to_string();
         assert!(e.contains("add the scheme: http://10.0.0.5:8100"), "{e}");
+    }
+
+    #[test]
+    fn resolves_redirect_locations_and_rejects_non_http() {
+        assert_eq!(resolve_redirect_url("https://a.test/dir/page?x=1", "/next").unwrap(), "https://a.test/next");
+        assert_eq!(resolve_redirect_url("https://a.test/dir/page", "sub?y=2").unwrap(), "https://a.test/dir/sub?y=2");
+        assert_eq!(
+            resolve_redirect_url("https://a.test/dir", "http://b.test:8080/done").unwrap(),
+            "http://b.test:8080/done"
+        );
+        assert!(resolve_redirect_url("https://a.test/dir", "javascript:alert(1)").is_err());
     }
 }

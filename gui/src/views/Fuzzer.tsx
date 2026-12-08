@@ -50,8 +50,8 @@ interface Wordlist {
 // The built-in lists never change while the app runs; load them once.
 let wordlistsCache: Promise<Wordlist[]> | null = null;
 const loadWordlists = () =>
-  (wordlistsCache ??= run<{ lists: Wordlist[] }>(["wordlists", "list"]).then(
-    (d) => d.lists,
+  (wordlistsCache ??= run<{ lists?: Wordlist[] }>(["wordlists", "list"]).then(
+    (d) => d.lists ?? [],
     (e) => {
       wordlistsCache = null;
       throw e;
@@ -635,16 +635,17 @@ function control(id: number, what: "pause" | "resume" | "stop", toast: (m: strin
 
 /** `fuzz results` rows: payloads and grep are JSON text in the cells. */
 function toResults(t: Table): Result[] {
-  const col = Object.fromEntries(t.columns.map((c, i) => [c, i]));
+  const col = Object.fromEntries((t.columns ?? []).map((c, i) => [c, i]));
   const list = (v: unknown) => {
     if (typeof v !== "string") return "";
     try {
-      return (JSON.parse(v) as string[]).join(" | ");
+      const parsed = JSON.parse(v);
+      return Array.isArray(parsed) ? parsed.join(" | ") : String(parsed ?? "");
     } catch {
       return v; // cut at the CLI's cell limit
     }
   };
-  return t.rows.map((r) => ({
+  return (t.rows ?? []).map((r) => ({
     idx: r[col.idx] as number,
     position: r[col.position] as number | null,
     payloads: list(r[col.payloads]),
@@ -686,7 +687,7 @@ function RunResults({ id, active }: { id: number; active: boolean }) {
       try {
         const s = await run<Summary>(["fuzz", "status", String(id), "--top", "1000"]);
         setSummary(s);
-        const done = !LIVE.has(s.run.state);
+        const done = !LIVE.has(s?.run?.state ?? "");
         let after = done ? -1 : lastIdx.current;
         const got: Result[] = [];
         for (;;) {
@@ -730,7 +731,7 @@ function RunResults({ id, active }: { id: number; active: boolean }) {
     };
   }, [historyId, app.toast]);
 
-  const outliers = useMemo(() => new Set(summary?.outliers.items.map((o) => o.idx)), [summary]);
+  const outliers = useMemo(() => new Set((summary?.outliers?.items ?? []).map((o) => o.idx)), [summary]);
   const shown = useMemo(() => {
     const t = filter.text.toLowerCase();
     return rows.filter(
@@ -783,7 +784,7 @@ function RunResults({ id, active }: { id: number; active: boolean }) {
     [summary?.run.mode, outliers],
   );
 
-  const toRepeater = (h: HistoryEntry) => app.sendToRepeater({ raw: bodyText(h.request), binary: isBinary(h.request), target: originOf(h.url), title: `fuzz ${id}` });
+  const toRepeater = (h: HistoryEntry) => app.sendToRepeater({ raw: bodyText(h.request), binary: isBinary(h.request), target: originOf(h.url), title: `fuzz ${id}`, origin: { view: "fuzzer", label: `Fuzzer #${id}` } });
   const withEntry = (r: Result, f: (h: HistoryEntry) => void) =>
     r.history_id == null
       ? app.toast("This result is not in history (see the run's History setting)", "error")
@@ -834,7 +835,7 @@ function RunResults({ id, active }: { id: number; active: boolean }) {
           <input type="checkbox" checked={filter.hideErrors} onChange={(e) => setFilter({ ...filter, hideErrors: e.target.checked })} /> Hide errors
         </label>
         <span className="grow" />
-        <span className="muted small" title={summary?.outliers.rule}>
+        <span className="muted small" title={summary?.outliers?.rule}>
           {b ? `Baseline ${b.status ?? "—"} · ${b.words} words · ${b.count}× · ${summary!.distinct_shapes} shapes` : ""}
         </span>
       </div>
@@ -876,8 +877,8 @@ function Runs({ active, current, onOpen }: { active: boolean; current: number | 
   const [list, refresh] = usePoll<Table>(() => run(["fuzz", "list", "--limit", "200"]), 2000, active);
   const rows = useMemo(() => {
     if (!list) return [];
-    const col = Object.fromEntries(list.columns.map((c, i) => [c, i]));
-    return list.rows.map((r) => Object.fromEntries(Object.keys(col).map((k) => [k, r[col[k]]])) as unknown as RunInfo);
+    const col = Object.fromEntries((list.columns ?? []).map((c, i) => [c, i]));
+    return (list.rows ?? []).map((r) => Object.fromEntries(Object.keys(col).map((k) => [k, r[col[k]]])) as unknown as RunInfo);
   }, [list]);
   const picked = rows.find((r) => r.id === selected);
   const can = runControls(picked?.state);
@@ -931,14 +932,14 @@ function BuiltinPicker(p: { lists: Wordlist[]; value: string; onChange: (name: s
   const app = useApp();
   const w = p.lists.find((l) => l.name === p.value);
   const edit = () =>
-    run<{ entries: string[] }>(["wordlists", "show", p.value])
-      .then((d) => p.onEdit(d.entries.join("\n")))
+    run<{ entries?: string[] }>(["wordlists", "show", p.value])
+      .then((d) => p.onEdit((d.entries ?? []).join("\n")))
       .catch((e) => app.toast(e.message, "error"));
   return (
     <div className="fz-builtin">
       <div className="row gap">
         <select className="input grow" value={p.value} onChange={(e) => p.onChange(e.target.value)}>
-          {p.lists.map((l) => (
+          {(p.lists ?? []).map((l) => (
             <option key={l.name} value={l.name}>
               {l.name} ({l.count.toLocaleString()})
             </option>
@@ -954,7 +955,7 @@ function BuiltinPicker(p: { lists: Wordlist[]; value: string; onChange: (name: s
           {w.caution && <p className="fz-caution small">⚠ {w.caution}</p>}
           <p className="muted small">
             From{" "}
-            {w.sources
+            {(w.sources ?? [])
               .map((s) => `${s.repo.replace("https://github.com/", "")} (${s.license})`)
               .filter((v, i, a) => a.indexOf(v) === i)
               .join(", ")}

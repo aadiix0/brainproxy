@@ -59,7 +59,7 @@ export function EventStreams({ active }: { active: boolean }) {
   const selectedRef = useRef<number | null>(null);
   selectedRef.current = selected;
   const { menu, open, close } = useMenu();
-  const stream = streams?.items.find((s) => s.id === selected) ?? null;
+  const stream = streams?.items?.find((s) => s.id === selected) ?? null;
 
   useEffect(() => {
     setEvents([]);
@@ -72,10 +72,11 @@ export function EventStreams({ active }: { active: boolean }) {
     async () => {
       const id = selectedRef.current;
       if (id == null) return;
-      const d = await run<{ items: SseEvent[] }>(["sse", "events", String(id), "--after", String(lastId.current), "--limit", "2000", "--max-body", String(PREVIEW + 1)]);
-      if (id !== selectedRef.current || !d.items.length) return;
-      lastId.current = d.items[d.items.length - 1].id!;
-      setEvents((shown) => appendEvents(shown, d.items));
+      const d = await run<{ items?: SseEvent[] }>(["sse", "events", String(id), "--after", String(lastId.current), "--limit", "2000", "--max-body", String(PREVIEW + 1)]);
+      const items = d.items ?? [];
+      if (id !== selectedRef.current || !items.length) return;
+      lastId.current = items[items.length - 1].id!;
+      setEvents((shown) => appendEvents(shown, items));
     },
     1000,
     active && selected != null,
@@ -99,7 +100,7 @@ export function EventStreams({ active }: { active: boolean }) {
         action: () => {
           if (s.history_id == null) return app.toast(`Stream #${s.id} has no recorded request`, "error");
           historyRequest(s.history_id)
-            .then((h) => app.sendToRepeater({ raw: h.raw, binary: h.binary, target: originOf(s.url), title: `SSE ${pathOf(s.url).slice(0, 20)}` }))
+            .then((h) => app.sendToRepeater({ raw: h.raw, binary: h.binary, target: originOf(s.url), title: `SSE ${pathOf(s.url).slice(0, 20)}`, origin: { view: "sse", label: `SSE #${s.id}` } }))
             .catch((e) => app.toast(e.message, "error"));
         },
       },

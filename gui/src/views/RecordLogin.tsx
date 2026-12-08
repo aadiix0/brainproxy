@@ -60,7 +60,7 @@ export function RecordLogin(p: { onDone: (name: string) => void; onCancel: () =>
 
   useEffect(() => {
     loadSuggestions()
-      .then((h) => setSite((s) => s || h.origins[0] || ""))
+      .then((h) => setSite((s) => s || h.origins?.[0] || ""))
       .catch(() => {});
   }, []);
 
@@ -227,10 +227,10 @@ export function RecordLogin(p: { onDone: (name: string) => void; onCancel: () =>
                 </dd>
               </>
             )}
-            {pr.headers.length > 0 && (
+            {(pr.headers ?? []).length > 0 && (
               <>
                 <dt>Headers</dt>
-                <dd className="mono">{pr.headers.map(([k]) => k).join(", ")}</dd>
+                <dd className="mono">{(pr.headers ?? []).map(([k]) => k).join(", ")}</dd>
               </>
             )}
             {pr.totp && (
@@ -239,26 +239,26 @@ export function RecordLogin(p: { onDone: (name: string) => void; onCancel: () =>
                 <dd>made from the TOTP secret at each login</dd>
               </>
             )}
-            {proposal.passkeys.length > 0 && (
+            {(proposal.passkeys ?? []).length > 0 && (
               <>
                 <dt>Passkey</dt>
-                <dd>{proposal.passkeys.map(passkeyLine).join("; ")}</dd>
+                <dd>{(proposal.passkeys ?? []).map(passkeyLine).join("; ")}</dd>
               </>
             )}
           </dl>
-          {proposal.steps.length > 0 && (
+          {(proposal.steps ?? []).length > 0 && (
             <>
               <label className="label">Steps replayed in the browser</label>
               <ol className="small mono">
-                {proposal.steps.map((s, i) => (
+                {(proposal.steps ?? []).map((s, i) => (
                   <li key={i}>{s}</li>
                 ))}
               </ol>
             </>
           )}
-          {proposal.warnings.length > 0 && (
+          {(proposal.warnings ?? []).length > 0 && (
             <div className="wiz-warn">
-              {proposal.warnings.map((w) => (
+              {(proposal.warnings ?? []).map((w) => (
                 <p key={w}>{w}</p>
               ))}
             </div>
@@ -266,7 +266,7 @@ export function RecordLogin(p: { onDone: (name: string) => void; onCancel: () =>
           <details>
             <summary className="muted small">What was found in {proposal.recorded} recorded requests</summary>
             <ul className="small">
-              {proposal.found.map((f) => (
+              {(proposal.found ?? []).map((f) => (
                 <li key={f}>{f}</li>
               ))}
             </ul>

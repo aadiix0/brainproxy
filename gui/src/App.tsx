@@ -13,11 +13,13 @@ import { DashboardView } from "./views/Dashboard";
 import { ENGAGEMENT_CHANGED, TargetView } from "./views/Target";
 import { ScannerView } from "./views/Scanner";
 import { AccessView } from "./views/Access";
+import { SequencerView } from "./views/SequencerView";
 import { PROXY_PORTS, proxyListen, savedProxyPort, startPorts, startProxy, stopOwned, stopProxy } from "./views/proxyPort";
 import { hostOf, isWildcard } from "./views/proxyMode";
 import { narrowedNotice, SHOW_SCOPE, type RecordingChange, reroutedNotice } from "./views/recording";
 import { Logo } from "./ui/Logo";
 import { Icon } from "./ui/Icons";
+import { WindowControls } from "./ui/WindowControls.tsx";
 import { SideBrand } from "./ui/Brand";
 import { Boundary } from "./ui/Boundary";
 import { Menu, useMenu } from "./ui/Menu";
@@ -165,7 +167,7 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
 
   const [browsers, setBrowsers] = useState<{ id: string; name: string; kind: string }[]>([]);
   useEffect(() => {
-    run<{ browsers: { id: string; name: string; kind: string }[] }>(["browser", "list"]).then((d) => setBrowsers(d.browsers), () => {});
+    run<{ browsers?: { id: string; name: string; kind: string }[] }>(["browser", "list"]).then((d) => setBrowsers(d.browsers ?? []), () => {});
   }, []);
   const browserMenu = useMenu();
 
@@ -386,10 +388,10 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
 
   return (
     <div className={`app ${collapsed ? "nav-collapsed" : ""}`}>
-      <header className="top">
+      <header className="top" data-tauri-drag-region>
         <div className="top-left">
           <div className="brand" onClick={() => leave()} title="Switch project">
-            <Logo size={22} />
+            <Logo size={20} />
             <span className="brand-name">brainproxy</span>
           </div>
           <span className="project" title={app.project}>
@@ -406,14 +408,15 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
                 no engagement scope
               </span>
             ) : (
-              scope.map((s) => (
-                <span key={s} className="chip" title="Engagement scope (write-once)">
+              scope.map((s, i) => (
+                <span key={`${s}-${i}`} className="chip" title="Engagement scope (write-once)">
                   {s}
                 </span>
               ))
             )}
           </div>
         </div>
+        <div className="top-spacer" data-tauri-drag-region />
         <div className="top-right">
           {narrowed && (
             <button
@@ -474,6 +477,7 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
           <button className="icon-btn" onClick={toggleTheme} title="Toggle light/dark">
             <Icon name="theme" />
           </button>
+          <WindowControls />
         </div>
       </header>
       <div className="body">
@@ -542,6 +546,9 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         </div>
         <div hidden={app.tab !== "comparer"} className="view-slot">
           <Boundary><ComparerView /></Boundary>
+        </div>
+        <div hidden={app.tab !== "sequencer"} className="view-slot">
+          <Boundary><SequencerView /></Boundary>
         </div>
         <div hidden={app.tab !== "settings"} className="view-slot">
           <Boundary><SettingsView /></Boundary>

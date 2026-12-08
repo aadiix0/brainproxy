@@ -185,8 +185,9 @@ export function stepLine(s: { target: string; request: string }): string {
 
 /** The editor's steps and extractors for a macro as it is. */
 export function macroEditor(m: MacroDetail): { steps: EditorStep[]; extract: EditorExtract[] } {
-  const steps: EditorStep[] = m.steps.map((s, i) => ({ key: `step${i + 1}`, kind: "kept", n: i + 1, line: stepLine(s) }));
-  const extract = m.steps.flatMap((s, i) => s.extract.map((x) => ({ key: `step${i + 1}`, var: x.var, from: x.from, expr: x.expr })));
+  const stepsList = m?.steps ?? [];
+  const steps: EditorStep[] = stepsList.map((s, i) => ({ key: `step${i + 1}`, kind: "kept", n: i + 1, line: stepLine(s) }));
+  const extract = stepsList.flatMap((s, i) => (s.extract ?? []).map((x) => ({ key: `step${i + 1}`, var: x.var, from: x.from, expr: x.expr })));
   return { steps, extract };
 }
 

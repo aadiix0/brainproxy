@@ -418,15 +418,16 @@ export const refusedForGood = (q: SearchQuery) => q.kind === "filter" || q.regex
  * covers ids up to its last row only, so the next page starts there. Every match is kept,
  * however many: the search runs to the newest row.
  */
-export function mergePage(s: ContentSearch, items: { id: number }[], upTo: number): ContentSearch {
+export function mergePage(s: ContentSearch, items: { id: number }[] | null | undefined, upTo: number): ContentSearch {
   const matches = new Set(s.matches);
   let cursor = s.cursor;
-  for (const i of items) {
+  const list = items ?? [];
+  for (const i of list) {
     if (i.id <= s.cursor) continue;
     matches.add(i.id);
     cursor = Math.max(cursor, i.id);
   }
-  const done = items.length < SEARCH_PAGE;
+  const done = list.length < SEARCH_PAGE;
   if (done) cursor = Math.max(cursor, upTo);
   // Caught up: what the rerun search replaced isn't needed any more.
   const previous = done ? undefined : s.previous;

@@ -240,8 +240,9 @@ export function SplitDialog({ issue, checked, onClose, onSplit }: { issue: Issue
     read().then(
       (i) => {
         if (!live) return;
-        setFindings(i.findings);
-        setPicked(splitStart(i.findings.map((f) => f.id), checked));
+        const items = i.findings ?? [];
+        setFindings(items);
+        setPicked(splitStart(items.map((f) => f.id), checked));
       },
       (e) => live && setLoadError(e.message),
     );
@@ -257,7 +258,7 @@ export function SplitDialog({ issue, checked, onClose, onSplit }: { issue: Issue
   // `findings issue split` to take the issue the findings come from and check it in its transaction.
   const split = () =>
     go(async () => {
-      const now = (await read()).findings;
+      const now = (await read()).findings ?? [];
       const stale = staleSplit(issue.id, ids, now);
       if (stale) {
         setFindings(now);

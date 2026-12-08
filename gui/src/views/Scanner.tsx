@@ -68,7 +68,7 @@ export function ScannerView({ active }: { active: boolean }) {
     if (!jobs) return;
     const primed = seen.current != null;
     seen.current ??= new Map();
-    for (const j of jobs.jobs) {
+    for (const j of jobs.jobs ?? []) {
       const before = seen.current.get(j.id) ?? (primed ? "queued" : undefined);
       seen.current.set(j.id, j.state);
       if (before && before !== j.state && !isLive(j)) {
@@ -101,7 +101,7 @@ export function ScannerView({ active }: { active: boolean }) {
       <div className="subtabs">
         <button className={sub === "tasks" ? "on" : ""} onClick={() => setSub("tasks")}>
           Tasks
-          {!!jobs?.jobs.filter(isLive).length && <span className="count">{jobs.jobs.filter(isLive).length}</span>}
+          {!!jobs?.jobs?.filter(isLive).length && <span className="count">{jobs.jobs.filter(isLive).length}</span>}
         </button>
         <button className={sub === "new" ? "on" : ""} onClick={() => setSub("new")}>
           New scan
@@ -174,7 +174,7 @@ const JOB_COLUMNS: Column<Job>[] = [
       );
     },
   },
-  { key: "target", label: "Target", width: 260, value: (j) => j.args.slice(j.kind === "crawl" ? 1 : 2).join(" ") },
+  { key: "target", label: "Target", width: 260, value: (j) => (j.args ?? []).slice(j.kind === "crawl" ? 1 : 2).join(" ") },
   { key: "started", label: "Started", width: 150, value: (j) => j.time, render: (j) => new Date(j.time).toLocaleString() },
   { key: "duration", label: "Duration", width: 80, value: (j) => duration(j), align: "right" },
 ];
@@ -243,7 +243,7 @@ function Tasks(p: { jobs: Job[]; selected: number | null; setSelected: (id: numb
           )}
           <dl className="facts">
             <dt>Command</dt>
-            <dd className="mono">brainproxy {j.args.join(" ")}</dd>
+            <dd className="mono">brainproxy {(j.args ?? []).join(" ")}</dd>
             <dt>Started</dt>
             <dd>
               {new Date(j.time).toLocaleString()} · {duration(j)}
@@ -388,12 +388,13 @@ export async function loadSuggestions(): Promise<Suggestions> {
     run<{ rows: [string, number][] }>(["query", ORIGINS_SQL]),
   ]);
   const scope = eng.engagement?.include ?? [];
-  let origins = rows.rows.map((r) => r[0]);
+  const rowsList = rows.rows ?? [];
+  let origins = rowsList.map((r) => r[0]);
   if (!origins.length) {
     // Nothing recorded yet: exact hosts from the scope (wildcards and ranges aren't URLs).
     origins = scope.filter((t) => !t.includes("*") && !t.includes("/")).map((t) => withScheme(t).replace(/\/?$/, "/"));
   }
-  return { scope, origins, recorded: rows.rows.reduce((n, r) => n + Number(r[1]), 0) };
+  return { scope, origins, recorded: rowsList.reduce((n, r) => n + Number(r[1]), 0) };
 }
 
 /** A ZAP rule or a declarative check picked for a targeted scan. */
@@ -440,20 +441,20 @@ function TargetedPicker({ picks, setPicks }: { picks: Pick[]; setPicks: (p: Pick
   const [checks, setChecks] = useState<ListedCheck[] | null>(null);
   // Loaded once: listing every template takes a second or two, filtering them is instant.
   useEffect(() => {
-    run<{ rules: Rule[] }>(["scan", "rules", "--active"]).then((d) => setRules(d.rules)).catch(() => setRules([]));
+    run<{ rules: Rule[] }>(["scan", "rules", "--active"]).then((d) => setRules(d.rules ?? [])).catch(() => setRules([]));
     run<{ checks: ListedCheck[] }>(["checks", "list", "all", "--limit", "100000"])
-      .then((d) => setChecks(d.checks.filter((c) => (c as any).scope !== "passive")))
+      .then((d) => setChecks((d.checks ?? []).filter((c) => (c as any).scope !== "passive")))
       .catch(() => setChecks([]));
   }, []);
   const t = q.trim().toLowerCase();
   const hit = (...xs: string[]) => xs.some((x) => x.toLowerCase().includes(t));
-  const ruleHits = t.length < 2 ? [] : (rules ?? []).filter((r) => hit(String(r.id), r.name, ...r.alerts.map((a) => a.name))).slice(0, 50);
-  const checkHits = t.length < 2 ? [] : (checks ?? []).filter((c) => hit(c.id, c.name, ...c.tags)).slice(0, 100);
+  const ruleHits = t.length < 2 ? [] : (rules ?? []).filter((r) => hit(String(r.id), r.name, ...(r.alerts ?? []).map((a) => a.name))).slice(0, 50);
+  const checkHits = t.length < 2 ? [] : (checks ?? []).filter((c) => hit(c.id, c.name, ...(c.tags ?? []))).slice(0, 100);
   const has = (kind: Pick["kind"], id: string) => picks.some((p) => p.kind === kind && p.id === id);
   const toggle = (p: Pick) => setPicks(has(p.kind, p.id) ? picks.filter((x) => !(x.kind === p.kind && x.id === p.id)) : [...picks, p]);
   const asRule = (r: Rule): Pick => ({ kind: "rule", id: String(r.id), name: r.name, risk: r.max_risk ?? "info" });
   const asCheck = (c: ListedCheck): Pick => {
-    const risky = c.tags.filter((x) => RISKY.includes(x.toLowerCase()));
+    const risky = (c.tags ?? []).filter((x) => RISKY.includes(x.toLowerCase()));
     return { kind: "check", id: c.id, name: c.name, risk: c.severity, source: store(c.file), risky: risky.length ? risky : undefined };
   };
   const row = (p: Pick, key: string) => (
@@ -534,7 +535,7 @@ function NewScan({ picked, onLaunched, active }: { picked: Set<number>; onLaunch
     60000,
   );
   const [quickId, setQuickId] = useState("");
-  const quickCheck = quick?.checks.find((c) => c.id === quickId) ?? quick?.checks[0];
+  const quickCheck = quick?.checks?.find((c) => c.id === quickId) ?? quick?.checks?.[0];
   const [f, setF] = useState(SCAN_DEFAULTS);
   const [hints, setHints] = useState<Suggestions | null>(null);
   // Downloaded Nuclei templates join active scans by default (high severity and up).
@@ -569,7 +570,7 @@ function NewScan({ picked, onLaunched, active }: { picked: Set<number>; onLaunch
   const [policies] = usePolicies();
   // A policy removed in the meantime stays picked (and passed, so the scan refuses to start)
   // rather than quietly becoming every rule.
-  const chosenPolicy = policies?.policies.find((x) => x.name === f.policy);
+  const chosenPolicy = policies?.policies?.find((x) => x.name === f.policy);
   const policyGone = !!f.policy && !!policies && !chosenPolicy;
   // Opt-in rules run only when named in Only rules or turned on in the policy: say which won't.
   const [activeRules] = usePoll<{ rules: RuleInfo[] }>(() => run(["scan", "rules", "--active"]), 300000);
@@ -732,7 +733,7 @@ function NewScan({ picked, onLaunched, active }: { picked: Set<number>; onLaunch
           <button className={kind === "php2shell" ? "on" : ""} onClick={() => setKind("php2shell")} title="CVE-2026-109618, CVE-2026-109619">
             PHP2Shell check
           </button>
-          {!!quick?.checks.length && (
+          {!!quick?.checks?.length && (
             <button className={kind === "quick" ? "on" : ""} onClick={() => setKind("quick")} title="Checks for new CVEs from the brainproxy feed">
               CVE quick checks
             </button>
@@ -743,10 +744,10 @@ function NewScan({ picked, onLaunched, active }: { picked: Set<number>; onLaunch
           Guided scan
         </button>
       </div>
-      {hints && hints.scope.length > 0 && (
+      {hints && (hints.scope ?? []).length > 0 && (
         <div className="row gap sc-scope">
           <span className="label">Engagement scope</span>
-          {hints.scope.map((t) => (
+          {(hints.scope ?? []).map((t) => (
             <span key={t} className="chip">
               {t}
             </span>
@@ -801,7 +802,7 @@ function NewScan({ picked, onLaunched, active }: { picked: Set<number>; onLaunch
       {kind === "quick" && quick && (
         <div className="sc-all">
           <select className="input" value={quickCheck?.id ?? ""} onChange={(e) => setQuickId(e.target.value)}>
-            {quick.checks.map((c) => (
+            {(quick.checks ?? []).map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
               </option>
@@ -836,10 +837,10 @@ function NewScan({ picked, onLaunched, active }: { picked: Set<number>; onLaunch
             onChange={(e) => set({ urls: e.target.value })}
             placeholder={audit && mode === "urls" ? "https://app.example.com/search?q=x" : "https://app.example.com/"}
           />
-          {hints && hints.origins.some((o) => !list(f.urls).includes(o)) && (
+          {hints && (hints.origins ?? []).some((o) => !list(f.urls).includes(o)) && (
             <div className="chips">
               <span className="muted small">Add:</span>
-              {hints.origins
+              {(hints.origins ?? [])
                 .filter((o) => !list(f.urls).includes(o))
                 .map((o) => (
                   <button key={o} className="chip in" onClick={() => set({ urls: [...list(f.urls), o].join("\n") })}>
@@ -862,13 +863,13 @@ function NewScan({ picked, onLaunched, active }: { picked: Set<number>; onLaunch
             <label className="sc-field" title={chosenPolicy ? describePolicy(chosenPolicy) : "Saved in Scans › Policies: which rules run, at what strength and threshold"}>
               <span className="label">Policy</span>
               <select className="input" value={f.policy} onChange={(e) => {
-                  const scripts = policies?.policies.find((x) => x.name === e.target.value)?.scripts ?? [];
+                  const scripts = policies?.policies?.find((x) => x.name === e.target.value)?.scripts ?? [];
                   set({ policy: e.target.value, strength: e.target.value ? "" : "medium", scripts: [...scripts] });
                 }}
               >
                 <option value="">none (every rule)</option>
                 {policyGone && <option value={f.policy}>{f.policy} (no longer saved)</option>}
-                {policies?.policies.map((x) => (
+                {(policies?.policies ?? []).map((x) => (
                   <option key={x.name}>{x.name}</option>
                 ))}
               </select>
@@ -937,7 +938,7 @@ function NewScan({ picked, onLaunched, active }: { picked: Set<number>; onLaunch
           <span className="label">Auth profile</span>
           <select className="input" value={f.auth} onChange={(e) => set({ auth: e.target.value })}>
             <option value="">none</option>
-            {auth?.profiles.map((p) => (
+            {(auth?.profiles ?? []).map((p) => (
               <option key={p.name}>{p.name}</option>
             ))}
           </select>
@@ -1120,7 +1121,7 @@ function Rules(p: { active: boolean; picked: Set<number>; setPicked: (s: Set<num
         ),
     },
     ...(kind === "active" ? [{ key: "scope", label: "Scope", width: 70, value: (r: Rule) => r.scope ?? "" }] : []),
-    { key: "alerts", label: "Alerts", width: 300, value: (r) => r.alerts.map((a) => a.alert_ref).join(", ") },
+    { key: "alerts", label: "Alerts", width: 300, value: (r) => (r.alerts ?? []).map((a) => a.alert_ref).join(", ") },
   ];
 
   return (
@@ -1141,7 +1142,7 @@ function Rules(p: { active: boolean; picked: Set<number>; setPicked: (s: Set<num
             <span className="muted">Scan traffic from</span>
             <div className="seg">
               {SOURCES.map((s) => (
-                <button key={s} className={passive?.sources.includes(s) ? "on" : ""} onClick={() => toggleSource(s)}>
+                <button key={s} className={passive?.sources?.includes(s) ? "on" : ""} onClick={() => toggleSource(s)}>
                   {s}
                 </button>
               ))}

@@ -42,6 +42,7 @@ export const NAV: { group: string; items: NavItem[] }[] = [
     items: [
       { id: "decoder", label: "Codec", icon: "codec" },
       { id: "comparer", label: "Diff", icon: "diff" },
+      { id: "sequencer", label: "Sequencer", icon: "scans" },
     ],
   },
 ];

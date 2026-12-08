@@ -234,7 +234,7 @@ export function FindingsView({ active }: { active: boolean }) {
     setNarrativeIssue(null);
     narrativeFor.current = null;
     setTrail(null);
-    run<{ events: FindingEvent[] }>(["findings", "timeline", String(selected)]).then((t) => live && setEvents(t.events), () => {});
+    run<{ events: FindingEvent[] }>(["findings", "timeline", String(selected)]).then((t) => live && setEvents(t.events ?? []), () => {});
     run<Trail>(["findings", "trail", String(selected)]).then((t) => live && setTrail(t), () => {});
     run<Finding>(["findings", "show", String(selected)])
       .then((f) => {
@@ -390,9 +390,10 @@ export function FindingsView({ active }: { active: boolean }) {
       loadEntry(f.history_id, live);
     }, () => {});
     run<{ events: FindingEvent[] }>(["findings", "timeline", String(id)]).then((t) => {
-      if (!live() || same(eventsRef.current, t.events)) return;
-      const grew = eventsRef.current.length !== t.events.length;
-      setEvents(t.events);
+      const next = t.events ?? [];
+      if (!live() || same(eventsRef.current, next)) return;
+      const grew = eventsRef.current.length !== next.length;
+      setEvents(next);
       if (grew) run<Trail>(["findings", "trail", String(id)]).then((tr) => live() && setTrail(tr), () => {});
     }, () => {});
   };
@@ -502,7 +503,7 @@ export function FindingsView({ active }: { active: boolean }) {
 
   // The open finding's timeline, again after a change to it.
   const reloadEvents = (id: number) =>
-    run<{ events: FindingEvent[] }>(["findings", "timeline", String(id)]).then((t) => openId.current === id && setEvents(t.events), () => {});
+    run<{ events: FindingEvent[] }>(["findings", "timeline", String(id)]).then((t) => openId.current === id && setEvents(t.events ?? []), () => {});
 
   // Opens a finding, and its group so it shows in the list.
   const select = (id: number | null) => {
@@ -584,6 +585,7 @@ export function FindingsView({ active }: { active: boolean }) {
         binary,
         target: originOf(entry.url),
         title: f.name.slice(0, 24),
+        origin: { view: "findings", label: `Finding #${f.id}` },
         ...(marks.length ? { marks } : {}),
         ...(canVerify(f) && entry.id === f.history_id ? { finding: f.id } : {}),
       });
@@ -856,7 +858,7 @@ export function FindingsView({ active }: { active: boolean }) {
           <select className="input" value={scan?.id ?? ""} onChange={(e) => setScanId(Number(e.target.value))} title="The scan to compare with">
             {scans.map((j) => (
               <option key={j.id} value={j.id}>
-                #{j.id} {new Date(j.time).toLocaleString()} · {j.args.filter((a) => /^https?:\/\//i.test(a)).join(" ") || "recorded traffic"}
+                #{j.id} {new Date(j.time).toLocaleString()} · {(j.args ?? []).filter((a) => /^https?:\/\//i.test(a)).join(" ") || "recorded traffic"}
               </option>
             ))}
           </select>
@@ -990,7 +992,7 @@ export function FindingsView({ active }: { active: boolean }) {
                 </div>
                 {/* A search opens every group it matches, so the matches are in view. */}
                 {(open.has(g.key) || filter.text !== "") &&
-                  g.items.map((f) => (
+                  (g.items ?? []).map((f) => (
                     <div key={f.id} className="tree-row">
                       <input
                         type="checkbox"
@@ -1325,7 +1327,7 @@ export function FindingsView({ active }: { active: boolean }) {
                 <>
                   <h3>References</h3>
                   <ul className="refs">
-                    {finding.refs.map((r) => (
+                    {(finding.refs ?? []).map((r) => (
                         <li key={r} className="mono">
                           {r}
                         </li>

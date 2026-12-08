@@ -264,7 +264,7 @@ export const HANDOFF_MAX = 20;
  * Throws when one of them was cut short.
  */
 export function connectionMessages(text: WsMessage[], binary: WsMessage[]): WsOut[] {
-  const items = [...text, ...binary].sort((a, b) => a.id! - b.id!).slice(0, HANDOFF_MAX);
+  const items = [...(text ?? []), ...(binary ?? [])].sort((a, b) => a.id! - b.id!).slice(0, HANDOFF_MAX);
   items.forEach((m) => requireWhole(m.payload, `Message #${m.id}`));
   return items.map(replayMessage);
 }
@@ -361,26 +361,31 @@ export function openArgs(l: ConnList): string[] | null {
 export const recheckArgs = (id: number) => ["ws", "list", `--after=${id - 1}`, `--before=${id + 1}`, "--limit", "1"];
 
 /** The list with `page` (`newestArgs`) as its first page. */
-export const withNewest = (page: WsConnection[]): ConnList => ({ items: [...page], more: page.length >= CONN_PAGE, loaded: true });
+export const withNewest = (page: WsConnection[] = []): ConnList => {
+  const list = page ?? [];
+  return { items: [...list], more: list.length >= CONN_PAGE, loaded: true };
+};
 
 /** The list with connections newer than its newest added (`newerArgs`); a repeat is kept once. */
-export function withNewer(l: ConnList, page: WsConnection[]): ConnList {
+export function withNewer(l: ConnList, page: WsConnection[] = []): ConnList {
   const last = lastId(l);
-  const add = page.filter((c) => c.id > last);
+  const add = (page ?? []).filter((c) => c.id > last);
   return add.length ? { ...l, items: [...l.items, ...add] } : l;
 }
 
 /** The list with an older page (`olderArgs`) put before it. */
-export function withOlder(l: ConnList, page: WsConnection[]): ConnList {
+export function withOlder(l: ConnList, page: WsConnection[] = []): ConnList {
+  const list = page ?? [];
   const first = l.items[0]?.id ?? Infinity;
-  const add = page.filter((c) => c.id < first);
-  return { ...l, items: [...add, ...l.items], more: page.length >= CONN_PAGE };
+  const add = list.filter((c) => c.id < first);
+  return { ...l, items: [...add, ...l.items], more: list.length >= CONN_PAGE };
 }
 
 /** The list with these connections' new state put in place (by id); others are left alone. */
-export function withUpdated(l: ConnList, fresh: WsConnection[]): ConnList {
-  if (!fresh.length) return l;
-  const by = new Map(fresh.map((c) => [c.id, c]));
+export function withUpdated(l: ConnList, fresh: WsConnection[] = []): ConnList {
+  const list = fresh ?? [];
+  if (!list.length) return l;
+  const by = new Map(list.map((c) => [c.id, c]));
   let changed = false;
   const items = l.items.map((c) => {
     const f = by.get(c.id);
@@ -396,9 +401,10 @@ export function withUpdated(l: ConnList, fresh: WsConnection[]): ConnList {
  * `recheckArgs` (the oldest RECHECK_MAX of them). A full answer covers ids up to its last one
  * only: ones past it are left for a later poll.
  */
-export function closedSince(l: ConnList, open: WsConnection[]): number[] {
-  const still = new Set(open.map((c) => c.id));
-  const upTo = open.length >= CONN_PAGE ? open[open.length - 1].id : Infinity;
+export function closedSince(l: ConnList, open: WsConnection[] = []): number[] {
+  const list = open ?? [];
+  const still = new Set(list.map((c) => c.id));
+  const upTo = list.length >= CONN_PAGE ? list[list.length - 1].id : Infinity;
   return l.items
     .filter((c) => c.state === "open" && c.id <= upTo && !still.has(c.id))
     .map((c) => c.id)

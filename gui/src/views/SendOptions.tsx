@@ -1,8 +1,22 @@
 // Replay's per-tab send options: a toggle with the active ones as chips for the tab's
-// toolbar, and the row that edits them. The flags they map to are in replayOptions.ts.
+// toolbar, the WebSocket row, and the Send Settings popover for HTTP/WS Replay.
 
+import type { RefObject } from "react";
 import { useApp, type RepeaterTab } from "../store";
-import { DEFAULT_OPTIONS, DEFAULT_TIMEOUT, optionLabels, sendsAsTyped, withDefaults, type ReplayOptions, type TabKind } from "./replayOptions";
+import { AnchoredPopover } from "../ui/AnchoredPopover";
+import {
+  DEFAULT_MAX_EVENTS,
+  DEFAULT_OPTIONS,
+  DEFAULT_STREAM_WAIT,
+  DEFAULT_TIMEOUT,
+  REDIRECT_POLICIES,
+  optionLabels,
+  sendsAsTyped,
+  withDefaults,
+  type RedirectPolicy,
+  type ReplayOptions,
+  type TabKind,
+} from "./replayOptions";
 
 /** The tab's options, and a setter that keeps them in the tab (so they survive tab switches). */
 export function useSendOptions(tab: RepeaterTab): [ReplayOptions, (patch: Partial<ReplayOptions>) => void] {
@@ -93,5 +107,273 @@ export function OptionsRow({ id, options, set, kind, binary }: { id: string; opt
         Reset
       </button>
     </div>
+  );
+}
+
+const REDIRECT_LABELS: Record<RedirectPolicy, string> = {
+  never: "Never",
+  onsite: "On-site only",
+  inscope: "In-scope only",
+  always: "Always (scope checked)",
+};
+
+export function SendSettingsPopover({
+  id,
+  open,
+  anchorRef,
+  kind = "http",
+  options,
+  set,
+  authProfiles = [],
+  binary,
+  onClose,
+}: {
+  id: string;
+  open: boolean;
+  anchorRef: RefObject<HTMLElement | null>;
+  kind?: TabKind;
+  options: ReplayOptions;
+  set: (patch: Partial<ReplayOptions>) => void;
+  authProfiles?: string[];
+  binary?: boolean;
+  onClose: () => void;
+}) {
+  const reset = { ...DEFAULT_OPTIONS, environment: options.environment };
+  const typed = sendsAsTyped(options);
+  const profileChoices = options.auth.trim() && !authProfiles.includes(options.auth.trim()) ? [options.auth.trim(), ...authProfiles] : authProfiles;
+
+  return (
+    <AnchoredPopover
+      id={id}
+      open={open}
+      anchorRef={anchorRef}
+      onClose={onClose}
+      className="send-settings-popover"
+      ariaLabel="Send settings"
+    >
+      <div className="popover-head">
+        <span>Send Settings</span>
+        <div className="row gap">
+          <button type="button" className="btn small" disabled={same(options, reset)} onClick={() => set(reset)}>
+            Reset
+          </button>
+          <button type="button" className="icon-btn tiny" onClick={onClose} aria-label="Close send settings">
+            ×
+          </button>
+        </div>
+      </div>
+
+      {kind === "http" && (
+        <div className="popover-section">
+          <div className="popover-section-title">Request Framing &amp; Headers</div>
+          <label className="check popover-check" title="Automatically recalculate and update the Content-Length header to match the request body before sending.">
+            <input
+              type="checkbox"
+              checked={!typed && !options.noUpdateLength}
+              disabled={typed}
+              onChange={(e) => set({ noUpdateLength: !e.target.checked })}
+            />
+            Update Content-Length automatically
+          </label>
+          <label className="check popover-check" title="Before sending, percent-encode unsafe characters in the request line and form bodies (saved per tab).">
+            <input
+              type="checkbox"
+              checked={options.autoEncode && !typed}
+              disabled={typed}
+              onChange={(e) => set({ autoEncode: e.target.checked })}
+            />
+            Auto URL-encode before send
+          </label>
+          <label className="check popover-check" title="Remove Connection / Keep-Alive hop headers before sending (useful for HTTP/1.1 keep-alive / smuggling tests).">
+            <input
+              type="checkbox"
+              checked={!typed && options.stripConnection}
+              disabled={typed}
+              onChange={(e) => set({ stripConnection: e.target.checked })}
+            />
+            Strip Connection header
+          </label>
+          <label className="check popover-check" title="Send the request bytes verbatim over HTTP/1 (skips Content-Length updates and auto URL-encoding).">
+            <input
+              type="checkbox"
+              checked={typed}
+              disabled={options.http2 || options.http3}
+              onChange={(e) => set({ verbatim: e.target.checked })}
+            />
+            Send as typed (verbatim HTTP/1)
+          </label>
+          {!binary && (
+            <label className="check popover-check" title="Send every line break in the body as CRLF (useful for hand-typed chunked bodies).">
+              <input type="checkbox" checked={options.crlfBody} onChange={(e) => set({ crlfBody: e.target.checked })} />
+              Normalize body line breaks to CRLF
+            </label>
+          )}
+          <label className="check popover-check" title="Permit a Host header or absolute URL naming a host outside the target scope (--host-header-test).">
+            <input type="checkbox" checked={options.hostHeaderTest} onChange={(e) => set({ hostHeaderTest: e.target.checked })} />
+            Host-header test (--host-header-test)
+          </label>
+          <div className="popover-field-row">
+            <label className="label" htmlFor={`${id}-remove-headers`}>Strip headers</label>
+            <input
+              id={`${id}-remove-headers`}
+              className="input mono"
+              placeholder="e.g. Referer, Accept-Encoding"
+              spellCheck={false}
+              value={options.removeHeaders}
+              onChange={(e) => set({ removeHeaders: e.target.value })}
+            />
+          </div>
+        </div>
+      )}
+
+      {kind === "ws" && (
+        <div className="popover-section">
+          <div className="popover-section-title">Handshake Headers</div>
+          <label className="check popover-check" title="Permit a Host header naming a host outside the target scope (--host-header-test).">
+            <input type="checkbox" checked={options.hostHeaderTest} onChange={(e) => set({ hostHeaderTest: e.target.checked })} />
+            Host-header test (--host-header-test)
+          </label>
+          <div className="popover-field-row">
+            <label className="label" htmlFor={`${id}-remove-headers`}>Strip headers</label>
+            <input
+              id={`${id}-remove-headers`}
+              className="input mono"
+              placeholder="e.g. Origin, Cookie"
+              spellCheck={false}
+              value={options.removeHeaders}
+              onChange={(e) => set({ removeHeaders: e.target.value })}
+            />
+          </div>
+        </div>
+      )}
+
+      {kind === "http" && (
+        <div className="popover-section">
+          <div className="popover-section-title">Redirections, Encoding &amp; SSE Streams</div>
+          <div className="popover-field-row">
+            <label className="label" htmlFor={`${id}-redirects`}>Follow redirects</label>
+            <select
+              id={`${id}-redirects`}
+              className="input"
+              value={options.followRedirects}
+              onChange={(e) => set({ followRedirects: e.target.value as RedirectPolicy })}
+            >
+              {REDIRECT_POLICIES.map((p) => (
+                <option key={p} value={p}>
+                  {REDIRECT_LABELS[p]}
+                </option>
+              ))}
+            </select>
+          </div>
+          <label className="check popover-check" title="Carry Set-Cookie headers forward across followed 3xx redirects.">
+            <input
+              type="checkbox"
+              checked={options.followRedirects !== "never" && options.redirectCookies}
+              disabled={options.followRedirects === "never"}
+              onChange={(e) => set({ redirectCookies: e.target.checked })}
+            />
+            Process cookies in redirections
+          </label>
+          <label className="check popover-check" title="Automatically decompress gzip, deflate, brotli, or zstd response bodies for inspection.">
+            <input
+              type="checkbox"
+              checked={!options.rawEncoding}
+              onChange={(e) => set({ rawEncoding: !e.target.checked })}
+            />
+            Unpack gzip / deflate / br response bodies
+          </label>
+          <div className="popover-field-row">
+            <label className="label" htmlFor={`${id}-stream-wait`} title="Seconds to capture a text/event-stream response">SSE wait (s)</label>
+            <input
+              id={`${id}-stream-wait`}
+              className="input mono"
+              inputMode="decimal"
+              placeholder={String(DEFAULT_STREAM_WAIT)}
+              value={options.streamWait}
+              onChange={(e) => set({ streamWait: e.target.value })}
+            />
+            <label className="label" htmlFor={`${id}-max-events`} title="Stop reading SSE once N events arrive">Max events</label>
+            <input
+              id={`${id}-max-events`}
+              className="input mono"
+              inputMode="numeric"
+              placeholder={String(DEFAULT_MAX_EVENTS)}
+              value={options.maxEvents}
+              onChange={(e) => set({ maxEvents: e.target.value })}
+            />
+          </div>
+        </div>
+      )}
+
+      <div className="popover-section">
+        <div className="popover-section-title">Authentication, Protocol &amp; TLS</div>
+        <div className="popover-field-row">
+          <label className="label" htmlFor={`${id}-auth`}>Auth profile</label>
+          <select
+            id={`${id}-auth`}
+            className="input"
+            value={options.auth}
+            onChange={(e) => set({ auth: e.target.value })}
+          >
+            <option value="">None</option>
+            {profileChoices.map((p) => (
+              <option key={p} value={p}>{p}</option>
+            ))}
+          </select>
+        </div>
+        {kind === "http" && (
+          <div className="row gap">
+            <label className="check" title="Use HTTP/2 (ALPN h2 for HTTPS, prior knowledge h2c for HTTP).">
+              <input
+                type="checkbox"
+                checked={options.http2}
+                onChange={(e) => set({ http2: e.target.checked, ...(e.target.checked ? { http3: false } : {}) })}
+              />
+              HTTP/2 (ALPN h2)
+            </label>
+            <label className="check" title="Attempt HTTP/3 over QUIC (HTTPS targets only; falls back to TCP if unavailable).">
+              <input
+                type="checkbox"
+                checked={options.http3}
+                onChange={(e) => set({ http3: e.target.checked, ...(e.target.checked ? { http2: false } : {}) })}
+              />
+              HTTP/3 (QUIC)
+            </label>
+          </div>
+        )}
+        <div className="popover-field-row">
+          <label className="label" htmlFor={`${id}-sni`}>TLS SNI</label>
+          <input
+            id={`${id}-sni`}
+            className="input mono"
+            placeholder="Target host"
+            spellCheck={false}
+            value={options.sni}
+            onChange={(e) => set({ sni: e.target.value })}
+          />
+        </div>
+        <div className="popover-field-row">
+          <label className="label" htmlFor={`${id}-timeout`}>Timeout (s)</label>
+          <input
+            id={`${id}-timeout`}
+            className="input mono"
+            inputMode="decimal"
+            placeholder={String(DEFAULT_TIMEOUT)}
+            value={options.timeout}
+            onChange={(e) => set({ timeout: e.target.value })}
+          />
+        </div>
+        <div className="row gap">
+          <label className="check">
+            <input type="checkbox" checked={options.verifyTls} onChange={(e) => set({ verifyTls: e.target.checked })} />
+            Verify TLS certificate
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={options.noStore} onChange={(e) => set({ noStore: e.target.checked })} />
+            Don&apos;t record in history
+          </label>
+        </div>
+      </div>
+    </AnchoredPopover>
   );
 }

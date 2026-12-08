@@ -124,15 +124,17 @@ export interface GridOptions {
  * `issuesOnly`, only rows with a cell of `only`, and worst rows first.
  */
 export function grid(m: Matrix, opts: GridOptions = {}): Grid {
-  const columns = [...m.identities.filter((i) => i === "anonymous"), ...m.identities.filter((i) => i !== "anonymous")];
+  const identities = m.identities ?? [];
+  const allRequests = m.requests ?? [];
+  const columns = [...identities.filter((i) => i === "anonymous"), ...identities.filter((i) => i !== "anonymous")];
   const counts = Object.fromEntries(KINDS.map((k) => [k, 0])) as Record<CellKind, number>;
   let skipped = 0;
   const left = m.hidden_requests ? m.hidden_requests.static_assets + m.hidden_requests.skip_paths : 0;
-  const hidden = m.requests.filter((r) => r.hidden).length + left;
-  const requests = opts.showHidden ? m.requests : m.requests.filter((r) => !r.hidden);
+  const hidden = allRequests.filter((r) => r.hidden).length + left;
+  const requests = opts.showHidden ? allRequests : allRequests.filter((r) => !r.hidden);
   let rows: GridRow[] = requests.map((r, i) => {
     const cells = columns.map((identity): GridCell => {
-      const c = r.cells[identity];
+      const c = r.cells?.[identity];
       const kind = cellKind(c);
       const text = !c ? (identity === r.owner ? "owner" : "–") : c.status != null ? `${KIND_LABEL[kind].replace(/ \(.*/, "")} ${c.status}` : KIND_LABEL[kind];
       return { identity, kind, text, historyId: c?.history_id ?? null };
@@ -192,9 +194,9 @@ export function skipSetArgs(paths: string[]): string[] {
 
 /** What a run picker shows for a run: id, live or not, state and the bypass count. */
 export function runLabel(r: AuthzRun): string {
-  const live = r.args[0] === "proxy" ? " · live (proxy)" : "";
-  const bypasses = r.verdicts.bypass ?? 0;
-  const time = r.time.replace("T", " ").slice(0, 16);
+  const live = r.args?.[0] === "proxy" ? " · live (proxy)" : "";
+  const bypasses = r.verdicts?.bypass ?? 0;
+  const time = (r.time ?? "").replace("T", " ").slice(0, 16);
   return `#${r.run_id} · ${time}${live} · ${r.state}${bypasses ? ` · ${bypasses} bypass${bypasses === 1 ? "" : "es"}` : ""}`;
 }
 

@@ -53,14 +53,14 @@ export function ScanPolicies({ active }: { active: boolean }) {
   const [busy, setBusy] = useState(false);
 
   const load = (n: string) => {
-    const s = saved?.policies.find((p) => p.name === n);
+    const s = saved?.policies?.find((p) => p.name === n);
     setLoaded(s ? n : "");
     setName(s ? n : "");
     setPolicy(s ? policyOf(s) : DEFAULT_POLICY);
   };
   const all = rules?.rules ?? [];
   const problem = nameProblem(name);
-  const replacing = !!saved?.policies.some((p) => p.name === name.trim());
+  const replacing = !!saved?.policies?.some((p) => p.name === name.trim());
 
   const save = async () => {
     if (problem) return;
@@ -133,7 +133,7 @@ export function ScanPolicies({ active }: { active: boolean }) {
       width: 150,
       value: (r) => STRENGTHS.indexOf(on(r).strength),
       render: (r) => (
-        <select className="input small" value={policy.rules[String(r.id)]?.strength ?? ""} onChange={(e) => setPolicy(setRule(policy, r.id, { strength: e.target.value }))}>
+        <select className="input small" value={policy.rules?.[String(r.id)]?.strength ?? ""} onChange={(e) => setPolicy(setRule(policy, r.id, { strength: e.target.value }))}>
           <option value="">policy's ({policy.strength})</option>
           {STRENGTHS.map((s) => (
             <option key={s}>{s}</option>
@@ -149,7 +149,7 @@ export function ScanPolicies({ active }: { active: boolean }) {
       render: (r) => (
         <select
           className="input small"
-          value={policy.rules[String(r.id)]?.threshold ?? ""}
+          value={policy.rules?.[String(r.id)]?.threshold ?? ""}
           title={`Raises ${THRESHOLD_TEXT[on(r).threshold]}`}
           onChange={(e) => setPolicy(setRule(policy, r.id, { threshold: e.target.value }))}
         >
@@ -193,8 +193,8 @@ export function ScanPolicies({ active }: { active: boolean }) {
         <select className="input" value={loaded} onChange={(e) => load(e.target.value)} title="Edit a saved policy, or start a new one">
           <option value="">New policy</option>
           {/* Just saved, before the list is read again. */}
-          {loaded && !saved?.policies.some((p) => p.name === loaded) && <option value={loaded}>{loaded}</option>}
-          {saved?.policies.map((p) => (
+          {loaded && !saved?.policies?.some((p) => p.name === loaded) && <option value={loaded}>{loaded}</option>}
+          {(saved?.policies ?? []).map((p) => (
             <option key={p.name} value={p.name}>
               {p.name}
             </option>

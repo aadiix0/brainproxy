@@ -4,9 +4,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { bodyText, isBinary, run, textBytes, type Body } from "../api";
+import { useApp } from "../store";
 import { KINDS, SmartRuns, smartNote, smartSteps, smartStopped, type Op, type Step } from "./codec";
 
 export function DecoderView() {
+  const { decoderInput } = useApp();
   const [input, setInput] = useState("");
   const [steps, setSteps] = useState<Step[]>([{ op: "decode", kind: "url" }]);
   const [outputs, setOutputs] = useState<{ text: string; error?: string }[]>([]);
@@ -15,6 +17,13 @@ export function DecoderView() {
   const [busy, setBusy] = useState(false);
   // Any input or step edit drops a pending Smart decode, so its answer can't undo the edit.
   const smartRuns = useRef(new SmartRuns()).current;
+
+  useEffect(() => {
+    if (!decoderInput) return;
+    smartRuns.edit();
+    setInput(decoderInput.text);
+    setNote(null);
+  }, [decoderInput, smartRuns]);
 
   const changeInput = (text: string) => {
     smartRuns.edit();

@@ -125,14 +125,14 @@ function buildTree(rows: TreeRow[]): Node[] {
     roots.set(o, node);
     const chain = [node];
     let path = "";
-    for (const seg of r[3].split("/").filter(Boolean)) {
+    for (const seg of (r[3] ?? "").split("/").filter(Boolean)) {
       path += "/" + seg;
       const next = node.children.get(seg) ?? make(o, r, path, seg);
       node.children.set(seg, next);
       node = next;
       chain.push(node);
     }
-    for (const m of r[4].split(",")) node.methods.add(m);
+    for (const m of (r[4] ?? "").split(",").filter(Boolean)) node.methods.add(m);
     for (const s of (r[5] ?? "").split(",").filter(Boolean)) node.statuses.add(s);
     for (const n of chain) {
       n.count += r[6];
@@ -264,7 +264,7 @@ function SiteMap({ active }: { active: boolean }) {
       `--param=${withAttacks ? "1" : "0"}`,
       `--param=${inScope ? "1" : "0"}`,
     ])
-      .then((d) => live && setRows(d.rows.map((r) => ({ ...r, tags: JSON.parse(r.tags ?? "[]") }))))
+      .then((d) => live && setRows((d.rows ?? []).map((r) => ({ ...r, tags: Array.isArray(r.tags) ? r.tags : JSON.parse(r.tags ?? "[]") }))))
       .catch((e) => live && app.toast(e.message, "error"));
     return () => {
       live = false;
@@ -284,7 +284,7 @@ function SiteMap({ active }: { active: boolean }) {
 
   const toRepeater = (id: number) =>
     historyRequest(id)
-      .then(({ raw, binary, entry: e }) => app.sendToRepeater({ raw, binary, target: originOf(e.url), title: pathOf(e.url).slice(0, 24) }))
+      .then(({ raw, binary, entry: e }) => app.sendToRepeater({ raw, binary, target: originOf(e.url), title: pathOf(e.url).slice(0, 24), origin: { view: "target", label: `Site map #${e.id}` } }))
       .catch((e) => app.toast(e.message, "error"));
 
   const copyCurl = (id: number) =>
@@ -515,12 +515,12 @@ function Scope({ active }: { active: boolean }) {
     run<ProxyScope>(["scope", "show"])
       .then((s) => {
         setScope(s);
-        setEdit({ include: s.include.join("\n"), exclude: s.exclude.join("\n"), record: s.record_out_of_scope });
+        setEdit({ include: (s.include ?? []).join("\n"), exclude: (s.exclude ?? []).join("\n"), record: s.record_out_of_scope });
       })
       .catch((e) => app.toast(e.message, "error"));
   // Read again each time it shows, and on the header's notice even when it is showing already:
   // the change it names came since. Edits not saved yet stay as they are.
-  const dirty = !!scope && (edit.include !== scope.include.join("\n") || edit.exclude !== scope.exclude.join("\n") || edit.record !== scope.record_out_of_scope);
+  const dirty = !!scope && (edit.include !== (scope.include ?? []).join("\n") || edit.exclude !== (scope.exclude ?? []).join("\n") || edit.record !== scope.record_out_of_scope);
   const reload = () => (dirty ? run<ProxyScope>(["scope", "show"]).then(setScope, (e) => app.toast(e.message, "error")) : loadScope());
   useEffect(() => {
     if (active) reload();
@@ -537,7 +537,7 @@ function Scope({ active }: { active: boolean }) {
       const fresh = await run<ProxyScope>(["scope", "show"]);
       if (!sameFlagged(scope?.narrowed_by_agent, fresh.narrowed_by_agent)) {
         setScope(fresh);
-        if (!dirty) setEdit({ include: fresh.include.join("\n"), exclude: fresh.exclude.join("\n"), record: fresh.record_out_of_scope });
+        if (!dirty) setEdit({ include: (fresh.include ?? []).join("\n"), exclude: (fresh.exclude ?? []).join("\n"), record: fresh.record_out_of_scope });
         app.toast("What the agent changed has changed since this was shown. Nothing was kept: check the notice again.", "error");
         return;
       }
@@ -607,7 +607,7 @@ function Scope({ active }: { active: boolean }) {
     const h = host.trim();
     if (!h) return;
     const [e, p] = await Promise.all([
-      run<{ results: { port: number; allowed: boolean; reason?: string }[] }>(["engagement", "check", "--", h]).then((d) => d.results, (x) => String(x.message)),
+      run<{ results?: { port: number; allowed: boolean; reason?: string }[] }>(["engagement", "check", "--", h]).then((d) => d.results ?? [], (x) => String(x.message)),
       run<{ in_scope: boolean }>(["scope", "check", "--", h.replace(/:\d+$/, "")]).then((d) => d.in_scope, (x) => String(x.message)),
     ]);
     setCheck({ engagement: e, proxy: p });
@@ -628,11 +628,11 @@ function Scope({ active }: { active: boolean }) {
               </>
             )}
             <dt>Targets</dt>
-            <dd className="mono">{e.include.join(", ")}</dd>
-            {e.exclude.length > 0 && (
+            <dd className="mono">{(e.include ?? []).join(", ")}</dd>
+            {(e.exclude ?? []).length > 0 && (
               <>
                 <dt>Excluded</dt>
-                <dd className="mono">{e.exclude.join(", ")}</dd>
+                <dd className="mono">{(e.exclude ?? []).join(", ")}</dd>
               </>
             )}
             {eng.system_file && (
@@ -682,7 +682,7 @@ function Scope({ active }: { active: boolean }) {
             {typeof check.engagement === "string" ? (
               <span className="s5">{check.engagement}</span>
             ) : (
-              check.engagement.map((r) => (
+              (Array.isArray(check.engagement) ? check.engagement : []).map((r) => (
                 <div key={r.port}>
                   <span className={r.allowed ? "s2" : "s5"}>{r.allowed ? "allowed" : "blocked"}</span> port {r.port}
                   {r.reason && <span className="muted"> · {r.reason}</span>}
@@ -759,7 +759,7 @@ function Scope({ active }: { active: boolean }) {
               </tr>
             </thead>
             <tbody>
-              {scope.recording_changes.map((c, i) => (
+              {(scope.recording_changes ?? []).map((c, i) => (
                 // Two changes can share a millisecond; the list is only ever replaced whole.
                 <tr key={i}>
                   <td>{new Date(c.time).toLocaleString()}</td>

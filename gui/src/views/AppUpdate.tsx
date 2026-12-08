@@ -52,8 +52,9 @@ function json<T>(key: string): T | null {
 }
 
 /** "0.10.1" > "0.9.3", numeric parts. */
-function newer(a: string, b: string) {
-  const p = (v: string) => v.replace(/^v/, "").split(/[.+-]/).slice(0, 3).map((x) => parseInt(x, 10) || 0);
+function newer(a: string | undefined | null, b: string | undefined | null) {
+  if (!a || !b) return false;
+  const p = (v: string) => (v ?? "").toString().replace(/^v/, "").split(/[.+-]/).slice(0, 3).map((x) => parseInt(x, 10) || 0);
   const [x, y] = [p(a), p(b)];
   for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0);
   return false;

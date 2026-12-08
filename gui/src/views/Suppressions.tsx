@@ -119,7 +119,7 @@ export function SuppressionRules(p: { names: ReadonlyMap<string, string>; close:
   const live = useRef(true);
   const load = () =>
     run<SuppressionList>(SUPPRESS_LIST_ARGS).then(
-      (l) => live.current && setList(l.suppressions),
+      (l) => live.current && setList(l.suppressions ?? []),
       (e: any) => live.current && setError(`Couldn't read the rules: ${e.message}`),
     );
   useEffect(() => {

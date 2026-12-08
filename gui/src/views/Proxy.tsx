@@ -149,7 +149,7 @@ const COLUMNS: Column<HistoryItem>[] = [
     key: "notes",
     label: "Notes",
     width: 160,
-    value: (r) => [scriptStop(r.edited_by)?.outcome === "answered" ? "script answer" : null, r.note, ...r.tags].filter(Boolean).join(" "),
+    value: (r) => [scriptStop(r.edited_by)?.outcome === "answered" ? "script answer" : null, r.note, ...(r.tags ?? [])].filter(Boolean).join(" "),
     render: (r) => (
       <>
         {scriptStop(r.edited_by)?.outcome === "answered" && (
@@ -157,7 +157,7 @@ const COLUMNS: Column<HistoryItem>[] = [
             script answer
           </span>
         )}
-        {r.tags.map((t) => (
+        {(r.tags ?? []).map((t) => (
           <span key={t} className="tag">
             {t}
           </span>
@@ -286,7 +286,7 @@ function History({ active }: { active: boolean }) {
         searchCall.current = call;
         let next: ContentSearch;
         try {
-          next = mergePage(s, (await run<{ items: HistoryItem[] }>(searchArgs(s), { call })).items, upTo);
+          next = mergePage(s, (await run<{ items?: HistoryItem[] }>(searchArgs(s), { call })).items ?? [], upTo);
         } catch (e: any) {
           // A query that doesn't parse fails the same way every time: stop until it changes.
           next = failPage(s, e.message, Date.now(), e instanceof CliError && e.kind === "invalid_input" && refusedForGood(s.query));
@@ -314,10 +314,11 @@ function History({ active }: { active: boolean }) {
     rechecking.current = true;
     try {
       for (const c of recheckCalls(ids)) {
-        const d = await run<{ items: HistoryItem[] }>(c.args);
+        const d = await run<{ items?: HistoryItem[] }>(c.args);
+        const items = d.items ?? [];
         const before = pending.current;
-        pending.current = stillPending(before, c.ids, d.items, Date.now());
-        setRows((r) => mergeRechecked(r, d.items));
+        pending.current = stillPending(before, c.ids, items, Date.now());
+        setRows((r) => mergeRechecked(r, items));
         // Answered now: a search that passed them while they had no response looks again.
         const answered = c.ids.filter((id) => before.has(id) && !pending.current.has(id));
         if (answered.length && search.current) {
@@ -339,16 +340,17 @@ function History({ active }: { active: boolean }) {
     if (slow) lastSlow.current = now;
     const waiting = dueIds(pending.current, now, slow);
     for (;;) {
-      const d = await run<{ items: HistoryItem[] }>(["history", "list", "--after", String(lastId.current), "--limit", "2000"]);
-      if (!d.items.length) break;
-      lastId.current = d.items[d.items.length - 1].id;
-      pending.current = withPending(pending.current, d.items, Date.now());
+      const d = await run<{ items?: HistoryItem[] }>(["history", "list", "--after", String(lastId.current), "--limit", "2000"]);
+      const items = d.items ?? [];
+      if (!items.length) break;
+      lastId.current = items[items.length - 1].id;
+      pending.current = withPending(pending.current, items, Date.now());
       // Overlapping polls can fetch the same rows; keep each id once.
       setRows((r) => {
         const max = r.length ? r[r.length - 1].id : 0;
-        return [...r, ...d.items.filter((i) => i.id > max)];
+        return [...r, ...items.filter((i) => i.id > max)];
       });
-      if (d.items.length < 2000) break;
+      if (items.length < 2000) break;
     }
     await recheck(waiting);
     await searchMore();
@@ -446,7 +448,7 @@ function History({ active }: { active: boolean }) {
 
   const highlight = (r: HistoryItem, on: boolean) =>
     run(highlightArgs(r.id, on))
-      .then(() => setRows((rs) => rs.map((x) => (x.id === r.id ? { ...x, tags: withHighlight(x.tags, on) } : x))))
+      .then(() => setRows((rs) => rs.map((x) => (x.id === r.id ? { ...x, tags: withHighlight(x.tags ?? [], on) } : x))))
       .then(rerunQuery)
       .catch((e) => app.toast(e.message, "error"));
 
@@ -456,7 +458,7 @@ function History({ active }: { active: boolean }) {
   useActions([
     { id: "proxy.traffic.export", title: "Export Traffic as HAR…", group: "Proxy", where: "proxy", hidden: !active, keywords: "save har file", run: () => setExporting(true) },
     ...[
-      { id: "proxy.traffic.replay", title: "Send the selected request to Replay", run: (r: HistoryItem) => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24) })) },
+      { id: "proxy.traffic.replay", title: "Send the selected request to Replay", run: (r: HistoryItem) => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } })) },
       { id: "proxy.traffic.fuzzer", title: "Send the selected request to Fuzzer", run: (r: HistoryItem) => handoff(r.id, app.sendToFuzzer) },
       { id: "proxy.traffic.finding", title: "Create a finding from the selected request…", run: (r: HistoryItem) => app.newFinding({ url: r.url, method: r.method, history: [r.id] }) },
       { id: "proxy.traffic.csrfPoc", title: "CSRF proof of concept of the selected request…", keywords: "poc page form", run: (r: HistoryItem) => setPoc({ kind: "csrf", source: { historyId: r.id } }) },
@@ -477,9 +479,9 @@ function History({ active }: { active: boolean }) {
     const pick = { id: r.id, method: r.method, url: r.url };
     const refused = isRefused(r);
     const noScan = scanBlocker(r);
-    const highlighted = r.tags.includes("highlight");
+    const highlighted = (r.tags ?? []).includes("highlight");
     open(ev, [
-      { label: "Send to Replay", action: () => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24) })) },
+      { label: "Send to Replay", action: () => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } })) },
       { label: "Send to Fuzzer", action: () => handoff(r.id, app.sendToFuzzer) },
       { label: "Send request to Diff", action: () => handoff(r.id, (h) => app.sendToComparer(h.raw)) },
       { label: "Send response to Diff", action: () => handoff(r.id, (h) => app.sendToComparer(rawResponse(h.entry))) },
@@ -661,9 +663,9 @@ function History({ active }: { active: boolean }) {
           rowKey={(r) => r.id}
           selected={selected}
           onSelect={(r) => setSelected(r.id)}
-          onActivate={(r) => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24) }))}
+          onActivate={(r) => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } }))}
           onContextMenu={rowMenu}
-          rowClass={(r) => (r.tags.includes("highlight") ? "hl" : undefined)}
+          rowClass={(r) => ((r.tags ?? []).includes("highlight") ? "hl" : undefined)}
           initialSort={{ key: "id", desc: true }}
           empty={
             contents
@@ -908,7 +910,7 @@ function Intercept({ active }: { active: boolean }) {
   };
 
   const item = items.find((i) => i.id === current);
-  const toReplay = () => item && message && app.sendToRepeater({ raw: message.text, binary: message.binary, target: originOf(item.url) });
+  const toReplay = () => item && message && app.sendToRepeater({ raw: message.text, binary: message.binary, target: originOf(item.url), origin: { view: "proxy", label: `Intercept #${item.id}` } });
   const nothingHeld: string | false = message ? false : "Nothing is held";
   useActions([
     {

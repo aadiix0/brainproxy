@@ -51,11 +51,12 @@ export function AccessView({ active }: { active: boolean }) {
   // The newest run until one is picked; the form when there are none yet.
   useEffect(() => {
     if (!runs) return;
-    if (runId == null && runs.runs.length) setRunId(runs.runs[0].run_id);
-    if (!runs.runs.length) setShowNew(true);
+    const list = runs.runs ?? [];
+    if (runId == null && list.length) setRunId(list[0].run_id);
+    if (!list.length) setShowNew(true);
   }, [runs, runId]);
 
-  const current = runs?.runs.find((r) => r.run_id === runId) ?? null;
+  const current = runs?.runs?.find((r) => r.run_id === runId) ?? null;
   const live = !!current && ["queued", "running", "stopping"].includes(current.state);
   const [job, refreshJob] = usePoll<Job>(() => run(["job", "status", String(runId)]), 2000, active && runId != null && live);
   const [matrix, refreshMatrix] = usePoll<Matrix | null>(
@@ -124,9 +125,9 @@ export function AccessView({ active }: { active: boolean }) {
     <div className="col fill">
       <div className="toolbar">
         <span className="label">Run</span>
-        <select className="input az-run" value={runId ?? ""} onChange={(e) => setRunId(e.target.value ? Number(e.target.value) : null)} disabled={!runs?.runs.length}>
-          {!runs?.runs.length && <option value="">No runs yet</option>}
-          {runs?.runs.map((r) => (
+        <select className="input az-run" value={runId ?? ""} onChange={(e) => setRunId(e.target.value ? Number(e.target.value) : null)} disabled={!runs?.runs?.length}>
+          {!runs?.runs?.length && <option value="">No runs yet</option>}
+          {(runs?.runs ?? []).map((r) => (
             <option key={r.run_id} value={r.run_id}>
               {runLabel(r)}
             </option>
@@ -134,7 +135,7 @@ export function AccessView({ active }: { active: boolean }) {
         </select>
         {current && <span className={stateClass(current.state)}>{current.state}</span>}
         {live && job && <span className="muted small">{progressText(job)}</span>}
-        {live && current?.args[0] !== "proxy" && (
+        {live && current?.args?.[0] !== "proxy" && (
           <button className="btn small" onClick={stop} disabled={current?.state === "stopping"}>
             Stop
           </button>
@@ -183,7 +184,7 @@ export function AccessView({ active }: { active: boolean }) {
       )}
       {!g ? (
         <div className="blank">
-          <p>{!runs || runs.runs.length ? "Loading…" : "No access-control runs yet. Pick identities above and start one, or test live while you browse."}</p>
+          <p>{!runs || runs.runs?.length ? "Loading…" : "No access-control runs yet. Pick identities above and start one, or test live while you browse."}</p>
         </div>
       ) : !g.rows.length ? (
         <div className="blank">
@@ -275,8 +276,8 @@ function SkipPaths({ onSaved, onClose }: { onSaved: () => void; onClose: () => v
   const [busy, setBusy] = useState(false);
 
   const show = (d: { paths: string[]; defaults: boolean; syntax: string }) => {
-    setText(d.paths.join("\n"));
-    setInfo({ defaults: d.defaults, syntax: d.syntax });
+    setText((d.paths ?? []).join("\n"));
+    setInfo({ defaults: !!d.defaults, syntax: d.syntax ?? "glob or regex" });
   };
   useEffect(() => {
     run<{ paths: string[]; defaults: boolean; syntax: string }>(["authz", "skip", "list"]).then(show, (e) => app.toast(e.message, "error"));
@@ -340,7 +341,7 @@ function Compare({ runId, picked, onClose }: { runId: number; picked: Picked; on
       (e) => app.toast(e.message, "error"),
     );
     run<{ results: ResultRow[] }>(["authz", "results", String(runId), "--identity", picked.identity, "--limit", "100000"]).then(
-      (d) => !cancelled && setRow(d.results.find((r) => r.history_id === picked.historyId) ?? null),
+      (d) => !cancelled && setRow((d.results ?? []).find((r) => r.history_id === picked.historyId) ?? null),
       () => {},
     );
     return () => {
@@ -407,7 +408,7 @@ function NewRun({ onStarted }: { onStarted: (id: number) => void }) {
 
   useEffect(() => {
     run<{ rows: [string][] }>(["query", "SELECT DISTINCT host FROM history WHERE source IN ('proxy','send','crawl','import') ORDER BY host LIMIT 200"]).then(
-      (d) => setHosts(d.rows.map((r) => r[0])),
+      (d) => setHosts((d.rows ?? []).map((r) => r[0])),
       () => {},
     );
   }, []);

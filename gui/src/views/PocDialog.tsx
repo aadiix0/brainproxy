@@ -159,10 +159,10 @@ export function PocDialog({ kind, source, close }: { kind: PocKind; source: PocS
         {page && (
           <>
             <p className="poc-summary">{summary(page)}</p>
-            {page.warnings.length > 0 && (
+            {(page.warnings ?? []).length > 0 && (
               <div className="poc-warnings" role="status">
                 <ul>
-                  {page.warnings.map((w, i) => (
+                  {(page.warnings ?? []).map((w, i) => (
                     <li key={i}>{w}</li>
                   ))}
                 </ul>

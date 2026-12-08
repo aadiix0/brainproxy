@@ -164,7 +164,7 @@ export function AlertFilters(p: { names: ReadonlyMap<string, string>; close: () 
   const live = useRef(true);
   const load = () =>
     run<AlertFilterList>(FILTER_LIST_ARGS).then(
-      (l) => live.current && setList(l.filters),
+      (l) => live.current && setList(l.filters ?? []),
       (e: any) => live.current && setError(`Couldn't read the filters: ${e.message}`),
     );
   useEffect(() => {

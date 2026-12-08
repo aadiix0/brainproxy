@@ -87,6 +87,12 @@ pub struct RequestArgs {
     /// Send bytes exactly as given: no line-ending normalization, no Content-Length update.
     #[arg(long)]
     pub verbatim: bool,
+    /// Do not automatically update Content-Length to match the request body.
+    #[arg(long, conflicts_with = "verbatim")]
+    pub no_update_length: bool,
+    /// Strip Connection headers before sending the request.
+    #[arg(long, conflicts_with = "verbatim")]
+    pub strip_connection: bool,
 
     /// Timeout in seconds.
     #[arg(long, default_value_t = 30.0)]
@@ -253,13 +259,16 @@ impl RequestArgs {
         for name in &self.remove_header {
             req = req.remove_header(name);
         }
+        if self.strip_connection && !self.verbatim {
+            req = req.remove_header("connection");
+        }
         // Once the headers given are in it.
         if body_replaced {
             environment::check_not_chunked(req.split().0)?;
         }
         // A removed Content-Length stays removed: the update would add it back for any body.
         let keeps_length = !self.remove_header.iter().any(|h| h.eq_ignore_ascii_case("content-length"));
-        if !self.verbatim && template_marker.is_none() && keeps_length {
+        if !self.verbatim && !self.no_update_length && template_marker.is_none() && keeps_length {
             req = req.update_content_length();
         }
         let host = || req.head().ok()?.headers.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("host"));
@@ -333,6 +342,10 @@ mod tests {
         let chunked = "POST / HTTP/1.1\nHost: a.test\nTransfer-Encoding: chunked\n\nhello";
         assert!(!head(chunked, &[]).contains("content-length"));
         assert!(head(chunked, &["--remove-header", "Transfer-Encoding"]).contains("content-length: 5\r\n"));
+        // --no-update-length leaves a mismatched Content-Length intact, and --strip-connection removes Connection.
+        assert!(head(post, &["--no-update-length"]).contains("content-length: 2\r\n"));
+        let with_conn = "GET / HTTP/1.1\nHost: a.test\nConnection: keep-alive\n\n";
+        assert!(!head(with_conn, &["--strip-connection"]).contains("connection:"));
         let _ = std::fs::remove_file(&file);
     }
 

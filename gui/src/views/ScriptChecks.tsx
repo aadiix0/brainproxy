@@ -233,10 +233,10 @@ function ScriptCheckDialog(p: { kind: Kind; initial: { name: string; file: strin
     try {
       if (active) {
         const t = await run<ActiveTest>(activeTestArgs(f, id, per, send));
-        setTested({ file: f, sha256: t.sha256, note: activeTestNote(t), findings: t.findings, preview: { ...t, file: f, per }, requests: t.requests });
+        setTested({ file: f, sha256: t.sha256, note: activeTestNote(t), findings: t.findings ?? [], preview: { ...t, file: f, per }, requests: t.requests ?? [] });
       } else {
         const t = await run<ScriptTest>(scriptTestArgs(f, id));
-        setTested({ file: f, sha256: t.sha256, note: testNote(t), findings: t.findings, requests: [] });
+        setTested({ file: f, sha256: t.sha256, note: testNote(t), findings: t.findings ?? [], requests: [] });
       }
     } catch (e: any) {
       setTested(null);
@@ -255,9 +255,9 @@ function ScriptCheckDialog(p: { kind: Kind; initial: { name: string; file: strin
       // The names as they are now, not as last polled: an add under a name already taken
       // replaces that check's file, so it asks first.
       if (!p.known) {
-        const { scripts } = await run<{ scripts: ScriptCheck[] }>(SCRIPT_LIST_ARGS);
+        const { scripts } = await run<{ scripts?: ScriptCheck[] }>(SCRIPT_LIST_ARGS);
         if (
-          scripts.some((s) => s.name === n) &&
+          (scripts ?? []).some((s) => s.name === n) &&
           !(await confirm(`Replace the script check ${n}?`, "A script check already has that name: it would run this file instead.", "Replace", "Cancel"))
         ) {
           setBusy(false);

@@ -323,6 +323,29 @@ struct SendArgs {
     #[arg(long, default_value_t = 100, value_name = "N", value_parser = clap::value_parser!(u32).range(1..),
         conflicts_with_all = ["race", "also", "sequence"])]
     max_events: u32,
+    /// Return raw response body bytes without decoding gzip, deflate, brotli, zstd, or chunked framing.
+    #[arg(long)]
+    raw_encoding: bool,
+    /// Follow HTTP 3xx Location redirects (up to 10 hops). Always still enforces engagement scope.
+    #[arg(long, value_enum, default_value_t = FollowRedirectsArg::Never, value_name = "POLICY",
+        conflicts_with_all = ["race", "also", "sequence"])]
+    follow_redirects: FollowRedirectsArg,
+    /// Carry Set-Cookie values forward when following redirects (--follow-redirects).
+    #[arg(long, conflicts_with_all = ["race", "also", "sequence"])]
+    redirect_cookies: bool,
+}
+
+/// How `send --follow-redirects` follows HTTP 3xx redirects.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FollowRedirectsArg {
+    /// Do not follow redirects (default).
+    Never,
+    /// Follow redirects only to the starting scheme, host, and port.
+    Onsite,
+    /// Follow redirects to any target allowed by the engagement scope.
+    Inscope,
+    /// Follow redirects to any HTTP(S) target (still checked by scope guard).
+    Always,
 }
 
 /// How `send --sequence` carries the group's requests.
@@ -954,6 +977,7 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
     if let Some(s) = session.as_ref().filter(|_| args.no_store) {
         s.keep_no_content();
     }
+    let base_send_opts = send_opts.clone();
     let client = Client::new(send_opts);
     if count.is_some() || args.sequence.is_some() {
         // A group gets the session before any of it goes out: the session's rules (a check, a
@@ -1087,6 +1111,29 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
         _ => None,
     };
     let new_findings = log.scan(&rows)?;
+    let (id, target, ex, redirect_hops, extra_findings) = if stopped.is_none()
+        && ex.stream.is_none()
+        && args.follow_redirects != FollowRedirectsArg::Never
+    {
+        follow_send_redirects(
+            &mut log,
+            &rt,
+            &client,
+            &guard,
+            rules.as_ref(),
+            session.as_ref(),
+            target,
+            req,
+            id,
+            ex,
+            args.follow_redirects,
+            args.redirect_cookies,
+            &base_send_opts,
+        )?
+    } else {
+        (id, target, ex, Vec::new(), 0)
+    };
+    let new_findings = new_findings + extra_findings;
     let id = Some(id);
     let host_warning =
         mcp::sent_host_warning([&client].into_iter().chain(session.as_deref().map(|s| s.client())), host_warning, out);
@@ -1096,7 +1143,18 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
         out.raw(&ex.response);
         return Ok(());
     }
-    let mut data = exchange_json(id, &target, &ex.request, &ex.response, Some(ex.duration_ms), args.max_body);
+    let mut data = exchange_json_with(
+        id,
+        &target,
+        &ex.request,
+        &ex.response,
+        Some(ex.duration_ms),
+        args.max_body,
+        args.raw_encoding,
+    );
+    if !redirect_hops.is_empty() {
+        data["redirects"] = json!(redirect_hops);
+    }
     if args.show_request {
         data["request"] = body_value(&ex.request, args.max_body);
     }
@@ -1139,6 +1197,168 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
         }
     });
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn follow_send_redirects(
+    log: &mut sent::SentLog,
+    rt: &tokio::runtime::Runtime,
+    client: &Client,
+    guard: &brainproxy_core::guard::Guard,
+    rules: Option<&brainproxy_core::rules::EngineRules>,
+    session: Option<&brainproxy_core::session::Session>,
+    initial_target: Target,
+    initial_req: RawRequest,
+    initial_id: i64,
+    initial_ex: brainproxy_core::http::Exchange,
+    policy: FollowRedirectsArg,
+    keep_cookies: bool,
+    base_send_opts: &brainproxy_core::http::SendOptions,
+) -> Result<(i64, Target, brainproxy_core::http::Exchange, Vec<Value>, usize), Error> {
+    const MAX_REDIRECTS: usize = 10;
+    let origin_target = initial_target.clone();
+    let mut current_target = initial_target;
+    let mut current_req = initial_req;
+    let mut current_id = initial_id;
+    let mut current_ex = initial_ex;
+    let mut hops = Vec::new();
+    let mut extra_findings = 0usize;
+    let mut jar: Vec<(String, String)> = Vec::new();
+    if keep_cookies {
+        if let Ok(head) = current_req.head() {
+            for (k, v) in head.headers {
+                if k.eq_ignore_ascii_case("cookie") {
+                    for part in v.split(';') {
+                        if let Some((ck, cv)) = part.trim().split_once('=') {
+                            let ck = ck.trim().to_string();
+                            if !ck.is_empty() {
+                                if let Some(existing) = jar.iter_mut().find(|(n, _)| n == &ck) {
+                                    existing.1 = cv.trim().to_string();
+                                } else {
+                                    jar.push((ck, cv.trim().to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for _ in 0..MAX_REDIRECTS {
+        let Ok(resp_head) = parse_response_head(&current_ex.response) else { break };
+        if !matches!(resp_head.status, 301 | 302 | 303 | 307 | 308) {
+            break;
+        }
+        if keep_cookies {
+            for (k, v) in &resp_head.headers {
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    let pair = v.split(';').next().unwrap_or("").trim();
+                    if let Some((ck, cv)) = pair.split_once('=') {
+                        let ck = ck.trim().to_string();
+                        if !ck.is_empty() {
+                            if let Some(existing) = jar.iter_mut().find(|(n, _)| n == &ck) {
+                                existing.1 = cv.trim().to_string();
+                            } else {
+                                jar.push((ck, cv.trim().to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some(location) = resp_head.header("location") else { break };
+        let prev_url = exchange_url(&current_target, &current_ex.request);
+        let next_url = brainproxy_core::http::request::resolve_redirect_url(&prev_url, location)?;
+        let next_target = Target::from_url(&next_url)?;
+        if policy == FollowRedirectsArg::Onsite && next_target != origin_target {
+            break;
+        }
+        if policy == FollowRedirectsArg::Inscope {
+            if let Err(e) = rt.block_on(guard.resolve(&next_target.host, next_target.port)) {
+                if e.kind() == "out_of_scope" {
+                    break;
+                }
+                return Err(e);
+            }
+        }
+        let preserve_body = matches!(resp_head.status, 307 | 308);
+        let prev_head = current_req.head()?;
+        let next_method = if preserve_body { prev_head.method.as_str() } else { "GET" };
+        let next_body: &[u8] = if preserve_body { current_req.body() } else { b"" };
+        let same_origin = next_target == current_target;
+        let mut hop_headers: Vec<(String, String)> = Vec::new();
+        for (k, v) in &prev_head.headers {
+            let low = k.to_ascii_lowercase();
+            if matches!(low.as_str(), "host" | "content-length" | "transfer-encoding" | "connection") {
+                continue;
+            }
+            if low == "cookie" && (!same_origin || keep_cookies) {
+                continue;
+            }
+            if low == "content-type" && !preserve_body {
+                continue;
+            }
+            if low == "authorization" && !same_origin {
+                continue;
+            }
+            hop_headers.push((k.clone(), v.clone()));
+        }
+        if keep_cookies && !jar.is_empty() {
+            let cookie_val = jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+            hop_headers.push(("Cookie".to_string(), cookie_val));
+        }
+        let (mut next_req, _) = RawRequest::build(next_method, &next_url, &hop_headers, next_body)?;
+        let send_opts = base_send_opts.clone();
+        if let Some(rules) = rules {
+            let ruled = rules.request(&send_opts, &next_target, next_req.as_bytes().to_vec())?;
+            if ruled.stopped.is_some() {
+                break;
+            }
+            next_req = RawRequest::from_bytes(ruled.bytes);
+        }
+        let recorded = client.recorded_request(&next_req, &next_target)?;
+        let hop_id = log.pending(&next_target, &recorded)?;
+        let send_res = match session {
+            Some(s) => rt.block_on(s.send_as_watched(
+                brainproxy_core::session::Tool::Send,
+                &next_req,
+                &next_target,
+                |_| Ok(()),
+            )),
+            None => rt.block_on(client.send(&next_req, &next_target)),
+        };
+        let mut hop_ex = match send_res {
+            Ok(ex) => {
+                log.answered(hop_id, &ex)?;
+                ex
+            }
+            Err(e) => {
+                log.failed(hop_id, &next_target, &recorded, &e.to_string())?;
+                return Err(e);
+            }
+        };
+        if let Some(rules) = rules {
+            let received = std::mem::take(&mut hop_ex.response);
+            let r = rules.response(&next_target, &hop_ex.request, received);
+            let _ = log.ruled_response(hop_id, &r);
+            hop_ex.response = r.bytes;
+        }
+        extra_findings += log.scan(&[hop_id])?;
+        hops.push(json!({
+            "id": current_id,
+            "status": resp_head.status,
+            "url": prev_url,
+            "location": next_url,
+            "duration_ms": current_ex.duration_ms,
+        }));
+        current_id = hop_id;
+        current_req = next_req;
+        current_target = next_target;
+        current_ex = hop_ex;
+    }
+
+    Ok((current_id, current_target, current_ex, hops, extra_findings))
 }
 
 /// Files kept free beyond a last-byte race's connections: the project database, the runtime,
@@ -1432,6 +1652,10 @@ fn schema_json() -> Value {
 }
 
 fn response_json(response: &[u8], max_body: usize) -> Value {
+    response_json_with(response, max_body, false)
+}
+
+fn response_json_with(response: &[u8], max_body: usize, raw_encoding: bool) -> Value {
     if response.is_empty() {
         // No response was recorded (connection error, timeout); the entry's `error` says why.
         return Value::Null;
@@ -1439,7 +1663,8 @@ fn response_json(response: &[u8], max_body: usize) -> Value {
     let Ok(head) = parse_response_head(response) else {
         return json!({"parse_error": true, "raw": body_value(response, max_body)});
     };
-    let body = decode_body(&head.headers, split_head_body(response).1);
+    let raw_body = split_head_body(response).1;
+    let body = if raw_encoding { raw_body.to_vec() } else { decode_body(&head.headers, raw_body) };
     json!({
         "status": head.status,
         "reason": head.reason,
@@ -1457,11 +1682,23 @@ fn exchange_json(
     duration_ms: Option<u64>,
     max_body: usize,
 ) -> Value {
+    exchange_json_with(id, target, request, response, duration_ms, max_body, false)
+}
+
+fn exchange_json_with(
+    id: Option<i64>,
+    target: &Target,
+    request: &[u8],
+    response: &[u8],
+    duration_ms: Option<u64>,
+    max_body: usize,
+    raw_encoding: bool,
+) -> Value {
     json!({
         "id": id,
         "url": exchange_url(target, request),
         "duration_ms": duration_ms,
-        "response": response_json(response, max_body),
+        "response": response_json_with(response, max_body, raw_encoding),
     })
 }
 

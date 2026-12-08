@@ -257,7 +257,7 @@ const EMPTY_FORM: Form = {
   platform: platformForm(),
 };
 
-const headerLines = (h: [string, string][]) => h.map(([k, v]) => `${k}: ${v}`).join("\n");
+const headerLines = (h: [string, string][] = []) => (h ?? []).map(([k, v]) => `${k}: ${v}`).join("\n");
 
 /** Where a profile's TOTP secret is and what codes it makes; never the secret. */
 const totpLine = (t: NonNullable<Profile["totp"]>) =>
@@ -375,7 +375,7 @@ function Auth() {
 
   const load = async () => {
     const d = await exec<{ profiles: ProfileItem[] }>(["auth", "list"]);
-    if (d) setList(d.profiles);
+    if (d) setList(d.profiles ?? []);
   };
   const show = async (name: string) => {
     const d = await exec<Shown>(["auth", "show", "--", name]);
@@ -726,7 +726,7 @@ function Auth() {
             <dt>State</dt>
             <dd>{shown.session.logged_in ? "logged in" : "not logged in"}</dd>
             <dt>Cookies</dt>
-            <dd className="mono">{shown.session.cookies.join(", ") || "none"}</dd>
+            <dd className="mono">{(shown.session?.cookies ?? []).join(", ") || "none"}</dd>
             <dt>Token</dt>
             <dd>{shown.session.token ? "captured" : "none"}</dd>
             {!!shown.session.vars?.length && (
@@ -846,9 +846,9 @@ function Connections() {
         upstream side). A running proxy picks up changes within a second. None of them widens the engagement scope:
         every target is still resolved and checked, and passwords are read from environment variables, never stored.
       </p>
-      {s.warnings.length > 0 && (
+      {(s.warnings ?? []).length > 0 && (
         <ul className="set-err small">
-          {s.warnings.map((w) => (
+          {(s.warnings ?? []).map((w) => (
             <li key={w}>{w}</li>
           ))}
         </ul>
@@ -862,7 +862,7 @@ function Connections() {
       </p>
       <table className="set-table">
         <tbody>
-          {s.upstream.map((r) => (
+          {(s.upstream ?? []).map((r) => (
             <tr key={r.host}>
               <td className="mono">{r.host}</td>
               <td className="mono">{r.proxy ?? <span className="muted">direct</span>}</td>
@@ -904,7 +904,7 @@ function Connections() {
       </p>
       <table className="set-table">
         <tbody>
-          {s.hosts.map((h) => (
+          {(s.hosts ?? []).map((h) => (
             <tr key={h.host}>
               <td className="mono">{h.host}</td>
               <td className="mono">{h.ip}</td>
@@ -933,7 +933,7 @@ function Connections() {
       <p className="muted small">Offered to matching hosts over HTTP/1.1 and HTTP/2. The files are read when settings load.</p>
       <table className="set-table">
         <tbody>
-          {s.client_certs.map((c) => (
+          {(s.client_certs ?? []).map((c) => (
             <tr key={c.host}>
               <td className="mono">{c.host}</td>
               <td className="mono">{c.pkcs12 ? `${c.pkcs12}${c.password_env ? ` · $${c.password_env}` : ""}` : `${c.cert} + ${c.key}`}</td>
@@ -978,7 +978,7 @@ function Connections() {
         Target › Scope.
       </p>
       <div className="toolbar flat">
-        {s.passthrough.map((p) => (
+        {(s.passthrough ?? []).map((p) => (
           <span key={p} className="tag mono">
             {p}{" "}
             <button className="btn small" onClick={() => apply(["connection", "passthrough", "remove", "--", p])}>
@@ -1251,10 +1251,10 @@ function RulesAndUpdates() {
           <dd>
             {checks.local_files} files in <span className="mono">{checks.local_dir}</span>
           </dd>
-          {!!n?.skipped.length && (
+          {!!n?.skipped?.length && (
             <>
               <dt>Skipped</dt>
-              <dd>{n.skipped.slice(0, 8).map(([why, count]) => `${why} (${count})`).join(" · ")}</dd>
+              <dd>{(n.skipped ?? []).slice(0, 8).map(([why, count]) => `${why} (${count})`).join(" · ")}</dd>
             </>
           )}
         </dl>
@@ -1276,7 +1276,7 @@ function RulesAndUpdates() {
       {data && (
         <>
           <p className="muted small">
-            Embedded copy from zap-extensions {data.embedded_commit.slice(0, 10)}; downloads go to <span className="mono">{data.dir}</span>. New
+            Embedded copy from zap-extensions {(data.embedded_commit ?? "").slice(0, 10)}; downloads go to <span className="mono">{data.dir}</span>. New
             data applies to commands started afterwards (restart a running proxy).
           </p>
           <table className="set-table">
@@ -1289,10 +1289,10 @@ function RulesAndUpdates() {
               </tr>
             </thead>
             <tbody>
-              {data.files.map((f) => (
+              {(data.files ?? []).map((f) => (
                 <tr key={f.name}>
                   <td className="mono">{f.name}</td>
-                  <td>{f.rules.join(", ")}</td>
+                  <td>{(f.rules ?? []).join(", ")}</td>
                   <td>{f.active}</td>
                   <td className="right">
                     {f.entries}
@@ -1804,9 +1804,9 @@ function Project() {
           <dt>Name</dt>
           <dd>{e?.name ?? "unnamed"}</dd>
           <dt>Targets</dt>
-          <dd className="mono">{e?.include.join(", ") || "none (nothing can be sent)"}</dd>
+          <dd className="mono">{(e?.include ?? []).join(", ") || "none (nothing can be sent)"}</dd>
           <dt>Excluded</dt>
-          <dd className="mono">{e?.exclude.join(", ") || "none"}</dd>
+          <dd className="mono">{(e?.exclude ?? []).join(", ") || "none"}</dd>
           <dt>System scope</dt>
           <dd className="mono">{eng.system_file ?? (eng.system ? "set" : "none")}</dd>
           <dt>Enforced</dt>

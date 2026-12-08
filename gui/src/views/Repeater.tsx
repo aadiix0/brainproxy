@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { bodyText, cancelCli, isBinary, MAX_BODY, run, textBytes, withScheme, type HistoryEntry } from "../api";
 import { useApp, type RepeaterTab } from "../store";
+import { AnchoredPopover } from "../ui/AnchoredPopover";
 import { copyAsCurl, CurlDialog } from "../ui/CurlDialog";
 import { DataTable, type Column } from "../ui/DataTable";
-import { HttpView, normalize } from "../ui/HttpView";
+import { HttpView, normalize, type SelectionInfo } from "../ui/HttpView";
 import { splitRaw } from "../ui/message";
+import { Menu, useMenu, type MenuItem } from "../ui/Menu";
 import { Split } from "../ui/Split";
 import { confirm } from "../ui/Confirm";
 import { useActions, useKeyLabel, withKey } from "../ui/useActions.ts";
 import { define } from "../ui/actions.ts";
 import { beginCall, closeQuestion, endCall, failureText, forgetTab, replayCalls, stopCall, tabSlot, useTabSlot } from "./replayCalls";
 import { EnvironmentPicker, useEnvironments } from "./Environments.tsx";
-import { firstVariable, groupTargetProblem, previewNote, targetToSend } from "./environments.ts";
+import { find as findEnvironment, firstVariable, groupTargetProblem, NEW_VARIABLE, previewNote, setArgs, targetToSend } from "./environments.ts";
 import { activeLabels, chosenEnvironment, curlOptions, optionsProblem, requestToSend, sendArgs, sendsAsTyped, sentWithNote } from "./replayOptions";
 import { PocDialog } from "./PocDialog";
 import type { PocKind, PocSource } from "./poc.ts";
@@ -20,7 +22,6 @@ import {
   openable,
   patchOpen,
   plannedTechnique,
-  RACE_MAX_HTTP2,
   RACE_MIN,
   raceGroupArgs,
   raceResultForRequest,
@@ -30,7 +31,6 @@ import {
   raceRows,
   raceSummary,
   sentRequestLine,
-  shapeLabel,
   syncNote,
   techniqueLabel,
   type Raced,
@@ -50,7 +50,7 @@ import {
   type Connections,
   type SequenceResult,
 } from "./sequence";
-import { OptionsRow, OptionsToggle, useSendOptions } from "./SendOptions";
+import { SendSettingsPopover, useSendOptions } from "./SendOptions";
 import { draftFromRequest } from "./manualFinding";
 import { readSummary, type SseRead } from "./sse";
 import { BLANK_HANDSHAKE } from "./ws";
@@ -58,16 +58,51 @@ import { WsReplayTab } from "./WebSockets";
 import { openVerifyDiff, verifyFinding } from "./PayloadCompare.tsx";
 import { markRanges } from "./payloadMarks.ts";
 import { verdictLine } from "./verifyFinding.ts";
+import { buildTargetUrl, parseTargetParts } from "./httpMessage.ts";
+import { RepeaterInspector } from "./RepeaterInspector.tsx";
+import { RepeaterNotes } from "./RepeaterNotes.tsx";
+import { RepeaterCustomActions, createScopedCliFetch } from "./RepeaterCustomActions.tsx";
+import { loadCustomActions, runCustomActionHook } from "./customActions.ts";
+import {
+  TAB_COLORS,
+  buildTabStrip,
+  clampDrawerWidth,
+  closeOtherKeys,
+  closeRightKeys,
+  distinctGroups,
+  duplicateTabTitle,
+  loadRepeaterLayout,
+  moveTabToGroup,
+  reorderTabsInStrip,
+  saveRepeaterLayout,
+  searchTabs,
+  summarizeSnapshot,
+  tabColorCss,
+  type DrawerPanel,
+  type RepeaterLayoutPrefs,
+} from "./repeaterLayout.ts";
+
+export interface RedirectHop {
+  id: number | null;
+  status: number;
+  url: string;
+  location: string;
+  duration_ms?: number;
+}
 
 /** `stream` when the response was an event stream, read for a bounded time. */
 type SendResult = Pick<HistoryEntry, "id" | "url" | "duration_ms" | "response"> & {
   stream?: SseRead | null;
   /** Why HTTP/3 wasn't used (sent over TCP instead), or an Alt-Svc endpoint the scope refused. */
   http3_notes?: string[];
+  /** Redirect chain when follow_redirects followed 3xx hops. */
+  redirects?: RedirectHop[];
 };
 
 interface Sent {
+  timestamp: number;
   raw: string;
+  target: string;
   /** What was actually sent (after auto URL-encoding, or with a CRLF head when sent as typed) and how many characters were encoded. */
   sent: string;
   encoded: number;
@@ -86,7 +121,7 @@ const BLANK = "GET / HTTP/1.1\nHost: \nUser-Agent: brainproxy\nAccept: */*\n\n";
 function responseText(r: SendResult | null): string {
   const resp = r?.response;
   if (!resp) return "";
-  return `HTTP/1.1 ${resp.status} ${resp.reason}\n${resp.headers.join("\n")}\n\n${bodyText(resp.body)}`;
+  return `HTTP/1.1 ${resp.status} ${resp.reason}\n${(resp.headers ?? []).join("\n")}\n\n${bodyText(resp.body)}`;
 }
 
 /** scheme://host from the Host header, for requests typed by hand. */
@@ -96,28 +131,153 @@ function guessTarget(raw: string, current: string): string {
   return host ? `${/:443$/.test(host) ? "https" : "http"}://${host.replace(/:443$/, "")}` : "";
 }
 
+function compactTargetLabel(target: string, raw: string): string {
+  const eff = target.trim() || guessTarget(raw, "");
+  return eff || "Not specified";
+}
+
 export function RepeaterView() {
   const app = useApp();
   const tabs = app.repeater;
   const active = tabs.find((t) => t.key === app.repeaterActive) ?? tabs[tabs.length - 1];
-  // The other HTTP tabs in the active tab's group, to race or send in order with it.
+  // The other HTTP tabs selected for Race / Send in order.
   const [grouped, setGrouped] = useState<number[]>([]);
+  const manualBatchRef = useRef(false);
+  const [authProfiles, setAuthProfiles] = useState<string[]>([]);
   const [pasting, setPasting] = useState(false);
+  const [layoutPrefs, setLayoutPrefs] = useState<RepeaterLayoutPrefs>(loadRepeaterLayout);
+  const [renamingKey, setRenamingKey] = useState<number | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [dragKey, setDragKey] = useState<number | null>(null);
+  const [dragOverKey, setDragOverKey] = useState<number | null>(null);
+  const [dragOverGroup, setDragOverGroup] = useState<string | null>(null);
+
+  const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [tabSearchOpen, setTabSearchOpen] = useState(false);
+  const [tabSearchQuery, setTabSearchQuery] = useState("");
+  const [groupDialog, setGroupDialog] = useState<{ keys: number[]; initial: string } | null>(null);
+  const [groupDraft, setGroupDraft] = useState("");
+
   const curlButton = useRef<HTMLButtonElement>(null);
-  useEffect(() => setGrouped([]), [app.project]);
+  const tabSearchBtnRef = useRef<HTMLButtonElement>(null);
+  const commitActiveRef = useRef<(() => void) | null>(null);
+  const { menu: tabMenu, open: openTabMenu, close: closeTabMenu } = useMenu();
+
+  useEffect(() => {
+    setGrouped([]);
+    manualBatchRef.current = false;
+  }, [app.project]);
+
+  useEffect(() => {
+    let live = true;
+    run<{ profiles?: { name: string }[] }>(["auth", "list"], { project: app.project })
+      .then((d) => {
+        if (live) setAuthProfiles((d.profiles ?? []).map((p) => p.name).filter(Boolean));
+      })
+      .catch(() => {
+        if (live) setAuthProfiles([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, [app.project, app.tab]);
+
+  // Keep auto-batch synced with named tab group unless manually overridden via checklist.
+  useEffect(() => {
+    if (manualBatchRef.current || !active) return;
+    if (active.ws) {
+      setGrouped([]);
+      return;
+    }
+    const g = active.group?.trim();
+    if (!g) {
+      setGrouped([]);
+      return;
+    }
+    const peers = tabs.filter((t) => !t.ws && t.key !== active.key && t.group?.trim() === g).map((t) => t.key);
+    setGrouped(peers);
+  }, [active?.key, active?.group, active?.ws, tabs]);
+
+  const updateLayout = useCallback((patch: Partial<RepeaterLayoutPrefs>) => {
+    setLayoutPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveRepeaterLayout(next);
+      return next;
+    });
+  }, []);
+
+  const toggleGroupCollapsed = (groupName: string) => {
+    updateLayout({
+      collapsedGroups: {
+        ...layoutPrefs.collapsedGroups,
+        [groupName]: !layoutPrefs.collapsedGroups[groupName],
+      },
+    });
+  };
 
   const newTab = () => app.sendToRepeater({ raw: BLANK, target: "" });
   const newWsTab = () => app.sendToRepeater({ raw: BLANK_HANDSHAKE, target: "", ws: [], title: `WS ${tabs.length + 1}` });
+
+  const duplicateTab = (src: RepeaterTab, cleanClone: boolean) => {
+    if (active && src.key === active.key) commitActiveRef.current?.();
+    const latest = app.repeater.find((t) => t.key === src.key) ?? src;
+    app.sendToRepeater({
+      raw: latest.raw,
+      target: latest.target,
+      ws: latest.ws ? [...latest.ws] : undefined,
+      binary: latest.binary,
+      title: duplicateTabTitle(latest.title),
+      options: latest.options ? { ...latest.options } : undefined,
+      color: cleanClone ? undefined : latest.color,
+      group: cleanClone ? undefined : latest.group,
+      notes: cleanClone ? "" : latest.notes,
+    });
+  };
+
+  const closeManyTabs = async (keys: number[]) => {
+    if (keys.length === 0) return;
+    for (const k of keys) {
+      const q = closeQuestion(k);
+      if (q && !(await confirm(q.title, q.message, "Stop and close", "Keep open"))) return;
+    }
+    for (const k of keys) forgetTab(k, cancelCli);
+    const killSet = new Set(keys);
+    setGrouped((cur) => cur.filter((k) => !killSet.has(k)));
+    app.setRepeater((ts) => {
+      const rest = ts.filter((t) => !killSet.has(t.key));
+      if (active && killSet.has(active.key)) {
+        app.setRepeaterActive(rest[rest.length - 1]?.key ?? 0);
+      }
+      return rest;
+    });
+  };
+
   const closeTab = async (key: number) => {
-    // Closing stops a send still running, which may already have reached the server.
-    const q = closeQuestion(key);
-    if (q && !(await confirm(q.title, q.message, "Stop and close", "Keep open"))) return;
-    forgetTab(key, cancelCli);
-    setGrouped((keys) => keys.filter((k) => k !== key));
-    app.setRepeater((ts) => ts.filter((t) => t.key !== key));
-    if (key === active?.key) {
-      const rest = tabs.filter((t) => t.key !== key);
-      app.setRepeaterActive(rest[rest.length - 1]?.key ?? 0);
+    await closeManyTabs([key]);
+  };
+
+  const startRename = (t: RepeaterTab) => {
+    setRenamingKey(t.key);
+    setRenameDraft(t.title);
+  };
+
+  const commitRename = () => {
+    if (renamingKey == null) return;
+    const clean = renameDraft.trim();
+    if (clean) {
+      app.setRepeater((ts) => ts.map((t) => (t.key === renamingKey ? { ...t, title: clean } : t)));
+    }
+    setRenamingKey(null);
+  };
+
+  const updateTabMeta = (keys: number[], patch: Partial<Pick<RepeaterTab, "color" | "group">>) => {
+    const keySet = new Set(keys);
+    app.setRepeater((ts) => ts.map((t) => (keySet.has(t.key) ? { ...t, ...patch } : t)));
+    if (typeof patch.group === "string" && patch.group.trim()) {
+      const g = patch.group.trim();
+      if (layoutPrefs.emptyGroups.includes(g)) {
+        updateLayout({ emptyGroups: layoutPrefs.emptyGroups.filter((x) => x !== g) });
+      }
     }
   };
 
@@ -140,53 +300,438 @@ export function RepeaterView() {
     { id: "replay.previous", title: "Previous Replay tab", group: "Replay", where: "repeater", keys: "Mod+PageUp", disabled: noTabs, run: () => step(-1) },
   ]);
 
+  const existingGroups = useMemo(() => distinctGroups(tabs, layoutPrefs.emptyGroups), [tabs, layoutPrefs.emptyGroups]);
+  const stripItems = useMemo(
+    () => buildTabStrip(tabs, layoutPrefs.collapsedGroups, layoutPrefs.emptyGroups),
+    [tabs, layoutPrefs.collapsedGroups, layoutPrefs.emptyGroups],
+  );
+  const filteredTabs = useMemo(() => searchTabs(tabs, tabSearchQuery), [tabs, tabSearchQuery]);
+
+  const openContextForTab = (e: React.MouseEvent, t: RepeaterTab) => {
+    e.preventDefault();
+    const isGrouped = grouped.includes(t.key);
+    const items: (MenuItem | "-")[] = [
+      { label: "Rename tab", action: () => startRename(t) },
+      { label: "Duplicate tab", action: () => duplicateTab(t, false) },
+      { label: "Clone to new tab (clean)", action: () => duplicateTab(t, true) },
+      {
+        label: "Tab color",
+        children: TAB_COLORS.map((c) => ({
+          label: (t.color ?? "") === c.id ? `✓ ${c.label}` : c.label,
+          action: () => updateTabMeta([t.key], { color: c.id || undefined }),
+        })),
+      },
+      {
+        label: "Group",
+        children: [
+          ...existingGroups.map((g) => ({
+            label: t.group === g ? `✓ ${g}` : `Move to "${g}"`,
+            action: () => updateTabMeta([t.key], { group: g }),
+          })),
+          ...(existingGroups.length > 0 ? ["-" as const] : []),
+          {
+            label: "New group…",
+            action: () => {
+              setGroupDraft(t.group ?? "");
+              setGroupDialog({ keys: [t.key], initial: t.group ?? "" });
+            },
+          },
+          ...(t.group
+            ? [{ label: "Remove from group", action: () => updateTabMeta([t.key], { group: undefined }) }]
+            : []),
+        ],
+      },
+      ...(!t.ws && active && t.key !== active.key
+        ? [{
+            label: isGrouped ? "✓ Include in Race / Order group" : "Include in Race / Order group",
+            action: () => {
+              manualBatchRef.current = true;
+              setGrouped((cur) => (cur.includes(t.key) ? cur.filter((k) => k !== t.key) : [...cur, t.key]));
+            },
+          }]
+        : []),
+      "-",
+      { label: "Close tab", action: () => void closeTab(t.key) },
+      {
+        label: "Close other tabs",
+        disabled: tabs.length <= 1,
+        action: () => void closeManyTabs(closeOtherKeys(tabs, t.key)),
+      },
+      {
+        label: "Close tabs to the right",
+        disabled: closeRightKeys(tabs, t.key).length === 0,
+        action: () => void closeManyTabs(closeRightKeys(tabs, t.key)),
+      },
+    ];
+    openTabMenu(e, items);
+  };
+
+  const openContextForGroup = (e: React.MouseEvent, groupName: string, keys: number[]) => {
+    e.preventDefault();
+    const httpKeys = tabs.filter((t) => keys.includes(t.key) && !t.ws).map((t) => t.key);
+    openTabMenu(e, [
+      {
+        label: layoutPrefs.collapsedGroups[groupName] ? "Expand group" : "Collapse group",
+        action: () => toggleGroupCollapsed(groupName),
+      },
+      {
+        label: "Select group for Race / Sequence",
+        disabled: httpKeys.length === 0,
+        action: () => {
+          if (httpKeys.length === 0) return;
+          manualBatchRef.current = false;
+          const nextActive = active && httpKeys.includes(active.key) ? active.key : httpKeys[0];
+          if (!active || active.key !== nextActive) app.setRepeaterActive(nextActive);
+          setGrouped(httpKeys.filter((k) => k !== nextActive));
+        },
+      },
+      ...(keys.length > 0
+        ? [
+            {
+              label: "Group color",
+              children: TAB_COLORS.map((c) => ({
+                label: c.label,
+                action: () => updateTabMeta(keys, { color: c.id || undefined }),
+              })),
+            },
+          ]
+        : []),
+      {
+        label: "Rename group…",
+        action: () => {
+          setGroupDraft(groupName);
+          setGroupDialog({ keys, initial: groupName });
+        },
+      },
+      "-",
+      keys.length > 0
+        ? {
+            label: "Ungroup tabs",
+            action: () => {
+              updateTabMeta(keys, { group: undefined });
+              if (layoutPrefs.emptyGroups.includes(groupName)) {
+                updateLayout({ emptyGroups: layoutPrefs.emptyGroups.filter((g) => g !== groupName) });
+              }
+            },
+          }
+        : {
+            label: "Delete empty group",
+            action: () => updateLayout({ emptyGroups: layoutPrefs.emptyGroups.filter((g) => g !== groupName) }),
+          },
+    ]);
+  };
+
   return (
     <div className="col fill">
-      <div className="subtabs">
-        {tabs.map((t) => (
-          <span key={t.key} style={{ display: "inline-flex", alignItems: "center" }}>
-            {!t.ws && (
-              <input
-                type="checkbox"
-                aria-label={`Include ${t.title} in the group`}
-                title="Group this tab with the active tab, to race them or send them in order, using the active tab's options"
-                checked={grouped.includes(t.key)}
-                onChange={(e) => setGrouped((keys) => e.target.checked ? [...keys, t.key] : keys.filter((k) => k !== t.key))}
-              />
-            )}
-            <button
-              className={t.key === active?.key ? "on" : ""}
-              title={activeLabels(t.options, t.ws ? "ws" : "http").join(", ") || undefined}
-              onClick={() => app.setRepeaterActive(t.key)}
-              onAuxClick={(e) => e.button === 1 && closeTab(t.key)}
-            >
-              {t.title}
-              <span
-                className="x"
-                title="Close"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTab(t.key);
+      <div className="subtabs repeater-subtabs">
+        <div className="subtabs-scroll">
+          {stripItems.map((entry) => {
+            if (entry.kind === "group") {
+              return (
+                <button
+                  key={`grp-${entry.name}`}
+                  type="button"
+                  className={`subtab-group${entry.collapsed ? " collapsed" : ""}${dragOverGroup === entry.name ? " drag-over" : ""}`}
+                  style={entry.colorCss ? { borderBottomColor: entry.colorCss } : undefined}
+                  onClick={() => toggleGroupCollapsed(entry.name)}
+                  onContextMenu={(e) => openContextForGroup(e, entry.name, entry.keys)}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragOverGroup !== entry.name) setDragOverGroup(entry.name);
+                  }}
+                  onDragLeave={() => setDragOverGroup((cur) => (cur === entry.name ? null : cur))}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (dragKey != null) {
+                      app.setRepeater((ts) => moveTabToGroup(ts, dragKey, entry.name));
+                      if (layoutPrefs.emptyGroups.includes(entry.name)) {
+                        updateLayout({ emptyGroups: layoutPrefs.emptyGroups.filter((g) => g !== entry.name) });
+                      }
+                    }
+                    setDragKey(null);
+                    setDragOverKey(null);
+                    setDragOverGroup(null);
+                  }}
+                  title={`Group "${entry.name}" (${entry.keys.length} tabs) — click to ${entry.collapsed ? "expand" : "collapse"}, drop a tab here to add, right-click for actions`}
+                >
+                  <span className="subtab-group-caret">{entry.collapsed ? "▸" : "▾"}</span>
+                  {entry.colorCss && <span className="tab-color-dot" style={{ background: entry.colorCss }} />}
+                  <span>{entry.name}</span>
+                  <span className="subtab-group-count">{entry.keys.length}</span>
+                </button>
+              );
+            }
+            const t = entry.tab;
+            const dotColor = tabColorCss(t.color);
+            const inBatch = grouped.includes(t.key);
+            const isRenaming = renamingKey === t.key;
+            return (
+              <div
+                key={t.key}
+                className={`subtab-item${entry.inGroup ? " in-group" : ""}${dragOverKey === t.key && dragKey !== t.key ? " drag-over" : ""}`}
+                draggable={!isRenaming}
+                onDragStart={() => {
+                  if (active && active.key === t.key) commitActiveRef.current?.();
+                  setDragKey(t.key);
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (dragOverKey !== t.key) setDragOverKey(t.key);
+                }}
+                onDragLeave={() => setDragOverKey((cur) => (cur === t.key ? null : cur))}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (dragKey != null && dragKey !== t.key) {
+                    app.setRepeater((ts) => reorderTabsInStrip(ts, dragKey, t.key));
+                  }
+                  setDragKey(null);
+                  setDragOverKey(null);
+                  setDragOverGroup(null);
+                }}
+                onDragEnd={() => {
+                  setDragKey(null);
+                  setDragOverKey(null);
+                  setDragOverGroup(null);
                 }}
               >
-                ×
-              </span>
+                {isRenaming ? (
+                  <input
+                    className="subtab-rename-input"
+                    autoFocus
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onBlur={commitRename}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") commitRename();
+                      if (e.key === "Escape") setRenamingKey(null);
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className={`${t.key === active?.key ? "on" : ""}${inBatch ? " in-batch" : ""}`}
+                    style={t.key === active?.key && dotColor ? { borderBottomColor: dotColor } : undefined}
+                    title={[activeLabels(t.options, t.ws ? "ws" : "http").join(", "), t.group ? `Group: ${t.group}` : ""].filter(Boolean).join(" · ") || "Double-click to rename, right-click for actions"}
+                    onClick={() => app.setRepeaterActive(t.key)}
+                    onDoubleClick={() => startRename(t)}
+                    onAuxClick={(e) => e.button === 1 && void closeTab(t.key)}
+                    onContextMenu={(e) => openContextForTab(e, t)}
+                  >
+                    {dotColor && <span className="tab-color-dot" style={{ background: dotColor }} />}
+                    {inBatch && <span className="tab-batch-dot" title="Included in Race / Order group" />}
+                    {t.title}
+                    <span
+                      className="x"
+                      title="Close"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void closeTab(t.key);
+                      }}
+                    >
+                      ×
+                    </span>
+                  </button>
+                )}
+              </div>
+            );
+          })}
+
+          <div className="popover-anchor">
+            <button
+              ref={curlButton}
+              type="button"
+              className={`subtab-plus${newMenuOpen ? " on" : ""}`}
+              onClick={() => setNewMenuOpen((v) => !v)}
+              title="New Replay tab (HTTP Request, WebSocket, cURL, or Group)"
+              aria-expanded={newMenuOpen}
+            >
+              + ▾
             </button>
-          </span>
-        ))}
-        <button onClick={newTab} title="New tab">
-          +
-        </button>
-        <button onClick={newWsTab} title="New WebSocket tab">
-          + WS
-        </button>
-        <button ref={curlButton} onClick={() => setPasting(true)} title="New tab from a pasted cURL command">
-          + cURL
-        </button>
+            <AnchoredPopover
+              open={newMenuOpen}
+              anchorRef={curlButton}
+              onClose={() => setNewMenuOpen(false)}
+              className="new-tab-popover"
+              role="menu"
+              ariaLabel="New tab options"
+            >
+              <button
+                type="button"
+                className="menu-item"
+                onClick={() => {
+                  newTab();
+                  setNewMenuOpen(false);
+                }}
+              >
+                New HTTP Request
+              </button>
+              <button
+                type="button"
+                className="menu-item"
+                onClick={() => {
+                  newWsTab();
+                  setNewMenuOpen(false);
+                }}
+              >
+                New WebSocket Tab
+              </button>
+              <button
+                type="button"
+                className="menu-item"
+                onClick={() => {
+                  setPasting(true);
+                  setNewMenuOpen(false);
+                }}
+              >
+                Paste cURL Command…
+              </button>
+              <div className="menu-sep" />
+              <button
+                type="button"
+                className="menu-item"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  setGroupDraft("");
+                  setGroupDialog({ keys: [], initial: "" });
+                }}
+              >
+                New Tab Group…
+              </button>
+            </AnchoredPopover>
+          </div>
+        </div>
+
+        <div className="subtabs-tools">
+          {layoutPrefs.headerCollapsed && active && (
+            <>
+              {active.target && (
+                <span className="compact-target-chip" title={active.target}>
+                  {compactTargetLabel(active.target, active.raw)}
+                </span>
+              )}
+              <button
+                type="button"
+                className="btn primary tiny compact-send-btn"
+                onClick={() => {
+                  commitActiveRef.current?.();
+                  window.dispatchEvent(new CustomEvent("brainproxy:replay:send"));
+                }}
+                title="Send active request (⌘/Ctrl+Enter)"
+              >
+                Send
+              </button>
+            </>
+          )}
+
+          <div className="popover-anchor">
+            <button
+              ref={tabSearchBtnRef}
+              type="button"
+              className={`icon-btn tiny${tabSearchOpen ? " active-accent" : ""}`}
+              onClick={() => {
+                if (!tabSearchOpen) commitActiveRef.current?.();
+                setTabSearchOpen((v) => !v);
+                setTabSearchQuery("");
+              }}
+              title="Search & switch open Replay tabs"
+              aria-label="Search Replay tabs"
+              aria-expanded={tabSearchOpen}
+            >
+              ⌕
+            </button>
+            <AnchoredPopover
+              open={tabSearchOpen}
+              anchorRef={tabSearchBtnRef}
+              onClose={() => setTabSearchOpen(false)}
+              align="right"
+              className="tab-search-popover"
+              role="dialog"
+              ariaLabel="Search Replay tabs"
+            >
+              <input
+                className="input tab-search-input"
+                autoFocus
+                placeholder="Filter tabs by title, target, group, notes, or request…"
+                value={tabSearchQuery}
+                onChange={(e) => setTabSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && filteredTabs.length > 0) {
+                    app.setRepeaterActive(filteredTabs[0].key);
+                    setTabSearchOpen(false);
+                  }
+                }}
+              />
+              <div className="tab-search-list">
+                {filteredTabs.length === 0 ? (
+                  <div className="muted small italic tab-search-empty">No matching tabs</div>
+                ) : (
+                  filteredTabs.map((t) => {
+                    const dot = tabColorCss(t.color);
+                    return (
+                      <button
+                        key={t.key}
+                        type="button"
+                        className={`tab-search-row${t.key === active?.key ? " active" : ""}`}
+                        onClick={() => {
+                          app.setRepeaterActive(t.key);
+                          setTabSearchOpen(false);
+                        }}
+                      >
+                        <div className="tab-search-row-top">
+                          {dot && <span className="tab-color-dot" style={{ background: dot }} />}
+                          <span className="tab-search-title">{t.title}</span>
+                          {t.group && <span className="tag">{t.group}</span>}
+                          {t.ws && <span className="tag">WS</span>}
+                        </div>
+                        <div className="muted small mono tab-search-sub">{t.target || "(no target)"}</div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </AnchoredPopover>
+          </div>
+
+          <button
+            type="button"
+            className="icon-btn tiny"
+            onClick={() => updateLayout({ headerCollapsed: !layoutPrefs.headerCollapsed })}
+            title={layoutPrefs.headerCollapsed ? "Expand Replay toolbar" : "Collapse Replay toolbar to maximize editor height"}
+            aria-label={layoutPrefs.headerCollapsed ? "Expand toolbar" : "Collapse toolbar"}
+          >
+            {layoutPrefs.headerCollapsed ? "⌄" : "⌃"}
+          </button>
+        </div>
       </div>
+
       {active ? (
-        // key: each tab has its own editor state and send history.
-        active.ws ? <WsReplayTab key={active.key} tab={active} /> : <RepeaterTabView key={active.key} tab={active} grouped={grouped} />
+        active.ws ? (
+          <WsReplayTab
+            key={active.key}
+            tab={active}
+            authProfiles={authProfiles}
+            layoutPrefs={layoutPrefs}
+            updateLayout={updateLayout}
+            registerCommit={(fn) => { commitActiveRef.current = fn; }}
+          />
+        ) : (
+          <RepeaterTabView
+            key={active.key}
+            tab={active}
+            grouped={grouped}
+            setGrouped={(next) => {
+              manualBatchRef.current = true;
+              setGrouped(next);
+            }}
+            resetManualBatch={() => {
+              manualBatchRef.current = false;
+            }}
+            authProfiles={authProfiles}
+            layoutPrefs={layoutPrefs}
+            updateLayout={updateLayout}
+            registerCommit={(fn) => { commitActiveRef.current = fn; }}
+          />
+        )
       ) : (
         <div className="blank">
           <p>Send a request here from Traffic (right-click → Send to Replay, or double-click), or</p>
@@ -201,7 +746,79 @@ export function RepeaterView() {
           </button>
         </div>
       )}
+
       {pasting && <CurlDialog close={() => setPasting(false)} opener={curlButton} />}
+
+      {groupDialog && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Tab group" onMouseDown={() => setGroupDialog(null)}>
+          <div className="modal-box" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span>{groupDialog.initial ? "Rename Tab Group" : groupDialog.keys.length === 0 ? "Create Tab Group" : "Assign Tab Group"}</span>
+              <button type="button" className="icon-btn tiny" onClick={() => setGroupDialog(null)} aria-label="Close">×</button>
+            </div>
+            <div className="modal-body">
+              <label className="label" htmlFor="group-name-input">Group name</label>
+              <input
+                id="group-name-input"
+                className="input"
+                autoFocus
+                placeholder="e.g. Auth Flow, Admin Endpoints, Checkout…"
+                value={groupDraft}
+                onChange={(e) => setGroupDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    const clean = groupDraft.trim();
+                    if (groupDialog.keys.length === 0) {
+                      if (clean && !layoutPrefs.emptyGroups.includes(clean)) {
+                        updateLayout({
+                          emptyGroups: [...layoutPrefs.emptyGroups, clean],
+                          collapsedGroups: { ...layoutPrefs.collapsedGroups, [clean]: false },
+                        });
+                      }
+                    } else {
+                      if (groupDialog.initial && clean && groupDialog.initial !== clean && layoutPrefs.collapsedGroups[groupDialog.initial]) {
+                        const { [groupDialog.initial]: was, ...rest } = layoutPrefs.collapsedGroups;
+                        updateLayout({ collapsedGroups: { ...rest, [clean]: was } });
+                      }
+                      updateTabMeta(groupDialog.keys, { group: clean || undefined });
+                    }
+                    setGroupDialog(null);
+                  }
+                }}
+              />
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn small" onClick={() => setGroupDialog(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn primary small"
+                onClick={() => {
+                  const clean = groupDraft.trim();
+                  if (groupDialog.keys.length === 0) {
+                    if (clean && !layoutPrefs.emptyGroups.includes(clean)) {
+                      updateLayout({
+                        emptyGroups: [...layoutPrefs.emptyGroups, clean],
+                        collapsedGroups: { ...layoutPrefs.collapsedGroups, [clean]: false },
+                      });
+                    }
+                  } else {
+                    if (groupDialog.initial && clean && groupDialog.initial !== clean && layoutPrefs.collapsedGroups[groupDialog.initial]) {
+                      const { [groupDialog.initial]: was, ...rest } = layoutPrefs.collapsedGroups;
+                      updateLayout({ collapsedGroups: { ...rest, [clean]: was } });
+                    }
+                    updateTabMeta(groupDialog.keys, { group: clean || undefined });
+                  }
+                  setGroupDialog(null);
+                }}
+              >
+                Save Group
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <Menu menu={tabMenu} close={closeTabMenu} />
     </div>
   );
 }
@@ -216,17 +833,27 @@ const IN_ORDER: Record<Connections, { id: string; title: string; group: string; 
 // Proof-of-concept pages of the tab's request (views/PocDialog.tsx): nothing is sent.
 const CSRF_POC = { id: "replay.csrfPoc", title: "CSRF proof of concept of this request…", group: "Replay", where: "repeater", keywords: "poc page form" } as const;
 const CLICKJACKING_POC = { id: "replay.clickjackingPoc", title: "Clickjacking proof of concept of this request's URL…", group: "Replay", where: "repeater", keywords: "poc page frame" } as const;
+const INSPECTOR_TOGGLE = { id: "replay.inspector", title: "Toggle Inspector drawer", group: "Replay", where: "repeater", keywords: "headers params cookies decoder" } as const;
+const NOTES_TOGGLE = { id: "replay.notes", title: "Toggle Notes drawer", group: "Replay", where: "repeater", keywords: "markdown annotations" } as const;
+const ACTIONS_TOGGLE = { id: "replay.actions", title: "Toggle Custom Actions drawer", group: "Replay", where: "repeater", keywords: "script hook transform" } as const;
+const HIST_BACK = { id: "replay.historyBack", title: "Previous request snapshot", group: "Replay", where: "repeater", keywords: "history back" } as const;
+const HIST_FWD = { id: "replay.historyFwd", title: "Next request snapshot", group: "Replay", where: "repeater", keywords: "history forward" } as const;
 define([
   { ...SEND, hidden: true },
   { ...STOP, hidden: true },
   { ...CSRF_POC, hidden: true },
   { ...CLICKJACKING_POC, hidden: true },
   ...CONNECTIONS.map((c) => ({ ...IN_ORDER[c], hidden: true })),
+  { ...INSPECTOR_TOGGLE, hidden: true },
+  { ...NOTES_TOGGLE, hidden: true },
+  { ...ACTIONS_TOGGLE, hidden: true },
+  { ...HIST_BACK, hidden: true },
+  { ...HIST_FWD, hidden: true },
 ]);
 
-const AUTO_ENCODE = "repeater-auto-encode";
 const RACE_COUNT = "repeater-race-count";
 const IN_ORDER_OVER = "repeater-in-order-connections";
+const MAX_PERSISTED_HIST = 25;
 
 const RACE_COLUMNS: Column<RaceRow>[] = [
   { key: "idx", label: "#", width: 50, value: (r) => r.idx + 1, align: "right" },
@@ -237,37 +864,125 @@ const RACE_COLUMNS: Column<RaceRow>[] = [
   { key: "differs", label: "", width: 120, value: (r) => (r.differs ? 1 : 0), render: (r) => (r.differs ? <span className="race-differs-tag">differs</span> : "") },
 ];
 
-function storedAutoEncode(): boolean {
+interface SentHistoryState {
+  list: Sent[];
+  at: number;
+  draft: { raw: string; target: string } | null;
+}
+
+function historyStorageKey(project: string, tab: RepeaterTab): string {
+  return `brainproxy.repeater.history.v1:${project || "_default"}:${tab.id ?? tab.key}`;
+}
+
+function compactSentForStorage(list: Sent[]): Sent[] {
+  return list.slice(-MAX_PERSISTED_HIST).map((s) => {
+    const resp = s.result?.response;
+    const rawContent = resp?.body?.content;
+    if (typeof rawContent === "string" && rawContent.length > 60_000) {
+      return {
+        ...s,
+        result: s.result
+          ? {
+              ...s.result,
+              response: {
+                ...resp!,
+                body: { ...resp!.body, content: rawContent.slice(0, 60_000), truncated: true },
+              },
+            }
+          : null,
+      };
+    }
+    return s;
+  });
+}
+
+function loadPersistedHistory(project: string, tab: RepeaterTab): SentHistoryState | null {
   try {
-    return localStorage.getItem(AUTO_ENCODE) !== "off";
+    const raw = localStorage.getItem(historyStorageKey(project, tab));
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (!p || !Array.isArray(p.list)) return null;
+    return {
+      list: p.list,
+      at: typeof p.at === "number" ? Math.max(-1, Math.min(p.at, p.list.length)) : p.list.length - 1,
+      draft: p.draft && typeof p.draft.raw === "string" ? p.draft : null,
+    };
   } catch {
-    return true;
+    return null;
   }
 }
 
-// Send history survives switching tabs (the tab view remounts), keyed by tab; so does a send
-// or race in flight, so its result lands in its tab and Stop stays (replayCalls.ts). A race
-// can run for a while: coming back to its tab shows it still running.
-const sentByTab = tabSlot<{ list: Sent[]; at: number }>({ list: [], at: -1 });
+function persistHistory(project: string, tab: RepeaterTab, state: SentHistoryState): void {
+  try {
+    const payload = {
+      list: compactSentForStorage(state.list),
+      at: state.at,
+      draft: state.draft,
+    };
+    localStorage.setItem(historyStorageKey(project, tab), JSON.stringify(payload));
+  } catch {}
+}
 
-function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[] }) {
+// Send history survives switching tabs (the tab view remounts), keyed by tab; so does a send
+// or race in flight, so its result lands in its tab and Stop stays (replayCalls.ts).
+const sentByTab = tabSlot<SentHistoryState>({ list: [], at: -1, draft: null });
+const verdictByTab = tabSlot<"reproduced" | "not_reproduced" | null>(null);
+const singlePaneByTab = tabSlot<"req" | "resp">("req");
+
+function RepeaterTabView({
+  tab,
+  grouped,
+  setGrouped,
+  resetManualBatch,
+  authProfiles,
+  layoutPrefs,
+  updateLayout,
+  registerCommit,
+}: {
+  tab: RepeaterTab;
+  grouped: number[];
+  setGrouped: (next: number[] | ((cur: number[]) => number[])) => void;
+  resetManualBatch: () => void;
+  authProfiles: string[];
+  layoutPrefs: RepeaterLayoutPrefs;
+  updateLayout: (patch: Partial<RepeaterLayoutPrefs>) => void;
+  registerCommit: (fn: (() => void) | null) => void;
+}) {
   const app = useApp();
-  // Pinned to this project: another may be open by the time a send or race ends.
   const { project } = app;
   const [raw, setRaw] = useState(tab.raw);
   const [target, setTarget] = useState(tab.target);
-  const [autoEncode, setAutoEncode] = useState(storedAutoEncode);
+  const [notes, setNotes] = useState(tab.notes ?? "");
   const [options, setOptions] = useSendOptions(tab);
-  const [showOptions, setShowOptions] = useState(false);
+  const autoEncode = options.autoEncode;
   const optionsId = useId();
   const [environments, refreshEnvironments] = useEnvironments();
   const environment = chosenEnvironment(options);
-  // Something Send would replace, for what is made of the request without replacing it: its
-  // values are the CLI's to write in, and a secret's never leaves it.
   const variable = environment ? firstVariable(`${raw}\n${target}`) : undefined;
   const [sent, setSent] = useTabSlot(sentByTab, tab.key);
-  const current = sent.list[sent.at];
-  // The send in flight, so Stop can cancel it (a long timeout would otherwise hold the tab).
+  const [verdictBadge] = useTabSlot(verdictByTab, tab.key);
+  const [singlePane, setSinglePane] = useTabSlot(singlePaneByTab, tab.key);
+  const [actionsRevision, setActionsRevision] = useState(0);
+  const [inspectedHop, setInspectedHop] = useState<{ hop: RedirectHop; entry: HistoryEntry } | null>(null);
+
+  // Hydrate persisted snapshot history once per tab session if empty.
+  useEffect(() => {
+    const cur = sentByTab.get(tab.key);
+    if (cur.list.length > 0) return;
+    const saved = loadPersistedHistory(project, tab);
+    if (saved && saved.list.length > 0) {
+      sentByTab.update(tab.key, () => saved);
+    }
+  }, [project, tab.key, tab.id]);
+
+  // Persist snapshot history when updated.
+  useEffect(() => {
+    if (sent.list.length > 0 || sent.draft) {
+      persistHistory(project, tab, sent);
+    }
+  }, [project, tab.key, tab.id, sent]);
+
+  const current = sent.at >= 0 && sent.at < sent.list.length ? sent.list[sent.at] : undefined;
   const [call] = useTabSlot(replayCalls, tab.key);
   const busy = call != null;
   const racing = busy && call.startsWith("replay-race-");
@@ -287,25 +1002,60 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
     }
   });
 
-  // Keep the edited request in the shared tab list so it survives tab switches. Unchanged
-  // tabs return the same array, so React skips the update; a new array every time changed
-  // the app state, which re-ran this effect every 300 ms and re-ran other views' effects too.
-  // Passed up 300 ms after typing, and at once on unmount or when the tabs are saved on close.
+  // Popover & pane state
+  const [showSendSettings, setShowSendSettings] = useState(false);
+  const [showGroupMenu, setShowGroupMenu] = useState(false);
+  const [showTargetPop, setShowTargetPop] = useState(false);
+  const [showHelpPop, setShowHelpPop] = useState(false);
+  const [showBackHist, setShowBackHist] = useState(false);
+  const [showFwdHist, setShowFwdHist] = useState(false);
+  const [showRailSettings, setShowRailSettings] = useState(false);
+  const [targetDraft, setTargetDraft] = useState(() => parseTargetParts(target || guessTarget(raw, "")));
+  const [selState, setSelState] = useState<{
+    req: SelectionInfo;
+    resp: SelectionInfo;
+    active: "req" | "resp";
+  }>({
+    req: { text: "", start: 0, end: 0, chars: 0, bytes: 0 },
+    resp: { text: "", start: 0, end: 0, chars: 0, bytes: 0 },
+    active: "req",
+  });
+  const applyReqSelectionRef = useRef<((replacement: string) => void) | null>(null);
+
+  const sendSettingsBtnRef = useRef<HTMLButtonElement>(null);
+  const groupMenuBtnRef = useRef<HTMLButtonElement>(null);
+  const targetPopBtnRef = useRef<HTMLButtonElement>(null);
+  const helpPopBtnRef = useRef<HTMLButtonElement>(null);
+  const backHistBtnRef = useRef<HTMLButtonElement>(null);
+  const fwdHistBtnRef = useRef<HTMLButtonElement>(null);
+  const railSetBtnRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!showTargetPop) {
+      setTargetDraft(parseTargetParts(target || guessTarget(raw, "")));
+    }
+  }, [target, raw, showTargetPop]);
+
+  // Keep edited request, target, and notes synced to shared tab list.
   const { setRepeater, addReplayEditor } = app;
-  const edits = useRef({ raw, target });
-  edits.current = { raw, target };
+  const edits = useRef({ raw, target, notes });
+  edits.current = { raw, target, notes };
   const commit = useCallback(() => {
-    const { raw, target } = edits.current;
+    const { raw, target, notes } = edits.current;
     setRepeater((ts) => {
       const cur = ts.find((x) => x.key === tab.key);
-      if (!cur || (cur.raw === raw && cur.target === target)) return ts;
-      return ts.map((x) => (x.key === tab.key ? { ...x, raw, target } : x));
+      if (!cur || (cur.raw === raw && cur.target === target && (cur.notes ?? "") === notes)) return ts;
+      return ts.map((x) => (x.key === tab.key ? { ...x, raw, target, notes } : x));
     });
   }, [tab.key, setRepeater]);
   useEffect(() => {
+    registerCommit(commit);
+    return () => registerCommit(null);
+  }, [registerCommit, commit]);
+  useEffect(() => {
     const t = setTimeout(commit, 300);
     return () => clearTimeout(t);
-  }, [raw, target, commit]);
+  }, [raw, target, notes, commit]);
   useEffect(() => {
     const remove = addReplayEditor(commit);
     return () => {
@@ -314,37 +1064,112 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
     };
   }, [addReplayEditor, commit]);
 
+  // Environment dict & setter for Custom Actions (available to pre-send / post-response hooks too)
+  const activeEnvName = environment || environments?.in_use || "";
+  const envDict = useMemo(() => {
+    const found = activeEnvName ? findEnvironment(environments, activeEnvName) : undefined;
+    const dict: Record<string, string> = {};
+    for (const v of found?.variables ?? []) {
+      if (!v.secret && v.value !== undefined) dict[v.name] = v.value;
+    }
+    return dict;
+  }, [environments, activeEnvName]);
+
+  const handleSetEnv = useCallback(async (name: string, value: string) => {
+    if (!activeEnvName) {
+      app.toast("Select an environment in Target settings first to store variables", "error");
+      return;
+    }
+    const built = setArgs(activeEnvName, { ...NEW_VARIABLE, name, value });
+    await run(built.args, { project, ...(built.env ? { env: built.env } : {}) });
+    refreshEnvironments();
+  }, [activeEnvName, app, project, refreshEnvironments]);
+
   const send = async () => {
-    const to = targetToSend(guessTarget(raw, target), environment);
-    if (!to) return app.toast("Set a target (scheme://host[:port]) or a Host header", "error");
+    commit();
+    setInspectedHop(null);
+    let effRaw = raw;
+    let effTarget = targetToSend(guessTarget(effRaw, target), environment);
+    if (!effTarget) return app.toast("Set a target (scheme://host[:port]) or a Host header", "error");
     const problem = optionsProblem(options);
     if (problem) return app.toast(problem, "error");
-    setTarget(to);
-    const { text: sent, encoded } = requestToSend(raw, { binary: tab.binary, autoEncode, options });
+
+    const customActions = loadCustomActions(project);
+    if (customActions.some((a) => a.hook === "pre-send")) {
+      const preRes = await runCustomActionHook("pre-send", customActions, {
+        rawRequest: effRaw,
+        rawResponse: responseText(current?.result ?? null),
+        target: effTarget,
+        env: envDict,
+        onSetEnv: handleSetEnv,
+        onFetch: createScopedCliFetch(project),
+        skipLengthUpdate: options.noUpdateLength || sendsAsTyped(options),
+      });
+      if (!preRes.ok) {
+        return app.toast(`Pre-send action failed: ${preRes.error}`, "error");
+      }
+      if (preRes.changed) {
+        effRaw = preRes.rawRequest;
+        if (preRes.target) effTarget = preRes.target;
+        setRaw(effRaw);
+      }
+    }
+
+    setTarget(effTarget);
+    const { text: sentText, encoded } = requestToSend(effRaw, { binary: tab.binary, autoEncode, options });
     const labels = activeLabels(options, "http");
     const key = tab.key;
     const id = beginCall(key, "replay-send");
     let entry: Sent;
     try {
-      const result = await run<SendResult>(sendArgs(to, options), { stdin: textBytes(sent, tab.binary), call: id, project });
-      entry = { raw, sent, encoded, labels, result, error: null };
+      const result = await run<SendResult>(sendArgs(effTarget, options), { stdin: textBytes(sentText, tab.binary), call: id, project });
+      entry = { timestamp: Date.now(), raw: effRaw, target: effTarget, sent: sentText, encoded, labels, result, error: null };
       for (const note of result?.http3_notes ?? []) app.toast(`HTTP/3: ${note}`, "info");
     } catch (e: any) {
-      entry = { raw, sent, encoded, labels, result: null, error: failureText(e, "http") };
+      entry = { timestamp: Date.now(), raw: effRaw, target: effTarget, sent: sentText, encoded, labels, result: null, error: failureText(e, "http") };
     }
-    // Into the tab's history even if the view was remounted meanwhile; not if the tab closed.
-    if (endCall(key, id)) sentByTab.update(key, (s) => ({ list: [...s.list, entry], at: s.list.length }));
+    if (endCall(key, id)) {
+      // Branch cleanly when sending from an earlier snapshot index so linear order stays coherent.
+      sentByTab.update(key, (s) => {
+        const base = s.at >= 0 && s.at < s.list.length - 1 ? s.list.slice(0, s.at + 1) : s.list;
+        const nextList = [...base, entry].slice(-MAX_PERSISTED_HIST);
+        return { list: nextList, at: nextList.length - 1, draft: null };
+      });
+      if (layoutPrefs.paneLayout === "single") setSinglePane(() => "resp");
+
+      if (entry.result && customActions.some((a) => a.hook === "post-response")) {
+        const postRes = await runCustomActionHook("post-response", customActions, {
+          rawRequest: effRaw,
+          rawResponse: responseText(entry.result),
+          target: effTarget,
+          env: envDict,
+          onSetEnv: handleSetEnv,
+          onFetch: createScopedCliFetch(project),
+          skipLengthUpdate: options.noUpdateLength || sendsAsTyped(options),
+        });
+        if (!postRes.ok) {
+          app.toast(`Post-response action failed: ${postRes.error}`, "error");
+        } else if (postRes.changed) {
+          setRaw(postRes.rawRequest);
+          if (postRes.target && postRes.target !== effTarget) setTarget(postRes.target);
+        }
+      }
+    }
   };
 
-  // A finding's payload, found again in the request as edited (payloadMarks.ts).
+  useEffect(() => {
+    const handleReplaySend = () => {
+      if (!busy) void send();
+    };
+    window.addEventListener("brainproxy:replay:send", handleReplaySend);
+    return () => window.removeEventListener("brainproxy:replay:send", handleReplaySend);
+  }, [send, busy]);
+
   const ranges = useMemo(() => markRanges(normalize(raw), tab.marks), [raw, tab.marks]);
 
-  // A tab opened from a finding: the request the scan started from and this tab's request (as
-  // Send would send it) go out now, through `findings verify`, and their responses open in Diff.
   const [comparing, setComparing] = useState(false);
   const compare = async () => {
     if (tab.finding == null) return;
-    // `findings verify` has no environment: it would send the names as they are.
     if (variable) return app.toast(`Compare with baseline doesn't replace variables (${variable}): write the value in, or choose no environment`, "error");
     const problem = optionsProblem(options);
     if (problem) return app.toast(problem, "error");
@@ -353,6 +1178,12 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
     try {
       const v = await verifyFinding(tab.finding, { stdin: textBytes(text, tab.binary), project });
       if (!v) return;
+      const reproduced = v.proof
+        ? v.proof.reproduced === true
+        : v.differences.evidence_only_with_payload != null
+          ? v.differences.evidence_only_with_payload
+          : v.differences.summary.length > 0;
+      verdictByTab.update(tab.key, () => (reproduced ? "reproduced" : "not_reproduced"));
       app.toast(`Finding #${v.id}: ${verdictLine(v)}`);
       await openVerifyDiff(app, v);
     } catch (e: any) {
@@ -362,7 +1193,6 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
     }
   };
 
-  // The request as Send would send it (auto URL-encoding, CRLF body), with the tab's options.
   const copyCurl = () => {
     const problem = optionsProblem(options);
     if (problem) return app.toast(problem, "error");
@@ -370,24 +1200,22 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
     copyAsCurl(requestToSend(raw, { binary: tab.binary, autoEncode, options }).text, withScheme(guessTarget(raw, target)), tab.binary, app.toast, curlOptions(options));
   };
 
-  // The request as Send would send it (but for its variables), for a proof-of-concept page;
-  // fixed while the dialog is open.
   const [poc, setPoc] = useState<{ kind: PocKind; source: PocSource } | null>(null);
   const openPoc = (kind: PocKind) => {
     if (variable) app.toast(`The page has ${variable} as typed: variables aren't replaced in it`);
     setPoc({ kind, source: { raw: requestToSend(raw, { binary: tab.binary, autoEncode, options }).text, target: withScheme(guessTarget(raw, target)), binary: tab.binary } });
   };
 
-  // The active tab is primary; checked HTTP tabs follow it in tab order.
-  const groupTabs = [tab, ...app.repeater.filter((t) => t.key !== tab.key && !t.ws && grouped.includes(t.key))];
-  // Sent in order, the same tabs go left to right, wherever the active one is.
-  const orderedTabs = app.repeater.filter((t) => groupTabs.some((g) => g.key === t.key));
+  const otherHttpTabs = app.repeater.filter((t) => t.key !== tab.key && !t.ws);
+  const selectedSet = useMemo(() => new Set([tab.key, ...grouped]), [tab.key, grouped]);
+  // Preserve visual tab order so active-tab selection does not jump ahead of earlier tabs in a batch.
+  const groupTabs = useMemo(() => app.repeater.filter((t) => !t.ws && selectedSet.has(t.key)), [app.repeater, selectedSet]);
   const groupLines = groupTabs.map((t) => sentRequestLine(t.key === tab.key ? raw : t.raw, autoEncode && !sendsAsTyped(options)));
   const groupMax = groupRaceMax(groupLines, options.http2);
   const groupHttp2 = groupLines.some((line) => racesHttp2(line, options.http2));
-  // The group's requests as they would be sent, with the active tab's options.
-  const groupMembers = (tabs = groupTabs) =>
-    tabs.map((t) => {
+
+  const groupMembers = (list = groupTabs) =>
+    list.map((t) => {
       const source = t.key === tab.key ? raw : t.raw;
       return {
         tab: t,
@@ -396,14 +1224,12 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
         ...requestToSend(source, { binary: t.binary, autoEncode, options }),
       };
     });
-  // Why the group can't go: a tab without a target, or with another origin than the first
-  // member's (`what` names the tabs), one already sending, or the options.
+
   const groupProblem = (members: ReturnType<typeof groupMembers>, what: string): string | null => {
     const to = members[0].to;
     if (!to || members.some((m) => !m.to)) return "Set a target (scheme://host[:port]) or a Host header for every tab";
     const named = environment && groupTargetProblem(members.map((m) => m.to));
     if (named) return named;
-    // All one target with a variable: where it goes is known once the CLI replaces it.
     if (!(environment && firstVariable(to))) try {
       const origin = new URL(to).origin;
       const other = members.find((m) => new URL(m.to).origin !== origin);
@@ -414,44 +1240,55 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
     if (members.some((m) => replayCalls.get(m.tab.key) != null)) return "A selected tab already has a send running";
     return optionsProblem(options);
   };
+
   const race = async () => {
-    const members = groupMembers();
+    commit();
+    setInspectedHop(null);
+    const members = groupMembers(groupTabs);
     const n = parseGroupRaceCount(raceCount, members.map((m) => m.text), options.http2);
     if (n == null) return app.toast(`Race takes ${members.length > 1 ? 1 : RACE_MIN} to ${groupMax} copies per tab`, "error");
     const problem = groupProblem(members, "Race tabs");
     if (problem) return app.toast(problem, "error");
     const to = members[0].to;
-    setTarget(to);
+    setTarget(members.find((m) => m.tab.key === tab.key)?.to ?? to);
     try {
       localStorage.setItem(RACE_COUNT, String(n));
-    } catch {
-      /* storage unavailable */
-    }
+    } catch {}
     const labels = activeLabels(options, "http");
     const id = beginCall(tab.key, "replay-race");
-    for (const member of members.slice(1)) replayCalls.update(member.tab.key, () => id);
+    for (const member of members) if (member.tab.key !== tab.key) replayCalls.update(member.tab.key, () => id);
     let result: RaceResult | null = null;
     let error: string | null = null;
     try {
       result = await run<RaceResult>(raceGroupArgs(to, n, members.length - 1, options), {
-        stdin: textBytes(members[0].text, tab.binary),
+        stdin: textBytes(members[0].text, members[0].tab.binary),
         requestFiles: members.slice(1).map((m) => textBytes(m.text, m.tab.binary)),
         call: id,
         project,
       });
     } catch (e: any) {
       error = failureText(e, "race");
-      // A failed HTTP/2 connection still reports every member's recorded failure.
       if (Array.isArray(e.data?.results)) result = e.data as RaceResult;
     }
     members.forEach((member, index) => {
       if (!endCall(member.tab.key, id)) return;
       const perTab = result ? raceResultForRequest(result, index) : null;
       const entry: Sent = {
-        raw: member.raw, sent: member.text, encoded: member.encoded, labels,
-        result: null, error, ...(perTab ? { race: { result: perTab, open: null } } : {}),
+        timestamp: Date.now(),
+        raw: member.raw,
+        target: member.to,
+        sent: member.text,
+        encoded: member.encoded,
+        labels,
+        result: null,
+        error,
+        ...(perTab ? { race: { result: perTab, open: null } } : {}),
       };
-      sentByTab.update(member.tab.key, (s) => ({ list: [...s.list, entry], at: s.list.length }));
+      sentByTab.update(member.tab.key, (s) => {
+        const base = s.at >= 0 && s.at < s.list.length - 1 ? s.list.slice(0, s.at + 1) : s.list;
+        const nextList = [...base, entry].slice(-MAX_PERSISTED_HIST);
+        return { list: nextList, at: nextList.length - 1, draft: null };
+      });
       if (member.tab.key === tab.key && perTab) {
         const first = firstOpenable(raceRows(perTab));
         if (first != null) openRaced(first, perTab);
@@ -459,23 +1296,20 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
     });
   };
 
-  // The group one after another (`send --sequence`), each tab then showing its own request's
-  // response, or why it has none (it failed, or the sequence stopped before it).
   const sendInOrder = async (over: Connections) => {
+    commit();
+    setInspectedHop(null);
     const tooFew = sequenceProblem(groupTabs.length);
     if (tooFew) return app.toast(tooFew, "error");
-    const members = groupMembers(orderedTabs);
+    const members = groupMembers(groupTabs);
     const problem = groupProblem(members, "Tabs sent in order");
     if (problem) return app.toast(problem, "error");
-    // The first tab's request goes on stdin with its target; the active tab keeps its own.
     const to = members[0].to;
     setTarget(members.find((m) => m.tab.key === tab.key)?.to ?? target);
     setInOrderOver(over);
     try {
       localStorage.setItem(IN_ORDER_OVER, over);
-    } catch {
-      /* storage unavailable */
-    }
+    } catch {}
     const labels = activeLabels(options, "http");
     const id = beginCall(tab.key, "replay-sequence");
     for (const member of members) if (member.tab.key !== tab.key) replayCalls.update(member.tab.key, () => id);
@@ -490,7 +1324,6 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
       });
     } catch (e: any) {
       error = failureText(e, "sequence");
-      // A sequence that stopped early still lists every request: what each got, or why not.
       if (Array.isArray(e.data?.results)) result = e.data as SequenceResult;
     }
     const titles = members.map((m) => m.tab.title);
@@ -498,26 +1331,31 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
       if (!endCall(member.tab.key, id)) return;
       const outcome = result ? tabOutcome(result, index, titles, error ?? undefined) : null;
       const entry: Sent = {
-        raw: member.raw, sent: member.text, encoded: member.encoded, labels,
-        result: outcome?.result ?? null, error: outcome ? outcome.error : error,
+        timestamp: Date.now(),
+        raw: member.raw,
+        target: member.to,
+        sent: member.text,
+        encoded: member.encoded,
+        labels,
+        result: outcome?.result ?? null,
+        error: outcome ? outcome.error : error,
         ...(result ? { sequence: { result, index } } : {}),
       };
-      sentByTab.update(member.tab.key, (s) => ({ list: [...s.list, entry], at: s.list.length }));
+      sentByTab.update(member.tab.key, (s) => {
+        const base = s.at >= 0 && s.at < s.list.length - 1 ? s.list.slice(0, s.at + 1) : s.list;
+        const nextList = [...base, entry].slice(-MAX_PERSISTED_HIST);
+        return { list: nextList, at: nextList.length - 1, draft: null };
+      });
     });
-    // Stopped by the user, the tabs say so; any other stop gets a toast too.
     const stopped = result && result.stopped?.cause !== "cancelled" && stopText(result, titles);
     if (stopped) app.toast(`The group stopped: ${stopped}`, "error");
     if (result?.platform_auth_warning) app.toast(result.platform_auth_warning, "info");
   };
 
-  // Opens one raced response in the response pane (`history show`). The race's entry is found by
-  // its result (the list may have grown since), and the response only lands if that row is
-  // still the one open in it.
   const openRaced = async (idx: number, result: RaceResult) => {
     const key = tab.key;
     const item = raceRows(result)[idx];
     sentByTab.update(key, (s) => ({ ...s, list: s.list.map((e) => (e.race?.result === result ? { ...e, race: { result, open: idx }, result: null, error: item.error } : e)) }));
-    // A failure's row holds only its error, shown already.
     if (!openable(item)) return;
     const patch = (p: Partial<Sent>) => sentByTab.update(key, (s) => ({ ...s, list: patchOpen(s.list, result, idx, p) }));
     try {
@@ -528,16 +1366,45 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
     }
   };
 
-  const go = (d: number) => {
-    const at = sent.at + d;
-    if (at < 0 || at >= sent.list.length) return;
-    setSent((s) => ({ ...s, at }));
-    setRaw(sent.list[at].raw);
+  const jumpToHistory = (nextAt: number) => {
+    setInspectedHop(null);
+    const maxAt = sent.draft ? sent.list.length : sent.list.length - 1;
+    if (nextAt < 0 || nextAt > maxAt) return;
+    const curSnap = sent.at >= 0 && sent.at < sent.list.length ? sent.list[sent.at] : null;
+    const isDirty = curSnap ? raw !== curSnap.raw || target !== curSnap.target : false;
+
+    setSent((s) => {
+      let draft = s.draft;
+      if (isDirty) draft = { raw, target };
+      return { ...s, at: nextAt, draft };
+    });
+
+    if (nextAt === sent.list.length && (isDirty ? { raw, target } : sent.draft)) {
+      const d = isDirty ? { raw, target } : sent.draft!;
+      setRaw(d.raw);
+      if (d.target) setTarget(d.target);
+    } else if (nextAt < sent.list.length) {
+      setRaw(sent.list[nextAt].raw);
+      if (sent.list[nextAt].target) setTarget(sent.list[nextAt].target);
+    }
+    setShowBackHist(false);
+    setShowFwdHist(false);
   };
 
-  // Only while Replay shows (its where), and in the editor too.
+  const maxStepAt = sent.draft ? sent.list.length : sent.list.length - 1;
   const sendKey = useKeyLabel("replay.send");
   const inOrderDisabled: string | false = busy ? "Sending…" : sequenceProblem(groupTabs.length) ?? false;
+
+  const openOrToggleDrawer = (panel: DrawerPanel) => {
+    if (layoutPrefs.drawerDock === "closed") {
+      updateLayout({ drawerDock: "tabs", drawerPanel: panel });
+    } else if (layoutPrefs.drawerDock === "tabs" && layoutPrefs.drawerPanel === panel) {
+      updateLayout({ drawerDock: "closed" });
+    } else {
+      updateLayout({ drawerPanel: panel });
+    }
+  };
+
   useActions([
     { ...SEND, disabled: busy ? "Sending…" : false, run: send },
     ...CONNECTIONS.map((over) => ({
@@ -553,184 +1420,214 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
       disabled: busy ? false : "Nothing is being sent",
       run: () => stopCall(tab.key, cancelCli),
     },
+    { ...INSPECTOR_TOGGLE, run: () => openOrToggleDrawer("inspector") },
+    { ...NOTES_TOGGLE, run: () => openOrToggleDrawer("notes") },
+    { ...ACTIONS_TOGGLE, run: () => openOrToggleDrawer("actions") },
+    { ...HIST_BACK, disabled: sent.at <= 0 ? "At earliest snapshot" : false, run: () => jumpToHistory(sent.at - 1) },
+    { ...HIST_FWD, disabled: sent.at >= maxStepAt ? "At latest snapshot" : false, run: () => jumpToHistory(sent.at + 1) },
+    {
+      id: "replay.flipPane",
+      title: "Flip Request / Response pane",
+      group: "Replay",
+      where: "repeater",
+      keys: "Alt+P",
+      run: () => setSinglePane((p) => (p === "req" ? "resp" : "req")),
+    },
   ]);
 
-  const r = current?.result;
+  const r = current?.result ?? null;
+  const shownResult: SendResult | null = inspectedHop ? inspectedHop.entry : r;
+  const respRawStr = responseText(shownResult);
   const note = current ? sentWithNote(current.labels, activeLabels(options, "http")) : null;
+  const currentActiveLabels = activeLabels(options, "http");
   const raced = current?.race;
   const line = sentRequestLine(raw, autoEncode && !sendsAsTyped(options));
   const rows = raced ? raceRows(raced.result) : [];
   const summary = raced ? raceSummary(raced.result) : null;
   const partial = raced ? syncNote(raced.result) : null;
-  const response = (
+
+  const backItems = useMemo(
+    () => (sent.at > 0 ? sent.list.slice(0, Math.min(sent.at, sent.list.length)).map((e, i) => summarizeSnapshot(i, e)).reverse() : []),
+    [sent],
+  );
+  const fwdItems = useMemo(() => {
+    const out =
+      sent.at >= 0 && sent.at < sent.list.length - 1
+        ? sent.list.slice(sent.at + 1).map((e, i) => summarizeSnapshot(sent.at + 1 + i, e))
+        : [];
+    if (sent.draft && sent.at < sent.list.length) {
+      out.push({
+        index: sent.list.length,
+        timeText: "Draft",
+        method: (sent.draft.raw.split(/\s+/, 1)[0] || "REQ").slice(0, 12),
+        path: sent.draft.raw.split(/\r?\n/, 1)[0]?.split(/\s+/)[1] || "/",
+        statusText: "unsaved",
+        bytes: textBytes(sent.draft.raw).length,
+        durationMs: null,
+      });
+    }
+    return out;
+  }, [sent]);
+
+  // Drag resize for right drawer
+  const startDrawerResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = layoutPrefs.drawerWidth;
+    const onMove = (ev: MouseEvent) => {
+      updateLayout({ drawerWidth: clampDrawerWidth(startWidth + (startX - ev.clientX)) });
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const paneSwitcher = (
+    <div className="seg pane-switcher" role="group" aria-label="Pane layout">
+      {layoutPrefs.paneLayout === "single" && (
+        <button
+          type="button"
+          className="pane-flip-btn on"
+          onClick={() => setSinglePane((p) => (p === "req" ? "resp" : "req"))}
+          title="Switch between Request and Response panes"
+        >
+          {singlePane === "req" ? "Request → Resp" : "Response → Req"}
+        </button>
+      )}
+      <button
+        type="button"
+        className={layoutPrefs.paneLayout === "side" ? "on" : ""}
+        onClick={() => updateLayout({ paneLayout: "side" })}
+        title="Side-by-side panes"
+        aria-label="Side-by-side layout"
+      >
+        ||
+      </button>
+      <button
+        type="button"
+        className={layoutPrefs.paneLayout === "stack" ? "on" : ""}
+        onClick={() => updateLayout({ paneLayout: "stack" })}
+        title="Top / bottom stacked panes"
+        aria-label="Top bottom layout"
+      >
+        =
+      </button>
+      <button
+        type="button"
+        className={layoutPrefs.paneLayout === "single" ? "on" : ""}
+        onClick={() => updateLayout({ paneLayout: "single" })}
+        title="Single / tabbed pane mode"
+        aria-label="Single pane layout"
+      >
+        ■
+      </button>
+    </div>
+  );
+
+  const requestPane = (
     <HttpView
-      title={raced?.open != null ? `Response #${raced.open + 1} of ${rows.length}` : "Response"}
-      value={responseText(r ?? null)}
-      binary={isBinary(r?.response?.body)}
+      title="Request"
+      value={raw}
+      onChange={setRaw}
+      binary={tab.binary}
+      ranges={ranges}
+      target={withScheme(guessTarget(raw, target))}
+      onTargetFromUrl={(nextTarget) => setTarget(nextTarget)}
+      onSendToDecoder={app.sendToDecoder}
+      onSendToComparer={app.sendToComparer}
+      allowRequestTools={true}
+      onToast={app.toast}
+      onSelectionChange={(info) =>
+        setSelState((s) => ({
+          ...s,
+          req: info,
+          ...(info.chars > 0 ? { active: "req" } : s.resp.chars > 0 ? { active: "resp" } : { active: "req" }),
+        }))
+      }
+      applySelectionRef={applyReqSelectionRef}
+      headerExtra={layoutPrefs.paneLayout === "single" ? paneSwitcher : undefined}
+    />
+  );
+
+  const inspectRedirectHop = async (hop: RedirectHop) => {
+    if (hop.id == null) return app.toast("This redirect hop was not recorded in history", "info");
+    if (inspectedHop?.hop.id === hop.id) {
+      setInspectedHop(null);
+      return;
+    }
+    try {
+      const entry = await run<HistoryEntry>(["history", "show", String(hop.id), MAX_BODY], { project });
+      setInspectedHop({ hop, entry });
+    } catch (e: any) {
+      app.toast(e.message, "error");
+    }
+  };
+
+  const responseView = (
+    <HttpView
+      title={
+        inspectedHop
+          ? `Redirect Hop ${inspectedHop.hop.status}`
+          : raced?.open != null
+          ? `Response #${raced.open + 1} of ${rows.length}`
+          : "Response"
+      }
+      value={respRawStr}
+      binary={isBinary(shownResult?.response?.body)}
       placeholder={current?.error ?? (busy ? "Waiting for the response…" : raced ? (raced.open != null ? "Loading the response…" : "Select a response above") : "Send the request to see the response")}
+      onSendToDecoder={app.sendToDecoder}
+      onSendToComparer={app.sendToComparer}
+      allowRequestTools={false}
+      onToast={app.toast}
+      onSelectionChange={(info) =>
+        setSelState((s) => ({
+          ...s,
+          resp: info,
+          ...(info.chars > 0 ? { active: "resp" } : s.req.chars > 0 ? { active: "req" } : { active: "resp" }),
+        }))
+      }
       extra={
-        r && (
-          <button className="btn small" onClick={() => app.sendToComparer(responseText(r))}>
+        shownResult && (
+          <button className="btn small" onClick={() => app.sendToComparer(respRawStr)}>
             To Diff
           </button>
         )
       }
+      headerExtra={paneSwitcher}
     />
   );
-  return (
+
+  const redirectChainBar = r?.redirects?.length ? (
+    <div className="redirect-chain-bar">
+      <span className="muted">Redirects ({r.redirects.length}):</span>
+      {r.redirects.map((hop, idx) => (
+        <button
+          key={`${hop.status}-${idx}`}
+          type="button"
+          className={`redirect-hop${inspectedHop?.hop === hop ? " active" : ""}`}
+          onClick={() => void inspectRedirectHop(hop)}
+          title={`${hop.status} → ${hop.location || hop.url}${hop.duration_ms != null ? ` (${hop.duration_ms} ms)` : ""}${hop.id != null ? ` · History #${hop.id}` : ""}`}
+        >
+          <span className="s3">{hop.status}</span>
+          <span>{hop.location || hop.url}</span>
+          {hop.duration_ms != null && <span className="muted">{hop.duration_ms}ms</span>}
+        </button>
+      ))}
+      {inspectedHop && (
+        <button type="button" className="btn small" onClick={() => setInspectedHop(null)}>
+          Final response
+        </button>
+      )}
+    </div>
+  ) : null;
+
+  const responsePane = (
     <div className="col fill">
-      <div className="toolbar">
-        <button className="btn primary" disabled={busy} onClick={send} title={withKey("Send", sendKey)}>
-          {busy && !racing && !sequencing ? "Sending…" : "Send"}
-        </button>
-        {busy && (
-          <button
-            className="btn"
-            onClick={() => stopCall(tab.key, cancelCli)}
-            title={
-              racing
-                ? "Stop the race. Its requests may already have reached the server; if they went out, history has every copy as cancelled (on Windows, as sent with no response recorded)."
-                : sequencing
-                ? "Stop the group sent in order. The request going out may already have reached the server; if it went out, history has it as cancelled (on Windows, as sent with no response recorded). The requests after it aren't sent."
-                : "Stop waiting for this request. It may already have reached the server; if it went out, history has it as cancelled (on Windows, as sent with no response recorded)."
-            }
-          >
-            Stop
-          </button>
-        )}
-        <div
-          className="race-ctl"
-          title={`Send each of ${groupTabs.length} tabs ${raceCount || "N"} times at once, with the active tab's options, to look for race conditions: ${plannedTechnique(line, groupHttp2)}. HTTP/2 (the option, or a request line ending in HTTP/2) uses the single-packet attack (up to ${RACE_MAX_HTTP2}).`}
-        >
-          <button className="btn" disabled={busy} onClick={race}>
-            {racing ? "Racing…" : groupTabs.length > 1 ? `Race ${groupTabs.length} tabs` : "Race"}
-          </button>
-          <span className="label">×</span>
-          <input className="input mono" type="number" aria-label="Race count" min={groupTabs.length > 1 ? 1 : RACE_MIN} max={groupMax} style={{ width: 64 }} value={raceCount} onChange={(e) => setRaceCount(e.target.value)} />
-        </div>
-        <div
-          className="race-ctl"
-          title={
-            sequenceProblem(groupTabs.length) ??
-            `Send the ${groupTabs.length} tabs one after another, left to right, each once the one before is answered, with the active tab's options: over one keep-alive connection (${groupHttp2 ? "HTTP/2, from the option or a request line" : "HTTP/1.1; HTTP/2 with the option or a request line ending in HTTP/2"}), or a new connection each. Stops at the first request that fails, or that the server closes the connection before.`
-          }
-        >
-          <button className="btn" disabled={busy || groupTabs.length < 2} onClick={() => sendInOrder(inOrderOver)}>
-            {sequencing ? "Sending in order…" : groupTabs.length > 1 ? `Send ${groupTabs.length} tabs in order` : "Send in order"}
-          </button>
-          <select className="input" aria-label="Send in order over" value={inOrderOver} disabled={busy} onChange={(e) => setInOrderOver(parseConnections(e.target.value))}>
-            {CONNECTIONS.map((c) => (
-              <option key={c} value={c}>
-                over {connectionsLabel(c)}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="seg">
-          <button disabled={sent.at <= 0} onClick={() => go(-1)} title="Previous request">
-            ‹
-          </button>
-          <button disabled={sent.at >= sent.list.length - 1} onClick={() => go(1)} title="Next request">
-            ›
-          </button>
-        </div>
-        <span className="label">Target</span>
-        <input className="input mono" style={{ width: 300 }} placeholder="https://example.com" value={target} onChange={(e) => setTarget(e.target.value)} />
-        <EnvironmentPicker
-          all={environments}
-          refresh={refreshEnvironments}
-          value={options.environment}
-          onChange={(name) => setOptions({ environment: name })}
-          note={previewNote(environments, environment, [tab.binary ? splitRaw(raw).head : raw, target], targetToSend(guessTarget(raw, target), environment))}
-          unavailable={sendsAsTyped(options) ? "Not used while this tab sends as typed (Options)" : undefined}
-        />
-        <label
-          className="check"
-          title={
-            sendsAsTyped(options)
-              ? "Off while this tab sends as typed (Options)"
-              : "Before sending, percent-encode characters that aren't valid in a URL (spaces, quotes, <>, #, non-ASCII) in the request line and in form bodies. & = ? / and existing %XX stay as typed."
-          }
-        >
-          <input
-            type="checkbox"
-            checked={autoEncode && !sendsAsTyped(options)}
-            disabled={sendsAsTyped(options)}
-            onChange={(e) => {
-              setAutoEncode(e.target.checked);
-              try {
-                localStorage.setItem(AUTO_ENCODE, e.target.checked ? "on" : "off");
-              } catch {
-                /* storage unavailable */
-              }
-            }}
-          />{" "}
-          Auto URL-encode
-        </label>
-        <button className="btn" onClick={copyCurl} title="Copy this request as a curl command (POSIX shell)">
-          Copy as cURL
-        </button>
-        <button className="btn" onClick={() => openPoc("csrf")} title="A page that sends this request from a visitor's browser (CSRF proof of concept); nothing is sent">
-          CSRF PoC…
-        </button>
-        {tab.finding != null && (
-          <button
-            className="btn"
-            disabled={comparing}
-            onClick={compare}
-            title={`Send the request finding #${tab.finding}'s scan started from (without the payload) and this request, now, to the finding's target, and open both responses in Diff`}
-          >
-            {comparing ? "Comparing…" : "Compare with baseline"}
-          </button>
-        )}
-        <OptionsToggle options={options} kind="http" open={showOptions} onToggle={() => setShowOptions(!showOptions)} controls={optionsId} />
-        <div className="toolbar-end">
-          {note && (
-            <span className="tag" title="This step was sent with other options than the tab has now">
-              {note}
-            </span>
-          )}
-          <button
-            className="btn small"
-            onClick={() => app.newFinding(draftFromRequest(current?.sent ?? raw, withScheme(guessTarget(raw, target)), r?.id, r?.url))}
-            title="Write up a finding for this request, linked to its last send"
-          >
-            Create finding…
-          </button>
-          {!!current?.encoded && (
-            <span className="tag" title={`Sent as:\n${current.sent.split("\n")[0]}`}>
-              {current.encoded} char{current.encoded === 1 ? "" : "s"} URL-encoded
-            </span>
-          )}
-          {raced && summary && (
-            <span className="tag" title={[partial, raced.result.race_id && `History rows tagged race:${raced.result.race_id}`].filter(Boolean).join("\n") || undefined}>
-              race ×{raced.result.race} · {techniqueLabel(raced.result.sync)}
-              {partial ? " (partial)" : ""}
-            </span>
-          )}
-          {raced && summary && (
-            <span className="muted" title={summary.baseline == null ? undefined : `Compared with the most common result: ${shapeLabel(raced.result.results[summary.baseline])} (first at #${summary.baseline + 1})`}>
-              {summary.spread == null ? "no responses" : `spread ${summary.spread} ms`} · {summary.differing ? `${summary.differing} differ from the most common` : "all alike"}
-              {summary.errors ? ` · ${summary.errors} failed` : ""}
-            </span>
-          )}
-          {current?.sequence && (
-            <span className="tag" title={sequenceSummary(current.sequence.result)}>
-              {sequenceTag(current.sequence.result, current.sequence.index)}
-            </span>
-          )}
-          {r?.response && (
-            <span className="muted">
-              {r.response.status} · {r.response.body.length ?? textBytes(bodyText(r.response.body), isBinary(r.response.body)).length} bytes · {r.duration_ms} ms ·{" "}
-              {r.id != null ? `history #${r.id}` : "not recorded"}
-              {r.stream ? ` · ${readSummary(r.stream)}` : ""}
-            </span>
-          )}
-        </div>
-      </div>
-      {showOptions && <OptionsRow id={optionsId} options={options} set={setOptions} kind="http" binary={tab.binary} />}
-      <Split id="repeater" dir="row">
-        <HttpView title="Request" value={raw} onChange={setRaw} binary={tab.binary} ranges={ranges} />
+      {redirectChainBar}
+      <div className="fill" style={{ minHeight: 0, display: "flex", flexDirection: "column" }}>
         {raced ? (
           <Split id="repeater-race" dir="col" initial={0.35}>
             <DataTable
@@ -742,12 +1639,762 @@ function RepeaterTabView({ tab, grouped }: { tab: RepeaterTab; grouped: number[]
               rowClass={(x) => (x.differs ? "race-differs" : undefined)}
               initialSort={{ key: "idx", desc: false }}
             />
-            {response}
+            {responseView}
           </Split>
         ) : (
-          response
+          responseView
         )}
-      </Split>
+      </div>
+    </div>
+  );
+
+  const envNote = previewNote(
+    environments,
+    environment,
+    [tab.binary ? splitRaw(raw).head : raw, target],
+    targetToSend(guessTarget(raw, target), environment),
+  );
+
+  const toggleDock = () => updateLayout({ drawerDock: layoutPrefs.drawerDock === "stacked" ? "tabs" : "stacked" });
+  const closeDrawer = () => updateLayout({ drawerDock: "closed" });
+
+  return (
+    <div className="col fill">
+      {!layoutPrefs.headerCollapsed && (
+        <div className="toolbar repeater-toolbar">
+          <button className="btn primary" disabled={busy} onClick={send} title={withKey("Send", sendKey)}>
+            {busy && !racing && !sequencing ? "Sending…" : "Send"}
+          </button>
+
+          {/* Send Settings Popover */}
+          <div className="popover-anchor">
+            <button
+              ref={sendSettingsBtnRef}
+              type="button"
+              className={`btn icon-square${currentActiveLabels.length > 0 || showSendSettings ? " on-accent" : ""}`}
+              onClick={() => setShowSendSettings((v) => !v)}
+              aria-expanded={showSendSettings}
+              aria-controls={optionsId}
+              title={currentActiveLabels.length > 0 ? `Send Settings (${currentActiveLabels.join(", ")})` : "Send Settings"}
+            >
+              ⚙
+              {currentActiveLabels.length > 0 && <span className="btn-dot" />}
+            </button>
+            <SendSettingsPopover
+              id={optionsId}
+              open={showSendSettings}
+              anchorRef={sendSettingsBtnRef}
+              kind="http"
+              options={options}
+              set={setOptions}
+              authProfiles={authProfiles}
+              binary={tab.binary}
+              onClose={() => setShowSendSettings(false)}
+            />
+          </div>
+
+          {/* Cancel always rendered, disabled when idle */}
+          <button
+            type="button"
+            className="btn"
+            disabled={!busy}
+            onClick={() => stopCall(tab.key, cancelCli)}
+            title={
+              !busy
+                ? "Nothing is sending right now"
+                : racing
+                ? "Cancel the active race"
+                : sequencing
+                ? "Cancel the active sequence"
+                : "Cancel the request in flight"
+            }
+          >
+            Cancel
+          </button>
+
+          {/* Split Back / Forward History Controls (< ▾ | > ▾) */}
+          <div className="split-nav" role="group" aria-label="Request history">
+            <div className="popover-anchor">
+              <div className="seg">
+                <button type="button" disabled={sent.at <= 0} onClick={() => jumpToHistory(sent.at - 1)} title="Previous request snapshot">
+                  ‹
+                </button>
+                <button
+                  ref={backHistBtnRef}
+                  type="button"
+                  className="split-arrow"
+                  disabled={backItems.length === 0}
+                  onClick={() => {
+                    setShowFwdHist(false);
+                    setShowBackHist((v) => !v);
+                  }}
+                  title="Back history list"
+                  aria-label="Back history list"
+                >
+                  ▾
+                </button>
+              </div>
+              <AnchoredPopover
+                open={showBackHist && backItems.length > 0}
+                anchorRef={backHistBtnRef}
+                onClose={() => setShowBackHist(false)}
+                className="hist-popover"
+                role="menu"
+                ariaLabel="Back history"
+              >
+                <div className="popover-head"><span>Back History ({backItems.length})</span></div>
+                <div className="hist-list">
+                  {backItems.map((h) => (
+                    <button key={h.index} type="button" className="hist-row" onClick={() => jumpToHistory(h.index)}>
+                      <span className="muted mono">{h.timeText}</span>
+                      <span className="method">{h.method}</span>
+                      <span className="hist-path mono">{h.path}</span>
+                      <span className="tag">{h.statusText}</span>
+                      <span className="muted mono">{h.bytes}B</span>
+                    </button>
+                  ))}
+                </div>
+              </AnchoredPopover>
+            </div>
+
+            <div className="popover-anchor">
+              <div className="seg">
+                <button type="button" disabled={sent.at >= maxStepAt} onClick={() => jumpToHistory(sent.at + 1)} title="Next request snapshot">
+                  ›
+                </button>
+                <button
+                  ref={fwdHistBtnRef}
+                  type="button"
+                  className="split-arrow"
+                  disabled={fwdItems.length === 0}
+                  onClick={() => {
+                    setShowBackHist(false);
+                    setShowFwdHist((v) => !v);
+                  }}
+                  title="Forward history list"
+                  aria-label="Forward history list"
+                >
+                  ▾
+                </button>
+              </div>
+              <AnchoredPopover
+                open={showFwdHist && fwdItems.length > 0}
+                anchorRef={fwdHistBtnRef}
+                onClose={() => setShowFwdHist(false)}
+                className="hist-popover"
+                role="menu"
+                ariaLabel="Forward history"
+              >
+                <div className="popover-head"><span>Forward History ({fwdItems.length})</span></div>
+                <div className="hist-list">
+                  {fwdItems.map((h) => (
+                    <button key={h.index} type="button" className="hist-row" onClick={() => jumpToHistory(h.index)}>
+                      <span className="muted mono">{h.timeText}</span>
+                      <span className="method">{h.method}</span>
+                      <span className="hist-path mono">{h.path}</span>
+                      <span className="tag">{h.statusText}</span>
+                      <span className="muted mono">{h.bytes}B</span>
+                    </button>
+                  ))}
+                </div>
+              </AnchoredPopover>
+            </div>
+          </div>
+
+          {/* Group / Advanced Actions Split Popover */}
+          <div className="popover-anchor">
+            <button
+              ref={groupMenuBtnRef}
+              type="button"
+              className={`btn${grouped.length > 0 || racing || sequencing || showGroupMenu ? " on-accent" : ""}`}
+              onClick={() => setShowGroupMenu((v) => !v)}
+              aria-expanded={showGroupMenu}
+              title="Race, Send in order, PoCs, Export as cURL, Create finding"
+            >
+              Actions / Group {grouped.length > 0 ? `(${groupTabs.length})` : ""} ▾
+            </button>
+            <AnchoredPopover
+              open={showGroupMenu}
+              anchorRef={groupMenuBtnRef}
+              onClose={() => setShowGroupMenu(false)}
+              className="group-actions-popover"
+              role="dialog"
+              ariaLabel="Group and attack actions"
+            >
+              <div className="popover-head">
+                <span>Group &amp; Actions</span>
+                <button type="button" className="icon-btn tiny" onClick={() => setShowGroupMenu(false)} aria-label="Close">×</button>
+              </div>
+
+              {otherHttpTabs.length > 0 && (
+                <div className="popover-section">
+                  <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                    <div className="popover-section-title">Batch Tabs ({groupTabs.length} selected)</div>
+                    {grouped.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={() => {
+                          resetManualBatch();
+                          setGrouped([]);
+                        }}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <div className="group-tab-checklist">
+                    {otherHttpTabs.map((ot) => (
+                      <label key={ot.key} className="check popover-check">
+                        <input
+                          type="checkbox"
+                          checked={grouped.includes(ot.key)}
+                          onChange={(e) => setGrouped((cur) => (e.target.checked ? [...cur, ot.key] : cur.filter((k) => k !== ot.key)))}
+                        />
+                        <span className="ellipsis-text">{ot.title}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="popover-section">
+                <div className="popover-section-title">Race ({plannedTechnique(line, groupHttp2)})</div>
+                <div className="popover-field-row">
+                  <label className="label" htmlFor={`${optionsId}-race`}>Count</label>
+                  <input
+                    id={`${optionsId}-race`}
+                    className="input mono"
+                    type="number"
+                    min={groupTabs.length > 1 ? 1 : RACE_MIN}
+                    max={groupMax}
+                    value={raceCount}
+                    onChange={(e) => setRaceCount(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn primary small"
+                    disabled={busy}
+                    onClick={() => {
+                      setShowGroupMenu(false);
+                      void race();
+                    }}
+                  >
+                    {racing ? "Racing…" : groupTabs.length > 1 ? `Race ${groupTabs.length}` : "Run Race"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="popover-section">
+                <div className="popover-section-title">Send in Order</div>
+                <div className="popover-field-row">
+                  <select className="input" value={inOrderOver} disabled={busy} onChange={(e) => setInOrderOver(parseConnections(e.target.value))}>
+                    {CONNECTIONS.map((c) => (
+                      <option key={c} value={c}>over {connectionsLabel(c)}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={busy || groupTabs.length < 2}
+                    onClick={() => {
+                      setShowGroupMenu(false);
+                      void sendInOrder(inOrderOver);
+                    }}
+                  >
+                    {sequencing ? "Sending…" : "Run Order"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="popover-section">
+                <div className="popover-section-title">Request Tools &amp; Output</div>
+                <div className="group-tools-grid">
+                  <button type="button" className="btn small" onClick={() => { setShowGroupMenu(false); copyCurl(); }}>
+                    Copy as cURL
+                  </button>
+                  <button type="button" className="btn small" onClick={() => { setShowGroupMenu(false); openPoc("csrf"); }}>
+                    CSRF PoC…
+                  </button>
+                  <button type="button" className="btn small" onClick={() => { setShowGroupMenu(false); openPoc("clickjacking"); }}>
+                    Clickjacking PoC…
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => {
+                      setShowGroupMenu(false);
+                      app.newFinding(draftFromRequest(current?.sent ?? raw, withScheme(guessTarget(raw, target)), r?.id, r?.url));
+                    }}
+                  >
+                    Create finding…
+                  </button>
+                  {tab.finding != null && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      disabled={comparing}
+                      onClick={() => {
+                        setShowGroupMenu(false);
+                        void compare();
+                      }}
+                    >
+                      {comparing ? "Comparing…" : "Compare with baseline"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </AnchoredPopover>
+          </div>
+
+          <div className="toolbar-end">
+            {tab.origin && (
+              <button
+                type="button"
+                className="chip origin-chip"
+                onClick={() => {
+                  const v = tab.origin!.view;
+                  app.setTab(v === "ws" || v === "sse" ? "proxy" : v);
+                }}
+                title={`Originated from ${tab.origin.label} — click to jump back`}
+              >
+                ← {tab.origin.label}
+              </button>
+            )}
+            {verdictBadge && (
+              <span className={`chip verdict-chip ${verdictBadge === "reproduced" ? "reproduced" : "not-reproduced"}`}>
+                {verdictBadge === "reproduced" ? "Reproduced" : "Not reproduced"}
+              </span>
+            )}
+            {note && (
+              <span className="tag" title="Sent with different options than active now">
+                {note}
+              </span>
+            )}
+            {environment && (
+              <span className="chip" title={envNote?.text}>
+                Env: {environment}
+              </span>
+            )}
+
+            {/* Compact Target indicator + Edit Pencil Popover */}
+            <div className="popover-anchor">
+              <button
+                ref={targetPopBtnRef}
+                type="button"
+                className={`btn target-btn${!targetDraft.valid && !guessTarget(raw, target) ? " warn-border" : ""}`}
+                onClick={() => {
+                  if (!showTargetPop) setTargetDraft(parseTargetParts(target || guessTarget(raw, "")));
+                  setShowTargetPop((v) => !v);
+                }}
+                aria-expanded={showTargetPop}
+                title="Configure Target Host, Port, HTTPS, SNI, and Environment"
+              >
+                <span className="muted">Target:</span>{" "}
+                <span className="mono">{compactTargetLabel(target, raw)}</span>{" "}
+                <span aria-hidden>✎</span>
+              </button>
+              <AnchoredPopover
+                open={showTargetPop}
+                anchorRef={targetPopBtnRef}
+                onClose={() => setShowTargetPop(false)}
+                align="right"
+                className="target-popover"
+                role="dialog"
+                ariaLabel="Target configuration"
+              >
+                <div className="popover-head">
+                  <span>Configure Target</span>
+                  <button type="button" className="icon-btn tiny" onClick={() => setShowTargetPop(false)} aria-label="Close">×</button>
+                </div>
+                <div className="popover-section">
+                  <div className="popover-field-row">
+                    <label className="label" htmlFor={`${optionsId}-tgt-url`}>Target URL</label>
+                    <input
+                      id={`${optionsId}-tgt-url`}
+                      className="input mono"
+                      placeholder="https://example.com"
+                      value={target}
+                      onChange={(e) => {
+                        setTarget(e.target.value);
+                        setTargetDraft(parseTargetParts(e.target.value));
+                      }}
+                    />
+                  </div>
+                  <div className="popover-field-row">
+                    <label className="label" htmlFor={`${optionsId}-tgt-host`}>Host</label>
+                    <input
+                      id={`${optionsId}-tgt-host`}
+                      className="input mono"
+                      placeholder="example.com"
+                      value={targetDraft.host}
+                      onChange={(e) => {
+                        const next = { ...targetDraft, host: e.target.value };
+                        setTargetDraft(next);
+                        setTarget(buildTargetUrl(next.scheme, next.host, next.port));
+                      }}
+                    />
+                  </div>
+                  <div className="popover-field-row">
+                    <label className="label" htmlFor={`${optionsId}-tgt-port`}>Port</label>
+                    <input
+                      id={`${optionsId}-tgt-port`}
+                      className="input mono"
+                      placeholder={targetDraft.scheme === "https" ? "443" : "80"}
+                      value={targetDraft.port}
+                      onChange={(e) => {
+                        const next = { ...targetDraft, port: e.target.value };
+                        setTargetDraft(next);
+                        if (next.host.trim()) {
+                          setTarget(buildTargetUrl(next.scheme, next.host, next.port));
+                        }
+                      }}
+                    />
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={targetDraft.scheme === "https"}
+                        onChange={(e) => {
+                          const scheme: "http" | "https" = e.target.checked ? "https" : "http";
+                          const next = { ...targetDraft, scheme };
+                          setTargetDraft(next);
+                          if (next.host.trim()) {
+                            setTarget(buildTargetUrl(scheme, next.host, next.port));
+                          }
+                        }}
+                      />
+                      Use HTTPS
+                    </label>
+                  </div>
+                  <div className="popover-field-row">
+                    <label className="label" htmlFor={`${optionsId}-tgt-sni`}>SNI</label>
+                    <input
+                      id={`${optionsId}-tgt-sni`}
+                      className="input mono"
+                      placeholder="Defaults to host"
+                      value={options.sni}
+                      onChange={(e) => setOptions({ sni: e.target.value })}
+                    />
+                  </div>
+                  <div className="target-pop-actions">
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => {
+                        const guessed = guessTarget(raw, "");
+                        if (guessed) {
+                          setTarget(guessed);
+                          setTargetDraft(parseTargetParts(guessed));
+                        }
+                      }}
+                    >
+                      Infer from Host header
+                    </button>
+                  </div>
+                </div>
+                <div className="popover-section">
+                  <div className="popover-section-title">Environment Variables</div>
+                  <div className="target-env-wrap">
+                    <EnvironmentPicker
+                      all={environments}
+                      refresh={refreshEnvironments}
+                      value={options.environment}
+                      onChange={(name) => setOptions({ environment: name })}
+                      note={envNote}
+                      unavailable={sendsAsTyped(options) ? "Disabled while sending as typed" : undefined}
+                    />
+                  </div>
+                </div>
+              </AnchoredPopover>
+            </div>
+
+            {/* Help Popover */}
+            <div className="popover-anchor">
+              <button
+                ref={helpPopBtnRef}
+                type="button"
+                className="icon-btn tiny"
+                onClick={() => setShowHelpPop((v) => !v)}
+                title="Replay shortcuts and tips"
+                aria-label="Replay help"
+              >
+                ?
+              </button>
+              <AnchoredPopover
+                open={showHelpPop}
+                anchorRef={helpPopBtnRef}
+                onClose={() => setShowHelpPop(false)}
+                align="right"
+                className="help-popover"
+                role="dialog"
+                ariaLabel="Replay help"
+              >
+                <div className="popover-head">
+                  <span>Replay Shortcuts &amp; Tips</span>
+                  <button type="button" className="icon-btn tiny" onClick={() => setShowHelpPop(false)} aria-label="Close">×</button>
+                </div>
+                <div className="popover-section small muted">
+                  <div><code>{sendKey || "⌘/Ctrl+Enter"}</code> — Send active request</div>
+                  <div><code>⌘/Ctrl+U</code> / <code>⌘/Ctrl+Shift+U</code> — URL encode / decode selection</div>
+                  <div><code>⌘/Ctrl+F</code> — Focus message search bar</div>
+                  <div>Double-click any tab to rename; drag tabs onto tabs or group chips to organize; right-click for context actions.</div>
+                </div>
+              </AnchoredPopover>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Main Split + Right Sidebar Drawer + Vertical Rail */}
+      <div className="repeater-workspace">
+        <div className="repeater-panes">
+          {layoutPrefs.paneLayout === "single" ? (
+            singlePane === "req" ? requestPane : responsePane
+          ) : (
+            <Split
+              id={layoutPrefs.paneLayout === "stack" ? "repeater-stack" : "repeater"}
+              dir={layoutPrefs.paneLayout === "stack" ? "col" : "row"}
+            >
+              {requestPane}
+              {responsePane}
+            </Split>
+          )}
+        </div>
+
+        {layoutPrefs.drawerDock !== "closed" && (
+          <>
+            <div className="drawer-resize" onMouseDown={startDrawerResize} title="Drag to resize sidebar" />
+            <aside className="repeater-drawer" style={{ width: layoutPrefs.drawerWidth }} aria-label="Replay side panel">
+              {layoutPrefs.drawerDock === "tabs" ? (
+                layoutPrefs.drawerPanel === "inspector" ? (
+                  <RepeaterInspector
+                    requestRaw={raw}
+                    onRequestChange={setRaw}
+                    responseRaw={respRawStr}
+                    target={target}
+                    onTargetChange={setTarget}
+                    selectedText={selState.active === "resp" && selState.resp.text ? selState.resp.text : selState.req.text}
+                    selectionOrigin={selState.active === "resp" && selState.resp.text ? "resp" : "req"}
+                    canApplySelection={selState.active === "req" && selState.req.chars > 0}
+                    onApplySelection={(rep) => applyReqSelectionRef.current?.(rep)}
+                    skipLengthUpdate={options.noUpdateLength || sendsAsTyped(options)}
+                    dockLayout="tabs"
+                    onToggleDock={toggleDock}
+                    onClose={closeDrawer}
+                  />
+                ) : layoutPrefs.drawerPanel === "notes" ? (
+                  <RepeaterNotes
+                    notes={notes}
+                    onChange={setNotes}
+                    tabTitle={tab.title}
+                    onToast={app.toast}
+                    dockLayout="tabs"
+                    onToggleDock={toggleDock}
+                    onClose={closeDrawer}
+                  />
+                ) : (
+                  <RepeaterCustomActions
+                    project={project}
+                    requestRaw={raw}
+                    responseRaw={respRawStr}
+                    onRequestChange={setRaw}
+                    target={target}
+                    onTargetChange={setTarget}
+                    env={envDict}
+                    onSetEnv={handleSetEnv}
+                    skipLengthUpdate={options.noUpdateLength || sendsAsTyped(options)}
+                    onActionsChange={() => setActionsRevision((v) => v + 1)}
+                    dockLayout="tabs"
+                    onToggleDock={toggleDock}
+                    onClose={closeDrawer}
+                  />
+                )
+              ) : (
+                <div className="drawer-stacked-col">
+                  <div className="drawer-stack-slot">
+                    <RepeaterInspector
+                      requestRaw={raw}
+                      onRequestChange={setRaw}
+                      responseRaw={respRawStr}
+                      target={target}
+                      onTargetChange={setTarget}
+                      selectedText={selState.active === "resp" && selState.resp.text ? selState.resp.text : selState.req.text}
+                      selectionOrigin={selState.active === "resp" && selState.resp.text ? "resp" : "req"}
+                      canApplySelection={selState.active === "req" && selState.req.chars > 0}
+                      onApplySelection={(rep) => applyReqSelectionRef.current?.(rep)}
+                      skipLengthUpdate={options.noUpdateLength || sendsAsTyped(options)}
+                      dockLayout="stacked"
+                      onToggleDock={toggleDock}
+                      onClose={closeDrawer}
+                    />
+                  </div>
+                  <div className="drawer-stack-slot">
+                    <RepeaterNotes
+                      notes={notes}
+                      onChange={setNotes}
+                      tabTitle={tab.title}
+                      onToast={app.toast}
+                      dockLayout="stacked"
+                      onToggleDock={toggleDock}
+                    />
+                  </div>
+                  <div className="drawer-stack-slot">
+                    <RepeaterCustomActions
+                      project={project}
+                      requestRaw={raw}
+                      responseRaw={respRawStr}
+                      onRequestChange={setRaw}
+                      target={target}
+                      onTargetChange={setTarget}
+                      env={envDict}
+                      onSetEnv={handleSetEnv}
+                      skipLengthUpdate={options.noUpdateLength || sendsAsTyped(options)}
+                      onActionsChange={() => setActionsRevision((v) => v + 1)}
+                      dockLayout="stacked"
+                      onToggleDock={toggleDock}
+                    />
+                  </div>
+                </div>
+              )}
+            </aside>
+          </>
+        )}
+
+        {/* Right Edge Rail */}
+        <nav className="repeater-rail" aria-label="Replay sidebar rail">
+          <button
+            type="button"
+            className={`rail-btn${layoutPrefs.drawerDock !== "closed" && (layoutPrefs.drawerDock === "stacked" || layoutPrefs.drawerPanel === "inspector") ? " on" : ""}`}
+            onClick={() => openOrToggleDrawer("inspector")}
+            title="Toggle Inspector"
+          >
+            <span className="rail-label">Inspector</span>
+          </button>
+          <button
+            type="button"
+            className={`rail-btn${layoutPrefs.drawerDock !== "closed" && (layoutPrefs.drawerDock === "stacked" || layoutPrefs.drawerPanel === "notes") ? " on" : ""}`}
+            onClick={() => openOrToggleDrawer("notes")}
+            title="Toggle Notes"
+          >
+            <span className="rail-label">
+              Notes
+              {notes.trim().length > 0 && <span className="rail-dot" />}
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`rail-btn${layoutPrefs.drawerDock !== "closed" && (layoutPrefs.drawerDock === "stacked" || layoutPrefs.drawerPanel === "actions") ? " on" : ""}`}
+            onClick={() => openOrToggleDrawer("actions")}
+            title="Toggle Custom Actions"
+          >
+            <span className="rail-label">
+              Custom actions
+              {actionsRevision >= 0 && loadCustomActions(project).some((a) => a.hook && a.hook !== "manual") && <span className="rail-dot" />}
+            </span>
+          </button>
+
+          <div className="rail-spacer" />
+
+          <div className="popover-anchor">
+            <button
+              ref={railSetBtnRef}
+              type="button"
+              className={`rail-gear${showRailSettings ? " on" : ""}`}
+              onClick={() => setShowRailSettings((v) => !v)}
+              title="Sidebar layout settings"
+              aria-label="Sidebar layout settings"
+            >
+              ⚙
+            </button>
+            <AnchoredPopover
+              open={showRailSettings}
+              anchorRef={railSetBtnRef}
+              onClose={() => setShowRailSettings(false)}
+              preferSide="left"
+              className="rail-settings-popover"
+              role="dialog"
+              ariaLabel="Sidebar layout settings"
+            >
+              <div className="popover-section-title">Drawer View Mode</div>
+              <label className="check popover-check">
+                <input
+                  type="radio"
+                  name="drawer-dock"
+                  checked={layoutPrefs.drawerDock === "tabs"}
+                  onChange={() => updateLayout({ drawerDock: "tabs" })}
+                />
+                Tabbed drawer (single panel)
+              </label>
+              <label className="check popover-check">
+                <input
+                  type="radio"
+                  name="drawer-dock"
+                  checked={layoutPrefs.drawerDock === "stacked"}
+                  onChange={() => updateLayout({ drawerDock: "stacked" })}
+                />
+                Stacked drawer (Inspector + Notes + Actions)
+              </label>
+              <div className="rail-settings-btns">
+                <button type="button" className="btn small" onClick={() => { updateLayout({ drawerWidth: 360 }); setShowRailSettings(false); }}>
+                  Reset width
+                </button>
+                <button type="button" className="btn small" onClick={() => { closeDrawer(); setShowRailSettings(false); }}>
+                  Hide drawer
+                </button>
+              </div>
+            </AnchoredPopover>
+          </div>
+        </nav>
+      </div>
+
+      {/* Compact Repeater Status Footer (no telemetry/memory) */}
+      <footer className="repeater-footer">
+        <span className="footer-status">
+          <span className={`footer-dot${busy ? " busy" : current?.error ? " err" : ""}`} />
+          {racing
+            ? `Racing ${groupTabs.length} tab${groupTabs.length > 1 ? "s" : ""}…`
+            : sequencing
+            ? `Sending ${groupTabs.length} tabs in order…`
+            : busy
+            ? "Sending…"
+            : current?.error
+            ? current.error
+            : "Ready"}
+        </span>
+
+        {!!current?.encoded && (
+          <span className="tag">{current.encoded} URL-encoded</span>
+        )}
+        {raced && summary && (
+          <span className="tag" title={partial ?? undefined}>
+            race ×{raced.result.race} · {techniqueLabel(raced.result.sync)}
+            {summary.spread != null ? ` · spread ${summary.spread} ms` : ""}
+          </span>
+        )}
+        {current?.sequence && (
+          <span className="tag" title={sequenceSummary(current.sequence.result)}>
+            {sequenceTag(current.sequence.result, current.sequence.index)}
+          </span>
+        )}
+        {currentActiveLabels.length > 0 && (
+          <span className="footer-opts muted">{currentActiveLabels.join(" · ")}</span>
+        )}
+
+        <div className="footer-right">
+          {(selState.active === "resp" ? selState.resp.chars : selState.req.chars) > 0 && (
+            <span className="muted mono">
+              Sel {selState.active === "resp" ? `${selState.resp.chars}c / ${selState.resp.bytes}B` : `${selState.req.chars}c / ${selState.req.bytes}B`}
+            </span>
+          )}
+          {shownResult?.response && (
+            <span className="muted mono">
+              {shownResult.response.status} · {shownResult.response.body.length ?? textBytes(bodyText(shownResult.response.body), isBinary(shownResult.response.body)).length} bytes · {shownResult.duration_ms} ms · {shownResult.id != null ? `#${shownResult.id}` : "not recorded"}
+              {shownResult.stream ? ` · ${readSummary(shownResult.stream)}` : ""}
+            </span>
+          )}
+        </div>
+      </footer>
+
       {poc && <PocDialog kind={poc.kind} source={poc.source} close={() => setPoc(null)} />}
     </div>
   );

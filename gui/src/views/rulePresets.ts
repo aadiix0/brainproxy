@@ -47,7 +47,7 @@ export function sameRule(a: Rule, b: Rule): boolean {
  * switched off. A preset added from the CLI with --host has rules of its own, so it counts as not added.
  */
 export function presetState(preset: Preset, rules: Rule[]): { have: "all" | "some" | "none"; off: number[] } {
-  const found = preset.rules.map((p) => rules.find((r) => sameRule(r, p)));
+  const found = (preset.rules ?? []).map((p) => rules.find((r) => sameRule(r, p)));
   const there = found.filter((r): r is Rule => !!r);
   const have = there.length === 0 ? "none" : there.length === found.length ? "all" : "some";
   return { have, off: there.filter((r) => !r.enabled).map((r) => r.id) };
@@ -59,7 +59,7 @@ export function presetLabel(preset: Preset, rules: Rule[]): string {
   if (have === "none") return preset.title;
   if (have === "some") return `${preset.title} (partly added)`;
   if (!off.length) return `${preset.title} (added)`;
-  return off.length < preset.rules.length ? `${preset.title} (added, partly switched off)` : `${preset.title} (added, switched off)`;
+  return off.length < (preset.rules ?? []).length ? `${preset.title} (added, partly switched off)` : `${preset.title} (added, switched off)`;
 }
 
 /** `rules presets add` for one preset. */
@@ -69,7 +69,7 @@ export const presetArgs = (name: string) => ["rules", "presets", "add", name];
 export function presetNote(preset: Preset, result: PresetAdded): string {
   const added = result.added ?? [];
   const existing = result.existing ?? [];
-  const off = result.rules.filter((r) => existing.includes(r.id) && !r.enabled).map((r) => r.id);
+  const off = (result.rules ?? []).filter((r) => existing.includes(r.id) && !r.enabled).map((r) => r.id);
   const switchedOff = off.length ? `; switched off: ${off.map((id) => `#${id}`).join(", ")}, which the table's On box turns on` : "";
   if (!added.length) return `${preset.title}: its rules are here already${switchedOff}.`;
   const rules = `${added.length} rule${added.length === 1 ? "" : "s"}`;

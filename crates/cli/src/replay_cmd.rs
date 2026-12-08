@@ -127,6 +127,15 @@ struct Tab {
     /// The finding the request is the attack of, which the app compares with its baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     finding: Option<i64>,
+    /// Optional tab accent color label or hex value shown in Replay's tab bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+    /// Optional tab group name used to organize Replay tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+    /// Per-tab notes written in Replay's Notes panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notes: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -153,6 +162,9 @@ struct TabOptions {
     /// The app writes a text body's line breaks as CRLF (HTTP tabs).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     crlf_body: bool,
+    /// Per-tab auto URL-encoding toggle (HTTP tabs; omitted when true/default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_encode: Option<bool>,
     /// `--sni`: a TLS server name, checked as the flag is (the scope is checked when it's sent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sni: Option<String>,
@@ -165,6 +177,36 @@ struct TabOptions {
     /// `--environment` (HTTP tabs). Its name only: that it exists is checked when it's sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     environment: Option<String>,
+    /// `--auth` profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth: Option<String>,
+    /// `--host-header-test`: permit a foreign Host header deliberately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    host_header_test: bool,
+    /// `--remove-header` names removed before sending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remove_headers: Vec<String>,
+    /// `--no-update-length` (HTTP tabs): keep the typed Content-Length without updating it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_update_length: bool,
+    /// `--strip-connection` (HTTP tabs): remove Connection headers before sending.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    strip_connection: bool,
+    /// `--follow-redirects` (HTTP tabs): never, onsite, inscope, or always.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follow_redirects: Option<String>,
+    /// `--redirect-cookies` (HTTP tabs): forward Set-Cookie values across redirects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    redirect_cookies: bool,
+    /// `--raw-encoding` (HTTP tabs): do not unpack response Content-Encoding in output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    raw_encoding: bool,
+    /// `--stream-wait` (HTTP tabs): seconds to read an SSE stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream_wait: Option<f64>,
+    /// `--max-events` (HTTP tabs): max SSE events to capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_events: Option<u32>,
     /// Read only to refuse it (see above); never stored.
     #[serde(default, skip_serializing)]
     no_store: Option<Value>,
@@ -175,8 +217,26 @@ impl TabOptions {
         if self.no_store.as_ref().is_some_and(|v| *v != Value::Bool(false)) {
             return Err("noStore isn't kept with a tab: whether a send is recorded is chosen when it is sent".into());
         }
-        if kind == Kind::Ws && (self.http2 || self.http3 || self.verbatim || self.crlf_body) {
-            return Err("http2, http3, verbatim and crlfBody are for HTTP tabs".into());
+        if kind == Kind::Ws
+            && (self.http2
+                || self.http3
+                || self.verbatim
+                || self.crlf_body
+                || self.auto_encode.is_some()
+                || self.no_update_length
+                || self.strip_connection
+                || self.follow_redirects.is_some()
+                || self.redirect_cookies
+                || self.raw_encoding
+                || self.stream_wait.is_some()
+                || self.max_events.is_some())
+        {
+            return Err("http2, http3, verbatim, crlfBody, autoEncode, redirects, stream, and encoding options are for HTTP tabs".into());
+        }
+        if let Some(policy) = &self.follow_redirects {
+            if !matches!(policy.as_str(), "never" | "onsite" | "inscope" | "always") {
+                return Err(format!("followRedirects must be never, onsite, inscope or always, not {policy:?}"));
+            }
         }
         if let Some(name) = &self.environment {
             if kind == Kind::Ws {
@@ -184,8 +244,27 @@ impl TabOptions {
             }
             brainproxy_core::environment::check_name(name).map_err(|e| e.to_string())?;
         }
+        if let Some(name) = &self.auth {
+            if name.trim().is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+                return Err("auth profile name must be 1 to 128 non-control characters".into());
+            }
+        }
+        for header in &self.remove_headers {
+            if header.is_empty()
+                || header.chars().count() > 256
+                || header.chars().any(|c| c.is_control() || c.is_whitespace() || c == ':')
+            {
+                return Err(format!("removeHeaders entry {header:?} is not a valid header name"));
+            }
+        }
         if let Some(t) = self.timeout.filter(|t| !(*t > 0.0 && *t <= MAX_TIMEOUT_SECS)) {
             return Err(format!("timeout must be above 0 and at most {MAX_TIMEOUT_SECS} seconds, not {t}"));
+        }
+        if let Some(w) = self.stream_wait.filter(|w| !(0.0..=MAX_WAIT_SECS).contains(w)) {
+            return Err(format!("streamWait must be from 0 to {MAX_WAIT_SECS} seconds, not {w}"));
+        }
+        if let Some(m) = self.max_events.filter(|m| *m == 0) {
+            return Err(format!("maxEvents must be at least 1, not {m}"));
         }
         if let Some(sni) = &self.sni {
             brainproxy_core::http::server_name(sni)
@@ -452,6 +531,21 @@ fn parse(input: &[u8]) -> Result<Tabs, Error> {
         if t.finding.is_some_and(|f| f < 1) {
             return Err(bad("finding must be a finding id".into()));
         }
+        if let Some(color) = &t.color {
+            if color.chars().count() > 32 || color.chars().any(char::is_control) {
+                return Err(bad("color must be at most 32 non-control characters".into()));
+            }
+        }
+        if let Some(group) = &t.group {
+            if group.chars().count() > 100 || group.chars().any(char::is_control) {
+                return Err(bad("group must be at most 100 non-control characters".into()));
+            }
+        }
+        if let Some(notes) = &t.notes {
+            if notes.chars().count() > 65536 {
+                return Err(bad("notes is longer than 65536 characters".into()));
+            }
+        }
     }
     Ok(set)
 }
@@ -547,6 +641,27 @@ mod tests {
             err(r#"{"tabs": [{"kind": "ws", "request": "", "options": {"http2": true}}]}"#).contains("for HTTP tabs")
         );
         assert!(err(r#"{"tabs": [{"request": "", "options": {"proxy": "x"}}]}"#).contains("unknown field"));
+
+        let (rich, _) = save(
+            br#"{"tabs": [{"title": "t1", "request": "GET / HTTP/1.1\r\n\r\n", "color": "orange", "group": "Auth", "notes": "hello", "options": {"autoEncode": false, "auth": "admin", "hostHeaderTest": true, "removeHeaders": ["Accept-Encoding"], "noUpdateLength": true, "stripConnection": true, "followRedirects": "onsite", "redirectCookies": true, "rawEncoding": true, "streamWait": 12.5, "maxEvents": 50}}]}"#,
+        )
+        .unwrap();
+        let rv: Value = serde_json::from_str(&rich).unwrap();
+        assert_eq!(rv["tabs"][0]["color"], "orange");
+        assert_eq!(rv["tabs"][0]["group"], "Auth");
+        assert_eq!(rv["tabs"][0]["notes"], "hello");
+        assert_eq!(rv["tabs"][0]["options"]["autoEncode"], false);
+        assert_eq!(rv["tabs"][0]["options"]["auth"], "admin");
+        assert_eq!(rv["tabs"][0]["options"]["hostHeaderTest"], true);
+        assert_eq!(rv["tabs"][0]["options"]["removeHeaders"], json!(["Accept-Encoding"]));
+        assert_eq!(rv["tabs"][0]["options"]["followRedirects"], "onsite");
+        assert_eq!(rv["tabs"][0]["options"]["redirectCookies"], true);
+        assert_eq!(rv["tabs"][0]["options"]["streamWait"], 12.5);
+        assert_eq!(rv["tabs"][0]["options"]["maxEvents"], 50);
+        assert!(err(r#"{"tabs": [{"request": "", "options": {"followRedirects": "bogus"}}]}"#).contains("followRedirects"));
+        assert!(err(r#"{"tabs": [{"kind": "ws", "request": "", "options": {"followRedirects": "onsite"}}]}"#).contains("for HTTP tabs"));
+        assert!(err(r#"{"tabs": [{"request": "", "options": {"removeHeaders": ["Bad Header"]}}]}"#).contains("removeHeaders"));
+        assert!(err(r#"{"tabs": [{"request": "", "options": {"maxEvents": 0}}]}"#).contains("maxEvents"));
     }
 
     #[test]

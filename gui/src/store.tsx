@@ -24,7 +24,13 @@ export type Tab =
   | "oob"
   | "decoder"
   | "comparer"
+  | "sequencer"
   | "settings";
+
+export interface HandoffOrigin {
+  view: "proxy" | "target" | "findings" | "fuzzer" | "ws" | "sse";
+  label: string;
+}
 
 /** A request handed from one tool to another: raw HTTP text plus where to send it. */
 export interface Handoff {
@@ -39,6 +45,16 @@ export interface Handoff {
   marks?: Mark[];
   /** The finding the request is the attack of: Replay can compare it with its baseline. */
   finding?: number;
+  /** Send options (HTTP/2, as typed, SNI, ...); missing means the CLI's defaults. */
+  options?: Partial<ReplayOptions>;
+  /** Accent color preset or hex value shown on the Replay tab. */
+  color?: string;
+  /** Group/folder name for organizing Replay tabs. */
+  group?: string;
+  /** Per-tab persistent notes. */
+  notes?: string;
+  /** Session-only origin badge so Replay can jump back to where the request came from. */
+  origin?: HandoffOrigin;
 }
 
 export interface RepeaterTab extends Handoff {
@@ -46,8 +62,6 @@ export interface RepeaterTab extends Handoff {
   /** Stays the same wherever the tab is open (saved with it), so changes made elsewhere merge by it. */
   id?: string;
   title: string;
-  /** Send options (HTTP/2, as typed, SNI, ...); missing means the CLI's defaults. */
-  options?: Partial<ReplayOptions>;
   /** A WebSocket tab's Listen seconds and Until regex. */
   wsWait?: number;
   wsUntil?: string;
@@ -100,6 +114,8 @@ interface State {
   comparer: string[];
   sendToComparer: (text: string) => void;
   setComparer: (items: string[]) => void;
+  decoderInput: { text: string; key: number } | null;
+  sendToDecoder: (text: string) => void;
   /** A finding being written up by hand; Findings shows its form while one is set. */
   findingDraft: FindingDraft | null;
   /** Opens Findings with the "New finding" form, prefilled from `d` (null closes it). */
@@ -156,6 +172,7 @@ export function AppProvider({
   const [accessInput, setAccessInput] = useState<HistoryPick[] | null>(null);
   const [jobFocus, setJobFocus] = useState<{ id: number } | null>(null);
   const [comparer, setComparer] = useState<string[]>([]);
+  const [decoderInput, setDecoderInput] = useState<{ text: string; key: number } | null>(null);
   const [findingDraft, setFindingDraft] = useState<FindingDraft | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -353,6 +370,11 @@ export function AppProvider({
     [toast],
   );
 
+  const sendToDecoder = useCallback((text: string) => {
+    setDecoderInput({ text, key: newKey() });
+    setTab("decoder");
+  }, []);
+
   const value = useMemo<State>(
     () => ({
       project,
@@ -376,6 +398,8 @@ export function AppProvider({
       comparer,
       sendToComparer,
       setComparer,
+      decoderInput,
+      sendToDecoder,
       findingDraft,
       newFinding,
       toasts,
@@ -388,7 +412,7 @@ export function AppProvider({
       openTraffic,
       proxy,
     }),
-    [project, temp, saveAsWithTabs, flushReplayTabs, tab, repeater, setRepeater, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, proxy],
+    [project, temp, saveAsWithTabs, flushReplayTabs, tab, repeater, setRepeater, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, decoderInput, sendToDecoder, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, proxy],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

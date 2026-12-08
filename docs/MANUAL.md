@@ -694,11 +694,13 @@ Edit a raw request and send it as often as you like, in separate tabs.
   responses in Diff (`findings verify ID --request -`).
 - **Kept with the project:** open tabs are saved in the project file a moment after you
   change them and when you close it, and come back when you open it again (copies made with
-  `project save` or *Save as…* have them too). A tab keeps its title, target, request (or
+  `project save` or *Save as…* have them too). A tab keeps its title, color, group, notes, target, request (or
   handshake and messages, binary ones as typed), Listen and Until, a finding's highlighted payload and the finding
-  it came from, and its Options except **Don't record**, which
+  it came from, and its Options (`http2`, `http3`, `verbatim`, `crlfBody`, `autoEncode`, `noUpdateLength`,
+  `stripConnection`, `followRedirects`, `redirectCookies`, `rawEncoding`, `auth`, `hostHeaderTest`,
+  `removeHeaders`, `streamWait`, `maxEvents`, `sni`, `timeout`, `verifyTls`, `environment`) except **Don't record**, which
   is chosen again each time (so a reopened tab, or one an agent prepared, never sends
-  unrecorded); responses and the ‹ › send history are not kept. Requests are kept exactly as typed, auth placeholders included. If saving fails
+  unrecorded); responses are not stored in the project file (the GUI keeps per-tab ‹ › send snapshots in local storage). Requests are kept exactly as typed, auth placeholders included. If saving fails
   (more than 500 tabs or 16 MB), the app says so and the tabs stay open; *Save as…* keeps
   the temporary engagement open, and switching project asks first. From the command
   line or an agent: `replay tabs list` and `replay tabs save`, so an agent can prepare tabs

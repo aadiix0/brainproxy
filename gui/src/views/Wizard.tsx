@@ -71,7 +71,7 @@ export function ScanWizard(p: { jobId: number | null; active: boolean; onStarted
   // sets how far the crawl goes.
   const [policy, setPolicy] = useState("");
   const [policies] = usePolicies();
-  const chosenPolicy = policies?.policies.find((x) => x.name === policy);
+  const chosenPolicy = policies?.policies?.find((x) => x.name === policy);
   // Removed since it was picked: still passed, so the scan refuses to start instead of running every rule.
   const policyGone = !!policy && !!policies && !chosenPolicy;
   const [busy, setBusy] = useState(false);
@@ -88,7 +88,7 @@ export function ScanWizard(p: { jobId: number | null; active: boolean; onStarted
       .then((h) => {
         setHints(h);
         // Only prefill a site that was actually seen; a scope host alone doesn't say http/https or the port.
-        if (h.recorded > 0) setSite((s) => s || h.origins[0] || "");
+        if (h.recorded > 0) setSite((s) => s || h.origins?.[0] || "");
       })
       .catch(() => {});
   }, []);
@@ -108,7 +108,7 @@ export function ScanWizard(p: { jobId: number | null; active: boolean; onStarted
     } catch (e: any) {
       setProblem(
         e.kind === "out_of_scope"
-          ? `${url} is outside this project's approved scope (${hints?.scope.join(", ")}). Use an address inside it.`
+          ? `${url} is outside this project's approved scope (${(hints?.scope ?? []).join(", ")}). Use an address inside it.`
           : `Couldn't reach ${url}: ${e.message.replace(/^[a-z ]+: /, "")}. Check the address: does it start with http:// or https://, and does it need a port such as :8080?`,
       );
     }
@@ -155,7 +155,7 @@ export function ScanWizard(p: { jobId: number | null; active: boolean; onStarted
           <label className="label">Which website should we test?</label>
           <input
             className="input full wiz-input"
-            placeholder={hints?.scope[0] && !hints.scope[0].includes("*") ? `e.g. http://${hints.scope[0]}/  (the address you open in a browser)` : "https://www.example.com"}
+            placeholder={hints?.scope?.[0] && !hints.scope[0].includes("*") ? `e.g. http://${hints.scope[0]}/  (the address you open in a browser)` : "https://www.example.com"}
             value={site}
             onChange={(e) => {
               setSite(e.target.value);
@@ -165,9 +165,9 @@ export function ScanWizard(p: { jobId: number | null; active: boolean; onStarted
             autoFocus
           />
           {problem && <div className="wiz-problem">{problem}</div>}
-          {hints && hints.recorded > 0 && hints.origins.length > 1 && (
+          {hints && hints.recorded > 0 && (hints.origins ?? []).length > 1 && (
             <div className="chips">
-              {hints.origins.map((o) => (
+              {(hints.origins ?? []).map((o) => (
                 <button key={o} className={`chip ${o === site ? "in" : ""}`} onClick={() => setSite(o)}>
                   {o}
                 </button>
@@ -176,7 +176,7 @@ export function ScanWizard(p: { jobId: number | null; active: boolean; onStarted
           )}
           <p className="muted">
             We start from this address and follow its links and forms. Only addresses in this project's approved scope
-            {hints?.scope.length ? ` (${hints.scope.join(", ")})` : ""} are ever contacted.
+            {hints?.scope?.length ? ` (${hints.scope.join(", ")})` : ""} are ever contacted.
           </p>
           {p.onApi && (
             <p className="muted">
@@ -196,7 +196,7 @@ export function ScanWizard(p: { jobId: number | null; active: boolean; onStarted
               <b>No, test what anyone can see</b>
               <span>Public pages, forms, and search. A good start.</span>
             </button>
-            {profiles?.profiles.map((pr) => (
+            {(profiles?.profiles ?? []).map((pr) => (
               <button key={pr.name} className={`wiz-choice ${login === pr.name ? "on" : ""}`} onClick={() => setLogin(pr.name)}>
                 <b>Yes, log in as "{pr.name}"</b>
                 <span>{pr.session?.logged_in ? "Session is active." : "Logs in automatically during the scan."}</span>
@@ -226,14 +226,14 @@ export function ScanWizard(p: { jobId: number | null; active: boolean; onStarted
               </button>
             ))}
           </div>
-          {(!!policies?.policies.length || policyGone) && (
+          {(!!policies?.policies?.length || policyGone) && (
             <>
               <label className="label">Which rules should it use?</label>
               <div className="row gap">
                 <select className="input" value={policy} onChange={(e) => setPolicy(e.target.value)}>
                   <option value="">All of them, as the depth says</option>
                   {policyGone && <option value={policy}>Saved policy "{policy}" (no longer saved)</option>}
-                  {policies!.policies.map((x) => (
+                  {(policies?.policies ?? []).map((x) => (
                     <option key={x.name} value={x.name}>
                       Saved policy "{x.name}"
                     </option>
@@ -352,7 +352,7 @@ export function WizardProgress({ jobId, active, onClose }: { jobId: number; acti
   const testing = !baseline && pr.units != null;
   const frac = baseline ? (pr.total ? (pr.sent ?? 0) / pr.total : null) : testing && pr.units ? (pr.units_done ?? 0) / pr.units : null;
   const apiNotes = api && done ? apiResultNotes(job?.result?.import) : [];
-  const count = (r: Risk) => risks?.rows.find((x) => x[0] === r)?.[1] ?? 0;
+  const count = (r: Risk) => risks?.rows?.find((x) => x[0] === r)?.[1] ?? 0;
 
   return (
     <section className="dash-card wizard">

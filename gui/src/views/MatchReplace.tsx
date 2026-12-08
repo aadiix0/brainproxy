@@ -79,7 +79,7 @@ export function MatchReplace() {
 
   // Every rules command answers with the full list.
   const show = (d: Listed) => {
-    setRules(d.rules);
+    setRules(d.rules ?? []);
     setSkipped(d.skipped ?? []);
     setFailures(d.failures ?? []);
     setRevisions(d.revisions ?? {});
@@ -109,12 +109,12 @@ export function MatchReplace() {
   useEffect(() => {
     apply(["rules", "list"]);
     exec<{ presets: Preset[] }>(["rules", "presets", "list"]).then((d) => {
-      if (d) setPresets(d.presets);
-      if (d?.presets.length) setPresetName(d.presets[0].name);
+      if (d) setPresets(d.presets ?? []);
+      if (d?.presets?.length) setPresetName(d.presets[0].name);
     });
   }, []);
   // What rules write changes with the environments, so the list is read again when they do.
-  const stamp = environments && JSON.stringify([environments.in_use, environments.environments.map((e) => [e.name, e.updated])]);
+  const stamp = environments && JSON.stringify([environments.in_use, (environments.environments ?? []).map((e) => [e.name, e.updated])]);
   const read = useRef<string | null>(null);
   useEffect(() => {
     if (read.current !== null && stamp !== read.current) apply(["rules", "list"]);

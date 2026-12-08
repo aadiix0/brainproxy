@@ -42,14 +42,14 @@ export interface Environments {
   in_use: string | null;
 }
 
-export const find = (all: Environments | null, name: string): Environment | undefined => all?.environments.find((e) => e.name === name);
+export const find = (all: Environments | null, name: string): Environment | undefined => all?.environments?.find((e) => e.name === name);
 
 /**
  * The environment the dialog shows: the one chosen, or the first while none is. `latest` is what
  * the last change answered, for one the list doesn't have yet (just made, or renamed).
  */
 export function shownEnvironment(all: Environments | null, chosen: string, latest: Latest | null): Environment | undefined {
-  if (!chosen) return all?.environments[0];
+  if (!chosen) return all?.environments?.[0];
   return find(all, chosen) ?? (latest?.environment.name === chosen ? latest.environment : undefined);
 }
 
@@ -159,7 +159,7 @@ export function preview(environment: Environment, texts: string[], target: strin
   for (const text of texts) {
     (marker ? text.split(marker) : [text]).forEach((part, i) => {
       for (const name of namesIn(part)) {
-        const v = environment.variables.find((x) => x.name === name);
+        const v = (environment.variables ?? []).find((x) => x.name === name);
         if (!v) {
           add(out.undefined, name);
           continue;
@@ -297,9 +297,10 @@ export function describeValue(v: Variable): string {
 
 /** The question asked before an environment is removed. */
 export function removeQuestion(e: Environment): string {
-  const n = e.variables.length;
+  const vars = e.variables ?? [];
+  const n = vars.length;
   const rules = e.in_use ? " Match-and-replace rules use it: they will write {{names}} as typed." : "";
-  const secrets = e.variables.some((v) => v.secret) ? " Requests in history that hold its secrets' placeholders can't be sent again." : "";
+  const secrets = vars.some((v) => v.secret) ? " Requests in history that hold its secrets' placeholders can't be sent again." : "";
   if (e.problem) return `Remove ${e.name}? Its variables can't be read, so they go without being shown.${rules}`;
   return `Remove ${e.name} and its ${n === 1 ? "variable" : `${n} variables`}?${rules}${secrets}`;
 }

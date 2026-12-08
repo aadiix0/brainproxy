@@ -307,10 +307,10 @@ export function ScriptChoice(p: {
         return (
           <div key={s.sha256}>
             <div className="small">
-              <span className="mono">{s.scopes.join(", ")}</span>: {s.lines} line{s.lines === 1 ? "" : "s"}, for {s.requests} request{s.requests === 1 ? "" : "s"}
+              <span className="mono">{(s.scopes ?? []).join(", ")}</span>: {s.lines} line{s.lines === 1 ? "" : "s"}, for {s.requests} request{s.requests === 1 ? "" : "s"}
               {s.signs ? ", seems to sign" : ""}
             </div>
-            {s.unsupported.length > 0 && <div className="set-err small">It uses {s.unsupported.join(", ")}, which can't run here, so requests would fail.</div>}
+            {(s.unsupported ?? []).length > 0 && <div className="set-err small">It uses {(s.unsupported ?? []).join(", ")}, which can't run here, so requests would fail.</div>}
             {text !== undefined && (
               <>
                 {hidden.length > 0 && (
@@ -323,7 +323,7 @@ export function ScriptChoice(p: {
                 {p.chosen === s.sha256 ? (
                   <div className="wiz-good">Runs for every request.</div>
                 ) : (
-                  <button className="btn small" disabled={busy || p.blockers.length > 0 || s.unsupported.length > 0 || !p.origins.length} onClick={() => use(s.sha256)}>
+                  <button className="btn small" disabled={busy || p.blockers.length > 0 || (s.unsupported ?? []).length > 0 || !p.origins.length} onClick={() => use(s.sha256)}>
                     {hidden.length ? "Run it anyway, for every request" : "Run this one for every request"}
                   </button>
                 )}

@@ -199,7 +199,7 @@ export const previewArgs = (source: string, t: ApiTarget): string[] => [
 export const scriptTextArgs = (source: string, t: ApiTarget): string[] => ["import", "api", "--dry-run", "--limit=1", "--show-scripts", ...targetArgs(t), "--", source.trim()];
 
 /** The target a fresh preview starts on: the document's first server, if it has one. */
-export const defaultTarget = (p: Pick<ApiPreview, "servers">, from: Partial<ApiTarget> = {}): ApiTarget => ({ ...EMPTY_TARGET, ...from, server: p.servers[0]?.index ?? null });
+export const defaultTarget = (p: Pick<ApiPreview, "servers">, from: Partial<ApiTarget> = {}): ApiTarget => ({ ...EMPTY_TARGET, ...from, server: (p.servers ?? [])[0]?.index ?? null });
 
 /** Pins the environment file to the one previewed. */
 const pinEnvironment = (sha: string | undefined): string[] => (sha ? [`--expect-environment-sha256=${sha}`] : []);
@@ -219,10 +219,10 @@ export interface VariableInput {
 /** The variables to ask about: used ones, unresolved ones, and any already typed (which leave `unresolved`). */
 export function variableInputs(p: Pick<ApiPreview, "variables" | "unresolved_variables">, typed: Record<string, string> = {}): VariableInput[] {
   const out = new Map<string, VariableInput>();
-  for (const v of p.variables) {
+  for (const v of p.variables ?? []) {
     if (v.used) out.set(v.name, { name: v.name, value: v.value ?? "", secret: v.secret || looksSecret(v.name), unresolved: false });
   }
-  for (const name of p.unresolved_variables) out.set(name, { name, value: "", secret: looksSecret(name), unresolved: true });
+  for (const name of p.unresolved_variables ?? []) out.set(name, { name, value: "", secret: looksSecret(name), unresolved: true });
   for (const name of Object.keys(typed)) if (!out.has(name)) out.set(name, { name, value: "", secret: looksSecret(name), unresolved: true });
   return [...out.values()];
 }
@@ -239,7 +239,7 @@ export function serverProblems(p: Pick<ApiPreview, "base_url_required" | "reques
   const bad = baseUrlProblem(t.baseUrl);
   if (bad) return [bad];
   if (p.base_url_required && !t.baseUrl.trim()) return ["This definition doesn't say where the API is. Give its base URL."];
-  if (!p.requests.some((r) => r.in_scope)) {
+  if (!(p.requests ?? []).some((r) => r.in_scope)) {
     const where = scope.length ? ` (${scope.join(", ")})` : "";
     out.push(`Nothing in this definition is inside the project's approved scope${where}. Choose another server or base URL. The scope can't be widened here.`);
   }
@@ -247,7 +247,7 @@ export function serverProblems(p: Pick<ApiPreview, "base_url_required" | "reques
 }
 
 export const serverSummary = (p: Pick<ApiPreview, "servers">, t: ApiTarget): string =>
-  t.baseUrl.trim() || p.servers.find((s) => s.index === t.server)?.url || "the addresses in the definition";
+  t.baseUrl.trim() || (p.servers ?? []).find((s) => s.index === t.server)?.url || "the addresses in the definition";
 
 const originOf = (url: string): string | null => {
   const u = parseUrl(url);
@@ -280,8 +280,9 @@ export const tickable = (op: Pick<ApiOperation, "method" | "opt_in" | "in_scope"
 /** Ticked to begin with: in scope, and a method sent by default. */
 /** Operations the scope surely allows; when it can't say for any (only IP or CIDR targets), all it may allow. */
 export function likelyInScope<T extends Pick<ApiOperation, "in_scope" | "scope_confirmed">>(ops: T[]): T[] {
-  const confirmed = ops.filter((o) => o.in_scope && o.scope_confirmed);
-  return confirmed.length ? confirmed : ops.filter((o) => o.in_scope);
+  const list = ops ?? [];
+  const confirmed = list.filter((o) => o.in_scope && o.scope_confirmed);
+  return confirmed.length ? confirmed : list.filter((o) => o.in_scope);
 }
 
 export const defaultSelection = (ops: ApiOperation[]): number[] => likelyInScope(ops).filter((o) => tickable(o, false)).map((o) => o.index);
@@ -512,7 +513,7 @@ export function oauthProblems(f: OAuthForm, profile: string, taken: string[], ha
 export function oauthDefaults(hints: ApiOAuthHint[]): OAuthForm {
   const h = hints.find((x) => x.flow === "client_credentials") ?? hints.find((x) => x.flow) ?? hints[0];
   if (!h) return EMPTY_OAUTH;
-  return { ...EMPTY_OAUTH, flow: h.flow ?? "client_credentials", tokenUrl: h.token_url ?? "", authorizeUrl: h.authorize_url ?? "", scope: h.scopes.join(" ") };
+  return { ...EMPTY_OAUTH, flow: h.flow ?? "client_credentials", tokenUrl: h.token_url ?? "", authorizeUrl: h.authorize_url ?? "", scope: (h.scopes ?? []).join(" ") };
 }
 
 // Text-direction controls and characters that show as nothing: code can read differently from
@@ -839,7 +840,7 @@ export interface SignerCoverage {
  * rules), or an import, which `import api` sends as the crawl tool, like the check.
  */
 export function signerCoverage(rules: SessionRule[], signer: { name: string; origins: string[] }, urls: string[], tool: "scan" | "crawl" = "scan"): SignerCoverage {
-  const uses = rules.filter((r) => r.actions.some((a) => a.action === "sign" && a.signer === signer.name));
+  const uses = (rules ?? []).filter((r) => (r.actions ?? []).some((a) => a.action === "sign" && a.signer === signer.name));
   const forTool = (t: string) => uses.filter((r) => !r.tools?.length || (r.tools as string[]).includes(t));
   const reach = (r: SessionRule, u: string) => !r.url || urlPatternMatches(r.url, u);
   const checkCovered = forTool("crawl").length > 0;
@@ -849,8 +850,8 @@ export function signerCoverage(rules: SessionRule[], signer: { name: string; ori
   if (!run.length) return { state: "tool_limited", checkCovered, message: `The session rule for "${signer.name}" is limited to other tools, so ${who} would send unsigned requests.` };
   if (!urls.every((u) => run.some((r) => reach(r, u))))
     return { state: "url_limited", checkCovered, message: `The session rule for "${signer.name}" doesn't cover every address being ${tool === "scan" ? "scanned" : "sent"}, so some requests would go unsigned.` };
-  const outside = operationOrigins(urls.map((url) => ({ url }))).filter((o) => !signer.origins.includes(o));
-  if (outside.length) return { state: "origin_limited", checkCovered, message: `"${signer.name}" may only sign for ${signer.origins.join(", ")}, so requests to ${outside.join(", ")} would go unsigned. Change its origins in Settings → Auth profiles.` };
+  const outside = operationOrigins(urls.map((url) => ({ url }))).filter((o) => !(signer.origins ?? []).includes(o));
+  if (outside.length) return { state: "origin_limited", checkCovered, message: `"${signer.name}" may only sign for ${(signer.origins ?? []).join(", ")}, so requests to ${outside.join(", ")} would go unsigned. Change its origins in Settings → Auth profiles.` };
   return { state: "covered", checkCovered, message: "" };
 }
 

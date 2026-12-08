@@ -199,7 +199,28 @@ test("withDefaults gives a new object and leaves the defaults alone", () => {
   const o = withDefaults(undefined);
   o.http2 = true;
   o.sni = "x";
-  assert.deepEqual(DEFAULT_OPTIONS, { http2: false, http3: false, verbatim: false, crlfBody: false, sni: "", timeout: "", verifyTls: false, noStore: false, environment: "" });
+  assert.deepEqual(DEFAULT_OPTIONS, {
+    http2: false,
+    http3: false,
+    verbatim: false,
+    crlfBody: false,
+    autoEncode: true,
+    sni: "",
+    timeout: "",
+    verifyTls: false,
+    noStore: false,
+    environment: "",
+    auth: "",
+    hostHeaderTest: false,
+    removeHeaders: "",
+    noUpdateLength: false,
+    stripConnection: false,
+    followRedirects: "never",
+    redirectCookies: false,
+    rawEncoding: false,
+    streamWait: "",
+    maxEvents: "",
+  });
   // Reset merges the defaults over a tab's options, as the Options row does.
   assert.deepEqual({ ...withDefaults({ verbatim: true, timeout: "3" }), ...DEFAULT_OPTIONS }, DEFAULT_OPTIONS);
 });
@@ -340,3 +361,116 @@ test("auto URL-encode leaves names for the CLI to replace or refuse", () => {
   assert.equal(text({ environment: "staging" }), "/{{user}}?q=%7B%7B7*7%7D%7D&c={{config}}&l=%7B%7Buser%7D%7D");
   assert.equal(text({ environment: "staging", verbatim: true }), "/{{user}}?q={{7*7}}&c={{config}}&l={{{{user}}}}");
 });
+
+test("new send engine settings map to CLI flags, respect verbatim/ws, and strip redirects from race", () => {
+  const o = {
+    noUpdateLength: true,
+    stripConnection: true,
+    followRedirects: "inscope" as const,
+    redirectCookies: true,
+    rawEncoding: true,
+  };
+  assert.deepEqual(sendArgs("https://a.test", o), [
+    "send",
+    "--target=https://a.test",
+    "--no-update-length",
+    "--strip-connection",
+    "--follow-redirects=inscope",
+    "--redirect-cookies",
+    "--raw-encoding",
+    "-",
+  ]);
+  assert.deepEqual(activeLabels(o, "http"), [
+    "keep Content-Length",
+    "strip Connection",
+    "redirects inscope",
+    "redirect cookies",
+    "raw encoding",
+  ]);
+  // WebSocket tabs reject HTTP-only engine flags
+  assert.deepEqual(optionArgs(o, "ws"), []);
+  assert.deepEqual(savedOptions(o, "ws"), undefined);
+  // Verbatim suppresses --no-update-length and --strip-connection (CLI conflicts_with = verbatim)
+  assert.deepEqual(optionArgs({ ...o, verbatim: true }, "http"), [
+    "--verbatim",
+    "--follow-redirects=inscope",
+    "--redirect-cookies",
+    "--raw-encoding",
+  ]);
+  // Race omits --follow-redirects and --redirect-cookies (CLI conflicts_with_all = race)
+  assert.deepEqual(raceArgs("https://a.test", 5, o), [
+    "send",
+    "--target=https://a.test",
+    "--race=5",
+    "--no-update-length",
+    "--strip-connection",
+    "--raw-encoding",
+    "-",
+  ]);
+});
+
+test("auth, host-header-test, remove-headers, SSE stream flags, and per-tab autoEncode map cleanly", () => {
+  const o = {
+    autoEncode: false,
+    auth: "admin",
+    hostHeaderTest: true,
+    removeHeaders: "Referer, Accept-Encoding: , referer",
+    streamWait: "12.5",
+    maxEvents: "25",
+  };
+  assert.equal(optionsProblem(o), null);
+  assert.deepEqual(sendArgs("https://a.test", o), [
+    "send",
+    "--target=https://a.test",
+    "--stream-wait=12.5",
+    "--max-events=25",
+    "--host-header-test",
+    "--remove-header=Referer",
+    "--remove-header=Accept-Encoding",
+    "--auth=admin",
+    "-",
+  ]);
+  assert.deepEqual(raceArgs("https://a.test", 4, o), [
+    "send",
+    "--target=https://a.test",
+    "--race=4",
+    "--host-header-test",
+    "--remove-header=Referer",
+    "--remove-header=Accept-Encoding",
+    "--auth=admin",
+    "-",
+  ]);
+  // WebSocket supports --auth, --host-header-test, and --remove-header, not SSE/autoEncode
+  assert.deepEqual(optionArgs(o, "ws"), [
+    "--host-header-test",
+    "--remove-header=Referer",
+    "--remove-header=Accept-Encoding",
+    "--auth=admin",
+  ]);
+  assert.deepEqual(savedOptions(o, "http"), {
+    autoEncode: false,
+    auth: "admin",
+    hostHeaderTest: true,
+    removeHeaders: ["Referer", "Accept-Encoding"],
+    streamWait: 12.5,
+    maxEvents: 25,
+  });
+  assert.deepEqual(optionsFromSaved(savedOptions(o, "http"), "http"), {
+    autoEncode: false,
+    auth: "admin",
+    hostHeaderTest: true,
+    removeHeaders: "Referer, Accept-Encoding",
+    streamWait: "12.5",
+    maxEvents: "25",
+  });
+  // Per-tab autoEncode controls requestToSend when explicit autoEncode isn't overridden
+  const raw = "GET /a b HTTP/1.1\n\n";
+  assert.equal(requestToSend(raw, { options: { autoEncode: false } }).text, raw);
+  assert.equal(requestToSend(raw, { options: { autoEncode: true } }).text, "GET /a%20b HTTP/1.1\n\n");
+  // Validation rejects invalid removeHeaders and SSE numbers
+  assert.match(optionsProblem({ removeHeaders: "Bad Header" }) ?? "", /Header name/);
+  assert.match(optionsProblem({ streamWait: "999999" }) ?? "", /SSE wait/);
+  assert.match(optionsProblem({ maxEvents: "0" }) ?? "", /Max SSE events/);
+});
+
+

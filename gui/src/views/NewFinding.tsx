@@ -97,12 +97,12 @@ export function NewFinding({
         const call = findingEditArgs(edit.id, before, form, edit.revision);
         if (!call) return onClose();
         const r = await run<{ id: number; changed: string[]; warnings: string[] }>(call.args, call.stdin);
-        onEdited?.(r.id, r.changed, r.warnings);
+        onEdited?.(r.id, r.changed ?? [], r.warnings ?? []);
         return;
       }
       const { args, stdin } = findingAddArgs(form);
       const r = await run<{ id: number; finding: { alert_ref: string }; warnings: string[] }>(args, stdin);
-      onAdded?.(r.id, r.finding.alert_ref, r.warnings);
+      onAdded?.(r.id, r.finding?.alert_ref ?? "", r.warnings ?? []);
     } catch (e: any) {
       setError(e.message);
       if (asksToReplace(e.message)) setOfferReplace(true);

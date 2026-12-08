@@ -29,6 +29,12 @@ export interface SavedTab {
   /** HTTP tabs: the highlighted parts of the request, and the finding it came from. */
   marks?: Mark[];
   finding?: number;
+  /** Optional tab color label or hex value (at most 32 non-control chars). */
+  color?: string;
+  /** Optional collapsible tab group name (at most 100 non-control chars). */
+  group?: string;
+  /** Per-tab notes written in Replay's Notes panel (at most 65536 chars). */
+  notes?: string;
 }
 
 export interface SavedTabs {
@@ -86,12 +92,31 @@ export function withIds(tabs: RepeaterTab[], make: () => string = newTabId): Rep
   return changed ? out : tabs;
 }
 
+function cleanMeta(v: unknown, maxLen: number): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const cleaned = v.replace(/[\u0000-\u001f\u007f-\u009f]/g, "").slice(0, maxLen).trim();
+  return cleaned || undefined;
+}
+
+function cleanNotes(v: unknown): string | undefined {
+  if (typeof v !== "string" || !v) return undefined;
+  return v.slice(0, 65536);
+}
+
 /** One open tab as saved: no key, no response. */
 export function savedTab(t: RepeaterTab): SavedTab {
   const id = t.id ? { id: t.id } : {};
   const base = { title: t.title, target: t.target, request: t.raw };
   // In the order the CLI writes a tab, so a listing's tab reads the same as the app's.
   const opts = (o: SavedOptions | undefined) => (o ? { options: o } : {});
+  const color = cleanMeta(t.color, 32);
+  const group = cleanMeta(t.group, 100);
+  const notes = cleanNotes(t.notes);
+  const meta = {
+    ...(color ? { color } : {}),
+    ...(group ? { group } : {}),
+    ...(notes ? { notes } : {}),
+  };
   if (t.ws)
     return {
       ...id,
@@ -101,6 +126,7 @@ export function savedTab(t: RepeaterTab): SavedTab {
       ...(t.wsWait != null ? { wait: t.wsWait } : {}),
       ...(t.wsUntil ? { until: t.wsUntil } : {}),
       ...opts(savedOptions(t.options, "ws")),
+      ...meta,
     };
   return {
     ...id,
@@ -110,6 +136,7 @@ export function savedTab(t: RepeaterTab): SavedTab {
     ...opts(savedOptions(t.options, "http")),
     ...(t.marks?.length ? { marks: t.marks } : {}),
     ...(t.finding != null ? { finding: t.finding } : {}),
+    ...meta,
   };
 }
 
@@ -153,6 +180,12 @@ export function fromSaved(data: unknown, nextKey: () => number, firstNumber = 1)
     }
     const options = optionsFromSaved(t.options, t.kind === "ws" ? "ws" : "http");
     if (options) tab.options = options;
+    const color = cleanMeta(t.color, 32);
+    if (color) tab.color = color;
+    const group = cleanMeta(t.group, 100);
+    if (group) tab.group = group;
+    const notes = cleanNotes(t.notes);
+    if (notes) tab.notes = notes;
     tabs.push(tab);
     if (i === d.active) activeKey = key;
   });

@@ -42,11 +42,12 @@ export async function loadAll(list: (args: string[]) => Promise<ListPage>, state
   let full = false;
   for (;;) {
     const p = await list(pageArgs(states, offset, Math.min(page, max - byId.size)));
-    for (const f of p.items) if (!byId.has(f.id)) byId.set(f.id, f);
+    const items = p.items ?? [];
+    for (const f of items) if (!byId.has(f.id)) byId.set(f.id, f);
     total = Math.max(p.total ?? 0, byId.size);
     full = byId.size >= max;
-    if (!p.truncated || !p.items.length || full) break;
-    offset += p.items.length;
+    if (!p.truncated || !items.length || full) break;
+    offset += items.length;
   }
   // One added between pages (and so missed) comes with the next read: only the cap leaves some out.
   return { items: [...byId.values()], total, truncated: full && byId.size < total };

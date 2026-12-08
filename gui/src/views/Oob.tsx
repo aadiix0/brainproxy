@@ -78,7 +78,7 @@ export function OobView({ active }: { active: boolean }) {
   );
   useEffect(() => {
     if (!poll || poll.next_since <= since) return;
-    setItems((old) => [...old, ...poll.interactions.filter((i) => i.id > since)]);
+    setItems((old) => [...old, ...(poll.interactions ?? []).filter((i) => i.id > since)]);
     setSince(poll.next_since);
   }, [poll, since]);
 
@@ -118,8 +118,8 @@ export function OobView({ active }: { active: boolean }) {
       const args = ["oob", "payload", `--count=${gen.count || "1"}`];
       if (gen.note) args.push(`--note=${gen.note}`);
       if (gen.target) args.push(`--target=${gen.target}`);
-      const d = await run<{ payloads: Payload[] }>(args);
-      setPayloads((p) => [...d.payloads.map((x) => ({ ...x, note: gen.note })), ...p]);
+      const d = await run<{ payloads?: Payload[] }>(args);
+      setPayloads((p) => [...(d.payloads ?? []).map((x) => ({ ...x, note: gen.note })), ...p]);
     } catch (e: any) {
       app.toast(e.message, "error");
     }

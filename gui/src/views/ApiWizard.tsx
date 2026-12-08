@@ -171,7 +171,7 @@ export function ApiWizard(p: Props) {
 
   useEffect(() => {
     loadSuggestions()
-      .then((h) => setScope(h.scope))
+      .then((h) => setScope(h.scope ?? []))
       .catch(() => {});
   }, []);
 
@@ -212,12 +212,12 @@ export function ApiWizard(p: Props) {
         await offerLeftBehind();
         if (n !== seq.current) return;
       }
-      setSelected(defaultSelection(d.requests));
+      setSelected(defaultSelection(d.requests ?? []));
       setOptIn(false);
       if (t) {
         if (preview && d.document_sha256 !== preview.document_sha256) setDocChanged(true);
         // A saved query key may only go to the origins it was saved for: a new server needs it saved again.
-        const origins = operationOrigins(likelyInScope(d.requests));
+        const origins = operationOrigins(likelyInScope(d.requests ?? []));
         setAuth((a) => ({ ...a, ...afterServerChange(a, origins) }));
         // A variable gave the definition its address, so no base URL is needed after all.
         if (preview?.base_url_required && !d.base_url_required && !t.baseUrl.trim()) setCustomBase(false);
@@ -230,7 +230,7 @@ export function ApiWizard(p: Props) {
         setPreviewedKey(keyOf(src, first));
         setDocChanged(false);
         // The query keys saved for the last source are still in the project, and may be chosen as existing profiles.
-        setAuth((a) => ({ ...EMPTY_AUTH, ...keyDefaults(d.credentials), oauth: oauthDefaults(d.oauth ?? []), queryKeys: a.queryKeys }));
+        setAuth((a) => ({ ...EMPTY_AUTH, ...keyDefaults(d.credentials ?? []), oauth: oauthDefaults(d.oauth ?? []), queryKeys: a.queryKeys }));
         setSignerDraft(null);
       }
       setPreview(d);
@@ -299,7 +299,7 @@ export function ApiWizard(p: Props) {
         sha256: preview.document_sha256,
         environmentSha: preview.environment?.sha256,
         target,
-        operations: preview.requests,
+        operations: preview.requests ?? [],
         selected,
         profile: authProfile(auth),
       };
@@ -397,7 +397,7 @@ export function ApiWizard(p: Props) {
         <AuthStep preview={preview} source={source} target={target} selected={selected} auth={auth} setAuth={setAuth} draft={signerDraft} setDraft={setSignerDraft} mode={mode} />
       )}
       {step === 3 && preview && (
-        <OperationsStep operations={preview.requests} format={preview.format} truncated={preview.requests_truncated} selected={selected} setSelected={setSelected} optIn={optIn} setOptIn={setOptIn} mode={mode} />
+        <OperationsStep operations={preview.requests ?? []} format={preview.format} truncated={preview.requests_truncated} selected={selected} setSelected={setSelected} optIn={optIn} setOptIn={setOptIn} mode={mode} />
       )}
       {step === 4 && preview && mode === "scan" && (
         <StartStep preview={preview} source={source} target={target} auth={auth} selected={selected} depth={depth} setDepth={setDepth} speed={speed} setSpeed={setSpeed} problem={startProblem} />
@@ -514,7 +514,7 @@ function DefinitionStep(p: {
             {d.requests_truncated && (
               <>
                 <dt>Listed</dt>
-                <dd>Only the first {d.requests.length} can be chosen. The rest won't be sent.</dd>
+                <dd>Only the first {(d.requests ?? []).length} can be chosen. The rest won't be sent.</dd>
               </>
             )}
           </dl>
@@ -549,15 +549,17 @@ function DefinitionStep(p: {
 }
 
 function SkippedList({ preview: d }: { preview: ApiPreview }) {
+  const skipped = d.skipped ?? [];
+  const warnings = d.warnings ?? [];
   return (
     <>
-      {d.skipped.length > 0 && (
+      {skipped.length > 0 && (
         <div className="wiz-warn replay">
           <b>
-            {d.skipped.length} operation{d.skipped.length === 1 ? "" : "s"} can't be sent.
+            {skipped.length} operation{skipped.length === 1 ? "" : "s"} can't be sent.
           </b>
           <ul className="wiz-list">
-            {d.skipped.map((s, i) => (
+            {skipped.map((s, i) => (
               <li key={i}>
                 <span className="mono">{s.operation}</span>: {s.reason}
               </li>
@@ -565,10 +567,10 @@ function SkippedList({ preview: d }: { preview: ApiPreview }) {
           </ul>
         </div>
       )}
-      {d.warnings.length > 0 && (
+      {warnings.length > 0 && (
         <div className="wiz-warn replay">
           <ul className="wiz-list">
-            {d.warnings.map((w, i) => (
+            {warnings.map((w, i) => (
               <li key={i}>{w}</li>
             ))}
           </ul>
@@ -602,13 +604,13 @@ function ServerStep(p: {
     <div className="wiz-body">
       <label className="label">Where is the API?</label>
       <div className="wiz-choices">
-        {d.servers.map((s) => (
+        {(d.servers ?? []).map((s) => (
           <button key={s.index} className={`wiz-choice ${!p.customBase && t.server === s.index ? "on" : ""}`} aria-pressed={!p.customBase && t.server === s.index} onClick={() => useServer(s.index)}>
             <b className="mono">{s.url}</b>
             {s.description && <span>{s.description}</span>}
           </button>
         ))}
-        {!d.servers.length && !d.base_url_required && (
+        {!(d.servers ?? []).length && !d.base_url_required && (
           <button className={`wiz-choice ${!p.customBase ? "on" : ""}`} aria-pressed={!p.customBase} onClick={() => useServer(null)}>
             <b>The addresses in the definition</b>
             <span>Each operation goes where the definition says.</span>
@@ -661,9 +663,9 @@ function ServerStep(p: {
       )}
 
       <label className="label">Hosts this would contact</label>
-      {d.hosts.length ? (
+      {(d.hosts ?? []).length ? (
         <ul className="wiz-list">
-          {d.hosts.map((h) => (
+          {(d.hosts ?? []).map((h) => (
             <li key={`${h.host}:${h.port}`}>
               <span className="mono">{hostLabel(h)}</span> <span className={h.in_scope ? "muted" : "s5"}>{hostScopeText(h)}</span>
             </li>
@@ -690,14 +692,14 @@ interface AuthData {
 }
 
 async function loadAuthData(): Promise<AuthData> {
-  const { profiles } = await run<{ profiles: AuthData["profiles"] }>(["auth", "list"]);
+  const { profiles = [] } = await run<{ profiles: AuthData["profiles"] }>(["auth", "list"]);
   const each = await Promise.all(
     profiles.map(async (pr) => {
       const [s, r] = await Promise.all([
         run<{ signers: Signer[] }>(["auth", "sign", "list", "--", pr.name]).catch(() => ({ signers: [] as Signer[] })),
         run<{ rules: SessionRule[] }>(["auth", "rule", "list", "--", pr.name]).catch(() => ({ rules: [] as SessionRule[] })),
       ]);
-      return { name: pr.name, signers: s.signers, rules: r.rules };
+      return { name: pr.name, signers: s.signers ?? [], rules: r.rules ?? [] };
     }),
   );
   return {
@@ -726,10 +728,10 @@ function AuthStep(p: {
   const a = p.auth;
   // From the latest state: saves finish after the user may have changed something else.
   const set = (patch: AuthPatch) => p.setAuth((prev) => ({ ...prev, ...(typeof patch === "function" ? patch(prev) : patch) }));
-  const ops = p.preview.requests;
+  const ops = p.preview.requests ?? [];
   const inScope = ops.filter((o) => o.in_scope);
   const origins = operationOrigins(likelyInScope(ops));
-  const taken = data?.profiles.map((x) => x.name) ?? [];
+  const taken = data?.profiles?.map((x) => x.name) ?? [];
   const droppedNote = droppedKeyText(a, origins);
   const profileNote = profileKeyText(a, origins, p.mode);
 
@@ -748,7 +750,7 @@ function AuthStep(p: {
 
   useEffect(() => {
     reload().then((d) => {
-      if (d) set((prev) => (prev.profileName ? {} : { profileName: defaultProfileName(p.preview.title, d.profiles.map((x) => x.name)) }));
+      if (d) set((prev) => (prev.profileName ? {} : { profileName: defaultProfileName(p.preview.title, (d.profiles ?? []).map((x) => x.name)) }));
     });
   }, []);
 
@@ -761,7 +763,7 @@ function AuthStep(p: {
     await reload();
   };
 
-  const signerRow = a.signer && data?.signers.find((s) => s.profile === a.signer!.profile && s.signer.name === a.signer!.name);
+  const signerRow = a.signer && data?.signers?.find((s) => s.profile === a.signer!.profile && s.signer.name === a.signer!.name);
   const ticked = new Set(p.selected);
   // An import sends as the crawl tool, as "Try one request" does.
   const tool = p.mode === "import" ? "crawl" : "scan";
@@ -837,7 +839,7 @@ function AuthStep(p: {
     set((prev) => chooseMode(prev, mode, origins));
   };
 
-  const signerNames = data?.signers.filter((s) => s.profile === signerHome(a)).map((s) => s.signer.name) ?? [];
+  const signerNames = data?.signers?.filter((s) => s.profile === signerHome(a)).map((s) => s.signer.name) ?? [];
   const draftProblems = p.draft ? [...(data ? [] : ["Profiles are still loading."]), ...newSignerProblems(a, taken), ...signerProblems(p.draft, signerNames)] : [];
 
   return (
@@ -874,7 +876,7 @@ function AuthStep(p: {
           <span className="label">Profile</span>
           <select className="input" value={a.existing} onChange={(e) => set({ existing: e.target.value })}>
             <option value="">Choose a profile…</option>
-            {data?.profiles.map((x) => (
+            {(data?.profiles ?? []).map((x) => (
               <option key={x.name} value={x.name}>
                 {x.name} {x.login_url || x.oauth ? (x.session?.logged_in ? "(session active)" : "(logs in during the scan)") : ""}
               </option>
@@ -884,11 +886,11 @@ function AuthStep(p: {
       )}
       {profileNote && <div className="wiz-warn">{profileNote}</div>}
 
-      {p.preview.credentials.length > 0 && (
+      {(p.preview.credentials ?? []).length > 0 && (
         <>
           <label className="label">What the definition says about authentication</label>
           <ul className="wiz-list">
-            {p.preview.credentials.map((c, i) => (
+            {(p.preview.credentials ?? []).map((c, i) => (
               <li key={i}>{credentialText(c)}</li>
             ))}
           </ul>
@@ -914,9 +916,9 @@ function AuthStep(p: {
               onSaved={scriptSaved}
             />
             {note && <p className="muted">{note}</p>}
-            {data && data.signers.length > 0 && (
+            {data && (data.signers ?? []).length > 0 && (
               <div className="wiz-choices">
-                {data.signers.map((s) => (
+                {(data.signers ?? []).map((s) => (
                   <button
                     key={`${s.profile}/${s.signer.name}`}
                     className={`wiz-choice ${a.signer?.profile === s.profile && a.signer.name === s.signer.name ? "on" : ""}`}
@@ -1029,7 +1031,7 @@ function KeyFields(p: {
         <span className="label">Type</span>
         <div className="seg">
           {(["api_key", "bearer"] as KeyKind[]).map((k) => (
-            <button key={k} className={a.keyKind === k ? "on" : ""} aria-pressed={a.keyKind === k} onClick={() => p.set(keyKindDefaults(p.preview.credentials, k))}>
+            <button key={k} className={a.keyKind === k ? "on" : ""} aria-pressed={a.keyKind === k} onClick={() => p.set(keyKindDefaults(p.preview.credentials ?? [], k))}>
               {k === "bearer" ? "Bearer token" : "API key"}
             </button>
           ))}
@@ -1082,7 +1084,7 @@ function TryOne(p: { preview: ApiPreview; source: string; target: ApiTarget; sel
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<TryResult | null>(null);
   const [problem, setProblem] = useState("");
-  const op = pickCheckOperation(p.preview.requests, p.selected, p.preview.format);
+  const op = pickCheckOperation(p.preview.requests ?? [], p.selected, p.preview.format);
   const profile = authProfile(p.auth);
   const signer = p.auth.signing && p.auth.signer ? p.auth.signer.name : "";
   const blocked = authProblems(p.auth).length > 0;
@@ -1264,7 +1266,7 @@ function OperationRow(p: { op: ApiOperation; ticked: boolean; can: boolean; why:
         <tr>
           <td className="wide" colSpan={5}>
             <pre className="mono small">
-              {o.headers.join("\n")}
+              {(o.headers ?? []).join("\n")}
               {o.body ? `\n\n${o.body.encoding === "base64" ? `(binary body, ${o.body.length ?? "unknown"} bytes)` : bodyText(o.body)}${o.body.truncated ? "\n…" : ""}` : ""}
             </pre>
           </td>

@@ -70,8 +70,8 @@ export function ReportBuilder({ name, onClose }: { name: string; onClose: () => 
   const problem = specProblem(spec);
 
   const loadProfiles = () =>
-    run<{ profiles: Profile[] }>(["report-profile", "list"]).then(
-      (r) => setProfiles(r.profiles),
+    run<{ profiles?: Profile[] }>(["report-profile", "list"]).then(
+      (r) => setProfiles(r.profiles ?? []),
       () => setProfiles([]),
     );
   const loadSummary = () =>
@@ -90,8 +90,8 @@ export function ReportBuilder({ name, onClose }: { name: string; onClose: () => 
     loadProfiles();
     loadSummary();
     // Every host with a finding, closed ones too: the filter matches a host exactly.
-    run<{ rows: [string][] }>(reportHostsCommand()).then(
-      (r) => setHosts(r.rows.map((row) => row[0])),
+    run<{ rows?: [string][] }>(reportHostsCommand()).then(
+      (r) => setHosts((r.rows ?? []).map((row) => row[0])),
       () => setHosts([]),
     );
   }, []);
@@ -104,14 +104,14 @@ export function ReportBuilder({ name, onClose }: { name: string; onClose: () => 
       run<{ content: string } & ReportWritten>(previewCommand(spec)).then(
         (r) => {
           if (!live) return;
-          setPreview(r.content);
+          setPreview(r.content ?? "");
           setHeld(heldText(r));
           setPreviewError(null);
         },
         (e) => live && setPreviewError(e.message),
       );
-      run<{ summary: { left_out?: LeftOut[] } }>(leftOutCommand(spec)).then(
-        (r) => live && setLeftOut(leftOutText(r.summary.left_out ?? [])),
+      run<{ summary?: { left_out?: LeftOut[] } }>(leftOutCommand(spec)).then(
+        (r) => live && setLeftOut(leftOutText(r.summary?.left_out ?? [])),
         () => live && setLeftOut(""),
       );
     }, 400);

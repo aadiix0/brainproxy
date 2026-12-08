@@ -67,7 +67,7 @@ export function UpdatesCard() {
       // Say what arrived, also after the quiet daily update.
       const c = m.changes;
       const name = (p: string) => p.split("/").pop()!.replace(/\.ya?ml$/, "");
-      const news = c ? [...c.added.map((p) => `new: ${name(p)}`), ...c.changed.map((p) => `updated: ${name(p)}`)] : [];
+      const news = c ? [...(c.added ?? []).map((p) => `new: ${name(p)}`), ...(c.changed ?? []).map((p) => `updated: ${name(p)}`)] : [];
       if (news.length) app.toast(`brainproxy checks (signature verified): ${news.join(", ")}`);
       else if (!quiet) app.toast(`brainproxy checks are up to date: ${m.stored} checks, signature verified.`);
     } catch (e: any) {
@@ -117,8 +117,8 @@ export function UpdatesCard() {
             </span>
             <span className={data.manifest ? "upd-ok" : "upd-warn"}>
               {data.manifest
-                ? `Downloaded ${date(data.manifest.updated_unix)} (zap-extensions ${data.manifest.commit.slice(0, 7)})`
-                : `Using the copy built into this version (${data.embedded_commit.slice(0, 7)}); download for the latest`}
+                ? `Downloaded ${date(data.manifest.updated_unix)} (zap-extensions ${data.manifest.commit?.slice(0, 7) ?? ""})`
+                : `Using the copy built into this version (${data.embedded_commit?.slice(0, 7) ?? ""}); download for the latest`}
             </span>
           </div>
           <button className={`btn ${data.manifest ? "" : "primary"}`} disabled={busy !== ""} onClick={updateData}>
@@ -134,7 +134,7 @@ export function UpdatesCard() {
             </span>
             <span className={feed ? "upd-ok" : "upd-warn"}>
               {feed
-                ? `${feed.stored} checks, signature verified, updated ${date(feed.updated_unix)}${feed.commit ? ` (${feed.commit.slice(0, 7)})` : ""}`
+                ? `${feed.stored} checks, signature verified, updated ${date(feed.updated_unix)}${feed.commit ? ` (${feed.commit?.slice(0, 7)})` : ""}`
                 : "Not installed"}
             </span>
           </div>
@@ -151,7 +151,7 @@ export function UpdatesCard() {
             </span>
             <span className={checks.nuclei ? "upd-ok" : "upd-warn"}>
               {checks.nuclei
-                ? `${checks.nuclei.stored.toLocaleString()} templates usable, downloaded ${date(checks.nuclei.updated_unix)} (${checks.nuclei.commit.slice(0, 7)})`
+                ? `${checks.nuclei.stored.toLocaleString()} templates usable, downloaded ${date(checks.nuclei.updated_unix)} (${checks.nuclei.commit?.slice(0, 7) ?? ""})`
                 : "Not installed"}
             </span>
           </div>

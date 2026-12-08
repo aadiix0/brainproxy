@@ -712,3 +712,69 @@ test("a tab from a finding keeps its highlighted payload and the finding", () =>
   const odd = fromSaved({ tabs: [{ request: "x", marks: "no", finding: -1 }, { kind: "ws", request: "", marks: [{ at: 0, text: "x" }], finding: 3 }] }, () => ++n).tabs;
   assert.deepEqual(odd.map((t) => [t.marks, t.finding]), [[undefined, undefined], [undefined, undefined]]);
 });
+
+test("tabs persist color, group, notes, and new HTTP send options safely", () => {
+  const tabs: RepeaterTab[] = [
+    {
+      key: 1,
+      id: "t1",
+      title: "Login",
+      target: "https://a.test",
+      raw: "POST /login HTTP/1.1\n\n",
+      color: "red",
+      group: "Auth Flow",
+      notes: "# Finding\nCheck CSRF token",
+      options: {
+        autoEncode: false,
+        auth: "admin",
+        hostHeaderTest: true,
+        removeHeaders: "X-Debug, Accept-Encoding",
+        noUpdateLength: true,
+        stripConnection: true,
+        followRedirects: "inscope",
+        redirectCookies: true,
+        rawEncoding: true,
+        streamWait: "10",
+        maxEvents: "40",
+      },
+    },
+  ];
+  const saved = toSaved(tabs, 1);
+  assert.deepEqual(saved.tabs[0].options, {
+    autoEncode: false,
+    auth: "admin",
+    hostHeaderTest: true,
+    removeHeaders: ["X-Debug", "Accept-Encoding"],
+    noUpdateLength: true,
+    stripConnection: true,
+    followRedirects: "inscope",
+    redirectCookies: true,
+    rawEncoding: true,
+    streamWait: 10,
+    maxEvents: 40,
+  });
+  assert.equal(saved.tabs[0].color, "red");
+  assert.equal(saved.tabs[0].group, "Auth Flow");
+  assert.equal(saved.tabs[0].notes, "# Finding\nCheck CSRF token");
+
+  let k = 10;
+  const back = fromSaved(JSON.parse(JSON.stringify(saved)), () => k++).tabs[0];
+  assert.equal(back.color, "red");
+  assert.equal(back.group, "Auth Flow");
+  assert.equal(back.notes, "# Finding\nCheck CSRF token");
+  assert.deepEqual(back.options, {
+    autoEncode: false,
+    auth: "admin",
+    hostHeaderTest: true,
+    removeHeaders: "X-Debug, Accept-Encoding",
+    noUpdateLength: true,
+    stripConnection: true,
+    followRedirects: "inscope",
+    redirectCookies: true,
+    rawEncoding: true,
+    streamWait: "10",
+    maxEvents: "40",
+  });
+});
+
+

@@ -76,6 +76,14 @@ export async function cli<T = any>(args: string[], input: string | Uint8Array | 
     headers: { "content-type": "application/json", "x-brainproxy": bridgeToken },
     body: JSON.stringify({ project: proj, args, stdin: bytes, env, call, requestFiles: files }),
   });
+  if (typeof res.text === "function") {
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { ok: false, error: { kind: "gui", message: text.trim().startsWith("<") ? "Server starting up or gateway timeout. Please retry." : text.trim() || `Server error (${res.status})` } };
+    }
+  }
   return res.json();
 }
 

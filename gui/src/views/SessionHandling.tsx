@@ -116,7 +116,7 @@ export function SessionHandling(p: Props) {
       p.onChange();
     }
   };
-  const signerNames = p.signers.map((s) => s.name);
+  const signerNames = (p.signers ?? []).map((s) => s.name);
 
   return (
     <>
@@ -126,15 +126,15 @@ export function SessionHandling(p: Props) {
         API token — that later steps use as <span className="mono">{"{{name}}"}</span> and session rules put into requests.
         Values are stored and shown masked; history keeps placeholders.
       </p>
-      {p.macros.length === 0 && !building && <div className="muted small">No macros.</div>}
-      {p.macros.map((m) => {
+      {(p.macros ?? []).length === 0 && !building && <div className="muted small">No macros.</div>}
+      {(p.macros ?? []).map((m) => {
         const r = runs[m.name];
         return (
           <div key={m.name} className="sh-card">
             <div className="row gap">
               <strong className="mono">{m.name}</strong>
               <span className="muted small">
-                {m.steps} step{m.steps === 1 ? "" : "s"} · extracts {m.vars.join(", ") || "nothing"}
+                {m.steps} step{m.steps === 1 ? "" : "s"} · extracts {(m.vars ?? []).join(", ") || "nothing"}
               </span>
               <span className="grow" />
               <button className="btn small" disabled={!!busy} onClick={() => runMacro(m.name)}>
@@ -148,14 +148,14 @@ export function SessionHandling(p: Props) {
               </button>
             </div>
             <ol className="sh-steps mono small">
-              {m.requests.map((line, i) => (
+              {(m.requests ?? []).map((line, i) => (
                 <li key={i}>{line}</li>
               ))}
             </ol>
             {typeof r === "string" && <pre className="set-err small set-pre">{r}</pre>}
             {r && typeof r !== "string" && (
               <ol className="sh-steps small">
-                {r.steps.map((s) => (
+                {(r.steps ?? []).map((s) => (
                   <li key={s.step}>
                     <span className="mono">
                       {s.method} {s.url}
@@ -163,7 +163,7 @@ export function SessionHandling(p: Props) {
                     → {s.status ?? "no response"}
                     {s.history_id != null && <span className="muted"> · #{s.history_id}</span>}
                     {s.error && <span className="set-err"> {s.error}</span>}
-                    {s.extracted.map((x) => (
+                    {(s.extracted ?? []).map((x) => (
                       <div key={x.var} className="mono">
                         {x.var} = {x.value ?? <span className="set-err">not found</span>}
                       </div>
@@ -210,12 +210,12 @@ export function SessionHandling(p: Props) {
         the actions run in order. A response that looks logged out (or matches the rule's invalid pattern) refreshes the
         rule's macros, logs in again if it can, and sends the request once more.
       </p>
-      {p.rules.length === 0 && !ruleForm && <div className="muted small">No session rules.</div>}
-      {p.rules.map((r) => (
+      {(p.rules ?? []).length === 0 && !ruleForm && <div className="muted small">No session rules.</div>}
+      {(p.rules ?? []).map((r) => (
         <div key={r.id} className="sh-card">
           <div className="row gap">
             <strong>#{r.id}</strong>
-            <span className="small">{r.tools.length ? r.tools.join(", ") : "all tools"}</span>
+            <span className="small">{(r.tools ?? []).length ? r.tools.join(", ") : "all tools"}</span>
             <span className="mono small muted">{r.url ?? "any URL"}</span>
             <span className="grow" />
             <button className="btn small" onClick={() => removeRule(r.id)}>
@@ -224,7 +224,7 @@ export function SessionHandling(p: Props) {
           </div>
           {r.description && <div className="small">{r.description}</div>}
           <ol className="sh-steps small">
-            {r.actions.map((a, i) => (
+            {(r.actions ?? []).map((a, i) => (
               <li key={i}>{actionLabel(a)}</li>
             ))}
           </ol>
@@ -239,9 +239,9 @@ export function SessionHandling(p: Props) {
         <RuleBuilder
           form={ruleForm}
           setForm={setRuleForm}
-          macros={p.macros.map((m) => m.name)}
+          macros={(p.macros ?? []).map((m) => m.name)}
           signers={signerNames}
-          problems={ruleProblems(ruleForm, p.macros.map((m) => m.name), signerNames, p.hasCheckUrl, p.hasLogin)}
+          problems={ruleProblems(ruleForm, (p.macros ?? []).map((m) => m.name), signerNames, p.hasCheckUrl, p.hasLogin)}
           onSave={async () => {
             if (await exec(ruleAddArgs(p.profile, ruleForm))) {
               setRuleForm(null);
@@ -260,9 +260,9 @@ export function SessionHandling(p: Props) {
                 url: "",
                 invalid: "",
                 description: "",
-                actions: p.macros.length
+                actions: (p.macros ?? []).length
                   ? [
-                      { action: "run_macro", macro: p.macros[0].name, every: 1 },
+                      { action: "run_macro", macro: (p.macros ?? [])[0].name, every: 1 },
                       { action: "update", params: [] },
                     ]
                   : [],
@@ -279,14 +279,14 @@ export function SessionHandling(p: Props) {
         An HMAC or private-key signature, a JWT, AWS SigV4 or a Postman script, computed as a request goes on the wire. A session rule's <em>Sign request</em> action turns
         one on. A signer holds where its key is, never the key, and history keeps a placeholder.
       </p>
-      {p.signers.length === 0 && !signer && <div className="muted small">No signers.</div>}
-      {p.signers.map((s, i) => (
+      {(p.signers ?? []).length === 0 && !signer && <div className="muted small">No signers.</div>}
+      {(p.signers ?? []).map((s, i) => (
         <div key={s.name} className="sh-card">
           <div className="row gap">
             <strong className="mono">{s.name}</strong>
             <span className="muted small">{signerLabel(s)}</span>
             <span className="grow" />
-            {i < p.signers.length - 1 && (
+            {i < (p.signers ?? []).length - 1 && (
               <button
                 className="btn small"
                 title="Signers run in this order. One that covers another's signature has to run after it."
@@ -306,7 +306,7 @@ export function SessionHandling(p: Props) {
               Remove
             </button>
           </div>
-          <div className="mono small muted">{s.origins.join(", ")}</div>
+          <div className="mono small muted">{(s.origins ?? []).join(", ")}</div>
         </div>
       ))}
       {signer ? (
@@ -352,7 +352,7 @@ function TrafficPicker(p: { place: (id: number) => number; onPick: (h: Picked) =
     exec<{ rows: [number, string, string, number | null][] }>([
       "query",
       "SELECT id, method, url, status FROM history ORDER BY id DESC LIMIT 500",
-    ]).then((d) => d && setItems(d.rows.map(([id, method, url, status]) => ({ id, method, url, status }))));
+    ]).then((d) => d && setItems((d.rows ?? []).map(([id, method, url, status]) => ({ id, method, url, status }))));
   }, []);
   const shown = items.filter((h) => !filter || `${h.method} ${h.url} ${h.status ?? ""}`.toLowerCase().includes(filter.toLowerCase()));
   return (
@@ -916,7 +916,7 @@ function RuleBuilder(p: {
             {a.action === "update" && (
               <input
                 className="input mono grow"
-                defaultValue={a.params.map(([k, v]) => (k === v ? k : `${k}=${v}`)).join(", ")}
+                defaultValue={(a.params ?? []).map(([k, v]) => (k === v ? k : `${k}=${v}`)).join(", ")}
                 placeholder="empty: this rule's macro values, by name; or csrf, X-CSRF-Token=csrf"
                 onChange={(e) => setAction(i, { action: "update", params: parseParams(e.target.value) })}
               />

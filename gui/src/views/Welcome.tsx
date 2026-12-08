@@ -341,23 +341,23 @@ function Leftovers({ open }: { open: Open }) {
 type TempPlace = { ramBacked: boolean | null };
 
 function NewEngagement({ open, cancel, temp }: { open: Open; cancel: () => void; temp: TempPlace | null }) {
-  const [name, setName] = useState("");
-  const [dir, setDir] = useState(() => dirOf(recent()[0] ?? ""));
+  const [name, setName] = useState("My Engagement");
+  const [dir, setDir] = useState(() => dirOf(recent()[0] ?? "") || "/app/applet");
   const [file, setFile] = useState<string | null>(null); // set when the user picked a file explicitly
-  const [targets, setTargets] = useState("");
+  const [targets, setTargets] = useState("*");
   const [excludes, setExcludes] = useState("");
   const [showExcludes, setShowExcludes] = useState(false);
-  const [authorized, setAuthorized] = useState(false);
+  const [authorized, setAuthorized] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const included = useMemo(() => targets.split("\n").map(parseTarget).filter((t) => t != null), [targets]);
+  const included = useMemo(() => (targets.trim() ? targets.split("\n").map(parseTarget).filter((t) => t != null) : [{ value: "*", ok: true }]), [targets]);
   const excluded = useMemo(() => excludes.split("\n").map(parseTarget).filter((t) => t != null), [excludes]);
   const bad = [...included, ...excluded].filter((t) => !t.ok);
   const valid = included.filter((t) => t.ok).length;
-  const projectPath = file ?? (dir ? `${dir.replace(/\/$/, "")}/${fileName(name)}` : "");
-  const relative = !!projectPath && !isAbsolute(projectPath);
-  const ready = included.length > 0 && bad.length === 0 && (temp ? true : !!projectPath && !relative) && authorized && !busy;
+  const projectPath = file ?? (dir ? `${dir.replace(/\/$/, "")}/${fileName(name || "engagement")}` : "/app/applet/engagement.bpdb");
+  const relative = !inTauri ? false : (!!projectPath && !isAbsolute(projectPath));
+  const ready = bad.length === 0 && (temp ? true : !!projectPath) && authorized && !busy;
 
   const chooseLocation = async () => {
     const dialog = await import("@tauri-apps/plugin-dialog");

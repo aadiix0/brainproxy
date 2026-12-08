@@ -53,11 +53,11 @@ export function DashboardView({ active }: { active: boolean }) {
   const [apiWizard, setApiWizard] = useState(false);
   // Scans run from the CLI in the foreground leave findings but no job.
   const [activeFindings] = usePoll<{ rows: [number][] }>(() => run(["query", "SELECT count(*) FROM findings WHERE source = 'active'"]), 10000, active);
-  const hasScan = jobs?.jobs.some((j) => j.kind === "active-scan" && j.state !== "failed") || (activeFindings?.rows[0]?.[0] ?? 0) > 0;
+  const hasScan = jobs?.jobs?.some((j) => j.kind === "active-scan" && j.state !== "failed") || (activeFindings?.rows?.[0]?.[0] ?? 0) > 0;
   const showWizard = wizardJob != null || app.wizardOpen || (jobs != null && activeFindings != null && !hasScan && !wizardOff);
 
-  const s = stats?.rows[0];
-  const live = jobs?.jobs.filter(isLive).length ?? 0;
+  const s = stats?.rows?.[0];
+  const live = jobs?.jobs?.filter(isLive).length ?? 0;
   const hosted = {
     jobId: wizardJob,
     active,
@@ -90,9 +90,9 @@ export function DashboardView({ active }: { active: boolean }) {
         </header>
         {/* Open issues: a root cause counts once however many pages show it. Critical only when there is one. */}
         <div className="dash-risks">
-          {RISKS.filter((r) => r !== "critical" || (posture?.open.issues.critical ?? 0) > 0).map((r) => (
-            <button key={r} className="dash-risk" onClick={() => app.setTab("findings")} title={`${posture?.open.instances[r] ?? 0} open finding(s)`}>
-              <span className={`dash-num risk-text-${r}`}>{posture?.open.issues[r] ?? 0}</span>
+          {RISKS.filter((r) => r !== "critical" || (posture?.open?.issues?.critical ?? 0) > 0).map((r) => (
+            <button key={r} className="dash-risk" onClick={() => app.setTab("findings")} title={`${posture?.open?.instances?.[r] ?? 0} open finding(s)`}>
+              <span className={`dash-num risk-text-${r}`}>{posture?.open?.issues?.[r] ?? 0}</span>
               <span className="row gap">
                 <span className={`dot-risk risk-${r}`} /> {r}
               </span>
@@ -100,7 +100,7 @@ export function DashboardView({ active }: { active: boolean }) {
           ))}
         </div>
         <div className="label dash-sub">Recent</div>
-        {recent?.rows.length ? (
+        {recent?.rows?.length ? (
           recent.rows.map((f) => (
             <button key={f.id} className="tree-item dash-row" onClick={() => app.setTab("findings")} title={f.url}>
               <span className={`dot-risk risk-${f.risk}`} />
@@ -129,11 +129,11 @@ export function DashboardView({ active }: { active: boolean }) {
             Open Scans
           </button>
         </header>
-        {jobs?.jobs.length ? (
+        {jobs?.jobs?.length ? (
           jobs.jobs.map((j) => {
             const p = progress(j);
             return (
-              <button key={j.id} className="tree-item dash-row" onClick={() => app.setTab("scanner")} title={j.args.join(" ")}>
+              <button key={j.id} className="tree-item dash-row" onClick={() => app.setTab("scanner")} title={(j.args ?? []).join(" ")}>
                 <span className="muted">#{j.id}</span>
                 <span>{j.kind}</span>
                 <span className={stateClass(j.state)}>{j.state}</span>
@@ -182,11 +182,12 @@ export function DashboardView({ active }: { active: boolean }) {
 
 /** What scans found new and no longer found, the hosts with most open work, and retests. */
 function PostureCard({ posture, onOpen }: { posture: Posture; onOpen: () => void }) {
-  const scans = posture.scans.slice(-20);
-  const top = Math.max(1, ...scans.map((s) => s.new + s.gone));
-  const fixed = posture.by_state.fixed ?? 0;
-  const accepted = posture.by_state.accepted_risk ?? 0;
-  const retests = (posture.retests.still_present ?? 0) + (posture.retests.not_reproduced ?? 0);
+  const scans = posture?.scans?.slice?.(-20) ?? [];
+  const top = Math.max(1, ...scans.map((s) => (s.new ?? 0) + (s.gone ?? 0)));
+  const fixed = posture?.by_state?.fixed ?? 0;
+  const accepted = posture?.by_state?.accepted_risk ?? 0;
+  const retests = (posture?.retests?.still_present ?? 0) + (posture?.retests?.not_reproduced ?? 0);
+  const hosts = posture?.hosts ?? [];
   return (
     <section className="dash-card">
       <header>
@@ -216,12 +217,12 @@ function PostureCard({ posture, onOpen }: { posture: Posture; onOpen: () => void
       )}
       <p className="muted small">
         {fixed} fixed · {accepted} accepted · {retests} retest{retests === 1 ? "" : "s"}
-        {posture.regressed > 0 && ` · ${posture.regressed} came back after a fix`}
+        {(posture?.regressed ?? 0) > 0 && ` · ${posture.regressed} came back after a fix`}
       </p>
-      {posture.hosts.length > 1 && (
+      {hosts.length > 1 && (
         <>
           <div className="label dash-sub">Hosts with most open findings</div>
-          {posture.hosts.slice(0, 5).map((h) => (
+          {hosts.slice(0, 5).map((h) => (
             <div key={h.host} className="row gap dash-row">
               <span className={`dot-risk risk-${h.risk}`} />
               <span className="ellipsis grow">{h.host}</span>

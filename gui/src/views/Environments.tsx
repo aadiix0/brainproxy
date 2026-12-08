@@ -70,7 +70,7 @@ export function EnvironmentPicker({ all, refresh, value, onChange, note, unavail
           onChange={(e) => onChange(e.target.value)}
         >
           <option value="">None</option>
-          {all?.environments.map((e) => (
+          {(all?.environments ?? []).map((e) => (
             <option key={e.name} value={e.name}>
               {environmentLabel(e)}
             </option>
@@ -188,7 +188,7 @@ function EnvironmentsDialog({ all, refresh, start, onRenamed, close }: DialogPro
           <code>{"{{name}}"}</code> itself, whatever the name. Other braces and payloads are never changed.
         </p>
         <div className="toolbar rule-dialog-row">
-          <select className="input" aria-label="Environment to change" value={environment?.name ?? ""} disabled={busy || !all?.environments.length} onChange={(e) => show(e.target.value)}>
+          <select className="input" aria-label="Environment to change" value={environment?.name ?? ""} disabled={busy || !all?.environments?.length} onChange={(e) => show(e.target.value)}>
             {!environment && <option value="">{chosen ? `${chosen} (missing)` : "No environments yet"}</option>}
             {dialogChoices(all, environment).map((e) => (
               <option key={e.name} value={e.name}>
@@ -221,7 +221,7 @@ function EnvironmentsDialog({ all, refresh, start, onRenamed, close }: DialogPro
         )}
         {environment && !environment.problem && (
           <div className="env-variables">
-            {environment.variables.map((v) => (
+            {(environment.variables ?? []).map((v) => (
               <div key={v.name} className="row gap env-variable">
                 <span className="mono env-name">{v.name}</span>
                 <span className="mono env-value" title={v.secret ? undefined : v.value}>
@@ -242,7 +242,7 @@ function EnvironmentsDialog({ all, refresh, start, onRenamed, close }: DialogPro
                 </button>
               </div>
             ))}
-            {!environment.variables.length && <p className="muted">No variables yet.</p>}
+            {!(environment.variables ?? []).length && <p className="muted">No variables yet.</p>}
           </div>
         )}
         {draft ? (

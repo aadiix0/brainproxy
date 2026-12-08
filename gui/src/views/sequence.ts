@@ -55,9 +55,9 @@ export function parseConnections(text: string | null): Connections {
  * requests are staged privately by the shell; only file names enter argv.
  */
 export function sequenceArgs(target: string, connections: Connections, additional: number, options?: Partial<ReplayOptions>): string[] {
-  // A sequence goes over TCP: send refuses --http3 with it, and "as typed", which the tab shows
-  // off while HTTP/3 is on, stays off.
-  const tcp = { ...options, http3: false, verbatim: sendsAsTyped(options) };
+  // A sequence goes over TCP and does not follow redirects or stream SSEs: `send` refuses --http3,
+  // --follow-redirects, --redirect-cookies, --stream-wait, and --max-events with --sequence.
+  const tcp = { ...options, http3: false, verbatim: sendsAsTyped(options), followRedirects: "never" as const, redirectCookies: false, streamWait: "", maxEvents: "" };
   const also = Array.from({ length: additional }, (_, i) => `--also=@request:${i}`);
   return ["send", `--target=${target}`, `--sequence=${connections}`, ...optionArgs(tcp, "http"), ...also, "-"];
 }
@@ -75,7 +75,7 @@ export interface TabOutcome {
  * no item for it.
  */
 export function tabOutcome(r: SequenceResult, index: number, titles: string[], stopped?: string): TabOutcome | null {
-  const item = r.results.find((x) => x.request === index);
+  const item = (r.results ?? []).find((x) => x.request === index);
   if (!item) return null;
   if (item.outcome === "answered") {
     const { id, url, duration_ms, response } = item;
@@ -112,5 +112,5 @@ export function sequenceSummary(r: SequenceResult): string {
 
 /** What a group needs before it can be sent in order: at least two tabs. */
 export function sequenceProblem(tabs: number): string | null {
-  return tabs < 2 ? "Tick the checkbox of at least one other HTTP tab to send a group in order" : null;
+  return tabs < 2 ? "Select at least one other HTTP tab in Actions / Group (or put tabs in a group) to send in order" : null;
 }

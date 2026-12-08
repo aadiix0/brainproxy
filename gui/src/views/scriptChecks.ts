@@ -68,7 +68,7 @@ export const PER_TEXT: Record<Per, string> = {
 };
 
 /** The script checks of one kind. */
-export const ofKind = (scripts: ScriptCheck[], kind: Kind) => scripts.filter((s) => (s.kind ?? "passive") === kind);
+export const ofKind = (scripts: ScriptCheck[], kind: Kind) => (scripts ?? []).filter((s) => (s.kind ?? "passive") === kind);
 
 /** A finding a script returned, as `scan script test` shows it. */
 export interface TestFinding {
@@ -129,9 +129,11 @@ export const pinFor = (tested: { file: string; sha256: string } | null, file: st
 
 /** A test's outcome, as a sentence. */
 export function testNote(t: ScriptTest): string {
-  const found = t.findings.length;
+  const findings = t.findings ?? [];
+  const errors = t.errors ?? [];
+  const found = findings.length;
   const what = `History #${t.history}: ${found ? `${found} finding${found === 1 ? "" : "s"}` : "no findings"}`;
-  return t.errors.length ? `${what}; the check failed: ${t.errors.map((e) => e.error).join("; ")}` : `${what}.`;
+  return errors.length ? `${what}; the check failed: ${errors.map((e) => e.error).join("; ")}` : `${what}.`;
 }
 
 // ---------------- Active checks ----------------
@@ -198,9 +200,9 @@ export function sendConfirm(history: number, target: string): [string, string] {
 
 /** An active test's outcome, as a sentence. */
 export function activeTestNote(t: ActiveTest): string {
-  const n = t.requests.filter((r) => !t.sent || r.status !== undefined).length;
+  const n = (t.requests ?? []).filter((r) => !t.sent || r.status !== undefined).length;
   const requests = `${n} request${n === 1 ? "" : "s"}`;
-  const found = t.findings.length;
+  const found = (t.findings ?? []).length;
   const what =
     t.units === 0
       ? "nothing to run on: the request has no insertion point"
@@ -208,7 +210,8 @@ export function activeTestNote(t: ActiveTest): string {
         ? `${requests} answered by ${t.target}, ${found ? `${found} finding${found === 1 ? "" : "s"}` : "no findings"}`
         : `nothing was sent; it would first send ${requests} to ${t.target}`;
   const text = `History #${t.history}: ${what}`;
-  return t.problems.length ? `${text}; problems: ${t.problems.map((p) => p.error).join("; ")}` : `${text}.`;
+  const problems = t.problems ?? [];
+  return problems.length ? `${text}; problems: ${problems.map((p) => p.error).join("; ")}` : `${text}.`;
 }
 
 /** One request of a test, on a line. */
@@ -255,7 +258,7 @@ export function scriptFacts(r: { scripts?: ScriptRun[] }): [string, string][] {
   return (r.scripts ?? []).map((s): [string, string] => {
     if (s.status === "skipped") return [`Script ${s.name}`, `skipped: ${s.reason ?? "it couldn't run"}`];
     const did = `${s.status}: ${s.units_done}/${s.units} units, ${s.requests} requests, ${s.findings} findings`;
-    const problems = s.problems.map((p) => (p.count > 1 ? `${p.error} (${p.count} times)` : p.error));
+    const problems = (s.problems ?? []).map((p) => (p.count > 1 ? `${p.error} (${p.count} times)` : p.error));
     const notCovered = s.covered ? [] : ["its earlier findings aren't taken as gone"];
     return [`Script ${s.name}`, [did, ...problems, ...notCovered].join("; ")];
   });
