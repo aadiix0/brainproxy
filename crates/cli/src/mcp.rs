@@ -1679,7 +1679,6 @@ mod tests {
             "scan active --checks",
             "scan active --environment",
             "poc csrf --file",
-            "race --file",
             "send --file",
             "ws send --file",
         ];
@@ -1708,7 +1707,6 @@ mod tests {
             "rules test --script",
             "scan data update --from",
             "send --also",
-            "race --also",
             "auth sign add --session_token_file",
             "findings verify --request",
         ];
@@ -1760,6 +1758,7 @@ mod tests {
             "report --source",
             "report-profile save --from",
             "scan policy save --from",
+            "send --follow_redirects",
             "sse list --source",
             "update download --dir",
             "ws list --source",
