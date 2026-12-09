@@ -658,9 +658,13 @@ mod tests {
         assert_eq!(rv["tabs"][0]["options"]["redirectCookies"], true);
         assert_eq!(rv["tabs"][0]["options"]["streamWait"], 12.5);
         assert_eq!(rv["tabs"][0]["options"]["maxEvents"], 50);
-        assert!(err(r#"{"tabs": [{"request": "", "options": {"followRedirects": "bogus"}}]}"#).contains("followRedirects"));
-        assert!(err(r#"{"tabs": [{"kind": "ws", "request": "", "options": {"followRedirects": "onsite"}}]}"#).contains("for HTTP tabs"));
-        assert!(err(r#"{"tabs": [{"request": "", "options": {"removeHeaders": ["Bad Header"]}}]}"#).contains("removeHeaders"));
+        assert!(
+            err(r#"{"tabs": [{"request": "", "options": {"followRedirects": "bogus"}}]}"#).contains("followRedirects")
+        );
+        assert!(err(r#"{"tabs": [{"kind": "ws", "request": "", "options": {"followRedirects": "onsite"}}]}"#)
+            .contains("for HTTP tabs"));
+        assert!(err(r#"{"tabs": [{"request": "", "options": {"removeHeaders": ["Bad Header"]}}]}"#)
+            .contains("removeHeaders"));
         assert!(err(r#"{"tabs": [{"request": "", "options": {"maxEvents": 0}}]}"#).contains("maxEvents"));
     }
 

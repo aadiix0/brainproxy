@@ -17,6 +17,7 @@ export type Tab =
   | "target"
   | "proxy"
   | "repeater"
+  | "authAnalyzer"
   | "fuzzer"
   | "scanner"
   | "access"

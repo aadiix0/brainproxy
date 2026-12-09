@@ -13,6 +13,7 @@ import { DashboardView } from "./views/Dashboard";
 import { ENGAGEMENT_CHANGED, TargetView } from "./views/Target";
 import { ScannerView } from "./views/Scanner";
 import { AccessView } from "./views/Access";
+import { AuthAnalyzerView } from "./views/AuthAnalyzer";
 import { SequencerView } from "./views/SequencerView";
 import { PROXY_PORTS, proxyListen, savedProxyPort, startPorts, startProxy, stopOwned, stopProxy } from "./views/proxyPort";
 import { hostOf, isWildcard } from "./views/proxyMode";
@@ -525,6 +526,9 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         </div>
         <div hidden={app.tab !== "repeater"} className="view-slot">
           <Boundary><RepeaterView /></Boundary>
+        </div>
+        <div hidden={app.tab !== "authAnalyzer"} className="view-slot">
+          <Boundary><AuthAnalyzerView active={app.tab === "authAnalyzer"} /></Boundary>
         </div>
         <div hidden={app.tab !== "fuzzer"} className="view-slot">
           <Boundary><FuzzerView /></Boundary>

@@ -25,6 +25,7 @@ export const NAV: { group: string; items: NavItem[] }[] = [
     group: "Attack",
     items: [
       { id: "repeater", label: "Replay", icon: "replay", keys: "Mod+4" },
+      { id: "authAnalyzer", label: "Auth Analyzer", icon: "shield" },
       { id: "fuzzer", label: "Fuzzer", icon: "fuzzer", keys: "Mod+5" },
       { id: "scanner", label: "Scans", icon: "scans", keys: "Mod+6" },
       { id: "access", label: "Access", icon: "access", keys: "Mod+7" },

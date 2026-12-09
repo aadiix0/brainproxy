@@ -1111,28 +1111,26 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
         _ => None,
     };
     let new_findings = log.scan(&rows)?;
-    let (id, target, ex, redirect_hops, extra_findings) = if stopped.is_none()
-        && ex.stream.is_none()
-        && args.follow_redirects != FollowRedirectsArg::Never
-    {
-        follow_send_redirects(
-            &mut log,
-            &rt,
-            &client,
-            &guard,
-            rules.as_ref(),
-            session.as_ref(),
-            target,
-            req,
-            id,
-            ex,
-            args.follow_redirects,
-            args.redirect_cookies,
-            &base_send_opts,
-        )?
-    } else {
-        (id, target, ex, Vec::new(), 0)
-    };
+    let (id, target, ex, redirect_hops, extra_findings) =
+        if stopped.is_none() && ex.stream.is_none() && args.follow_redirects != FollowRedirectsArg::Never {
+            follow_send_redirects(
+                &mut log,
+                &rt,
+                &client,
+                &guard,
+                rules.as_ref(),
+                session.as_deref(),
+                target,
+                req,
+                id,
+                ex,
+                args.follow_redirects,
+                args.redirect_cookies,
+                &base_send_opts,
+            )?
+        } else {
+            (id, target, ex, Vec::new(), 0)
+        };
     let new_findings = new_findings + extra_findings;
     let id = Some(id);
     let host_warning =
@@ -1206,7 +1204,7 @@ fn follow_send_redirects(
     client: &Client,
     guard: &brainproxy_core::guard::Guard,
     rules: Option<&brainproxy_core::rules::EngineRules>,
-    session: Option<&brainproxy_core::session::Session>,
+    session: Option<&brainproxy_core::auth::AuthSession>,
     initial_target: Target,
     initial_req: RawRequest,
     initial_id: i64,
