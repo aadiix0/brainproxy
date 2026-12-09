@@ -1708,6 +1708,7 @@ mod tests {
             "rules test --script",
             "scan data update --from",
             "send --also",
+            "race --also",
             "auth sign add --session_token_file",
             "findings verify --request",
         ];
