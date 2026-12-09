@@ -1679,6 +1679,7 @@ mod tests {
             "scan active --checks",
             "scan active --environment",
             "poc csrf --file",
+            "race --file",
             "send --file",
             "ws send --file",
         ];
