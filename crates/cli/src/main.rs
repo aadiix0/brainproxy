@@ -1649,10 +1649,6 @@ fn schema_json() -> Value {
     })
 }
 
-fn response_json(response: &[u8], max_body: usize) -> Value {
-    response_json_with(response, max_body, false)
-}
-
 fn response_json_with(response: &[u8], max_body: usize, raw_encoding: bool) -> Value {
     if response.is_empty() {
         // No response was recorded (connection error, timeout); the entry's `error` says why.
