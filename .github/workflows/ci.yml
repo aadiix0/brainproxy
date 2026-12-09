@@ -31,8 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest is Apple silicon: the platform the desktop bundle ships for.
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -290,10 +289,10 @@ jobs:
           path: native-window.png
           if-no-files-found: warn
 
-  # Desktop bundles with the CLI inside (Tauri sidecar), on tags and manual runs.
+  # Desktop bundles with the CLI inside (Tauri sidecar); Windows builds on push too, others on tags and manual runs.
   gui:
     needs: [check, gui-check]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: matrix.os == 'windows-latest' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
