@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { CURL_ARG_WARN, CurlError, parseCurl, shellQuote, toCurl } from "./curl.ts";
 import { textBytes } from "../api.ts";
 
@@ -344,7 +347,16 @@ const hasBash = shells.includes("bash");
 
 function underShell(shell: string, command: string): { args: Buffer[]; stdin: Buffer } {
   const script = `curl() { printf '%s\\0' "$#" "$@"; cat; }\n${command}\n`;
-  const r = spawnSync(shell, ["-c", script], { input: "", env: { PATH: process.env.PATH ?? "", LC_ALL: "C" } });
+  // Pass via a file so Windows MSYS2 shells don't re-parse backslashes and quotes on the CreateProcess command line.
+  const dir = mkdtempSync(join(tmpdir(), "bp-curl-"));
+  const file = join(dir, "cmd.sh").replaceAll("\\", "/");
+  let r: ReturnType<typeof spawnSync>;
+  try {
+    writeFileSync(file, script, "utf8");
+    r = spawnSync(shell, [file], { input: "", env: { PATH: process.env.PATH ?? "", LC_ALL: "C" } });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
   assert.equal(r.status, 0, `${shell}: ${r.stderr.toString()}`);
   assert.equal(r.stderr.toString(), "", shell);
   const out = r.stdout as Buffer;
