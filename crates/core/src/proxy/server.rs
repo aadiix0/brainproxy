@@ -2016,13 +2016,8 @@ async fn hold(
     pwnfox_color: Option<&str>,
 ) -> Result<Option<Released>> {
     let id = {
-        let (c, method, url, msg, color) = (
-            ctx.clone(),
-            method.to_string(),
-            url.to_string(),
-            message.clone(),
-            pwnfox_color.map(str::to_string),
-        );
+        let (c, method, url, msg, color) =
+            (ctx.clone(), method.to_string(), url.to_string(), message.clone(), pwnfox_color.map(str::to_string));
         tokio::task::spawn_blocking(move || {
             c.control.lock().unwrap().intercept_create(direction, &method, &url, status, &msg, color.as_deref())
         })
