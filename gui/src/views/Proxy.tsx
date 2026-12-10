@@ -56,6 +56,7 @@ import { TrafficExport } from "./TrafficExport.tsx";
 import { PocDialog } from "./PocDialog";
 import type { PocKind, PocSource } from "./poc.ts";
 import { dueIds, mergeRechecked, recheckCalls, SLOW_EVERY_MS, stillPending, withPending, type Pending } from "./trafficPending.ts";
+import { pwnfoxColor, pwnfoxColorFromTags, pwnfoxRowClass, pwnfoxTagLabel } from "./pwnfox";
 
 export function ProxyView() {
   const app = useApp();
@@ -157,11 +158,18 @@ const COLUMNS: Column<HistoryItem>[] = [
             script answer
           </span>
         )}
-        {(r.tags ?? []).map((t) => (
-          <span key={t} className="tag">
-            {t}
-          </span>
-        ))}
+        {(r.tags ?? []).map((t) => {
+          const label = pwnfoxTagLabel(t);
+          return (
+            <span
+              key={t}
+              className={label.color ? `tag pwnfox pwnfox-${label.color}` : "tag"}
+              title={label.title}
+            >
+              {label.text}
+            </span>
+          );
+        })}
         {r.note && <span className="note">{r.note}</span>}
       </>
     ),
@@ -665,7 +673,7 @@ function History({ active }: { active: boolean }) {
           onSelect={(r) => setSelected(r.id)}
           onActivate={(r) => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } }))}
           onContextMenu={rowMenu}
-          rowClass={(r) => ((r.tags ?? []).includes("highlight") ? "hl" : undefined)}
+          rowClass={(r) => pwnfoxRowClass(pwnfoxColorFromTags(r.tags), (r.tags ?? []).includes("highlight"))}
           initialSort={{ key: "id", desc: true }}
           empty={
             contents
@@ -739,6 +747,7 @@ interface Held {
   url: string;
   status: number | null;
   length: number;
+  color?: string | null;
 }
 
 export { interceptEnableArgs, type InterceptSettings } from "./intercept";
@@ -1010,10 +1019,21 @@ function Intercept({ active }: { active: boolean }) {
             { key: "url", label: "URL", width: 420, value: (r: Held) => r.url },
             { key: "status", label: "Status", width: 60, value: (r: Held) => r.status, align: "right" },
             { key: "len", label: "Length", width: 70, value: (r: Held) => r.length, align: "right" },
+            {
+              key: "color",
+              label: "Container",
+              width: 90,
+              value: (r: Held) => pwnfoxColor(r.color) ?? "",
+              render: (r: Held) => {
+                const color = pwnfoxColor(r.color);
+                return color ? <span className={`tag pwnfox pwnfox-${color}`}>{color}</span> : null;
+              },
+            },
           ]}
           rowKey={(r) => r.id}
           selected={current}
           onSelect={(r) => setCurrent(r.id)}
+          rowClass={(r) => pwnfoxRowClass(r.color)}
           initialSort={{ key: "id", desc: false }}
           empty={s?.enabled ? "Waiting for traffic through the proxy…" : "Intercept is off. Turn it on to hold requests before they are sent."}
         />

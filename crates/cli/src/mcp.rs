@@ -607,6 +607,8 @@ const HINTS: &[(&str, Hints)] = &[
     ("proxy status", READ),
     ("proxy setup show", READ),
     ("proxy setup set", SET),
+    ("proxy pwnfox show", READ),
+    ("proxy pwnfox set", SET),
     // Creates the CA if missing: through MCP --force (a new CA) is refused.
     ("ca init", SET),
     // --out writes a new file: through MCP --force is refused, so nothing is overwritten.

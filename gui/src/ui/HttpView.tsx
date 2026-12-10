@@ -337,7 +337,7 @@ export function HttpView(p: {
   highlight?: string;
   binary?: boolean;
   ranges?: Range[];
-  opensIn?: "raw" | "hex";
+  opensIn?: "raw" | "pretty" | "hex";
   editorRef?: RefObject<HTMLTextAreaElement | null>;
   target?: string;
   onTargetFromUrl?: (target: string) => void;
@@ -348,7 +348,7 @@ export function HttpView(p: {
   allowRequestTools?: boolean;
   onToast?: (msg: string, kind?: "info" | "error") => void;
 }) {
-  const [mode, setMode] = useState<Mode>(p.opensIn ?? "raw");
+  const [mode, setMode] = useState<Mode>(p.opensIn ?? "pretty");
   useEffect(() => {
     if (p.opensIn) setMode(p.opensIn);
   }, [p.opensIn]);
@@ -934,7 +934,7 @@ export function HttpView(p: {
       <div className="msg-bar">
         <span className="msg-title">{p.title}</span>
         <div className="seg">
-          {(isResponse ? ["raw", "pretty", "hex", "render"] : ["raw", "pretty", "hex"]).map((m) => (
+          {(isResponse ? ["pretty", "raw", "hex", "render"] : ["pretty", "raw", "hex"]).map((m) => (
             <button key={m} className={view === m ? "on" : ""} onClick={() => setMode(m as Mode)}>
               {m === "raw" ? "Raw" : m === "pretty" ? "Pretty" : m === "hex" ? "Hex" : "Render"}
             </button>

@@ -432,7 +432,10 @@ export function RepeaterView() {
                   key={`grp-${entry.name}`}
                   type="button"
                   className={`subtab-group${entry.collapsed ? " collapsed" : ""}${dragOverGroup === entry.name ? " drag-over" : ""}`}
-                  style={entry.colorCss ? { borderBottomColor: entry.colorCss } : undefined}
+                  style={{
+                    borderColor: entry.colorCss || undefined,
+                    background: entry.bgCss || undefined,
+                  }}
                   onClick={() => toggleGroupCollapsed(entry.name)}
                   onContextMenu={(e) => openContextForGroup(e, entry.name, entry.keys)}
                   onDragOver={(e) => {
@@ -454,10 +457,19 @@ export function RepeaterView() {
                   }}
                   title={`Group "${entry.name}" (${entry.keys.length} tabs) — click to ${entry.collapsed ? "expand" : "collapse"}, drop a tab here to add, right-click for actions`}
                 >
-                  <span className="subtab-group-caret">{entry.collapsed ? "▸" : "▾"}</span>
-                  {entry.colorCss && <span className="tab-color-dot" style={{ background: entry.colorCss }} />}
-                  <span>{entry.name}</span>
-                  <span className="subtab-group-count">{entry.keys.length}</span>
+                  <span className="group-folder-icon" aria-hidden>
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+                      <path d="M1.5 3A1.5 1.5 0 0 0 0 4.5v7A1.5 1.5 0 0 0 1.5 13h13a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5H8.207l-1.5-1.5H1.5z" />
+                    </svg>
+                  </span>
+                  <span className="subtab-group-name">{entry.name}</span>
+                  <span
+                    className="subtab-group-count"
+                    style={{ background: `color-mix(in srgb, ${entry.colorCss} 60%, black)` }}
+                  >
+                    {entry.keys.length}
+                  </span>
+                  <span className="subtab-group-caret">{entry.collapsed ? "›" : "‹"}</span>
                 </button>
               );
             }
@@ -469,6 +481,14 @@ export function RepeaterView() {
               <div
                 key={t.key}
                 className={`subtab-item${entry.inGroup ? " in-group" : ""}${dragOverKey === t.key && dragKey !== t.key ? " drag-over" : ""}`}
+                style={
+                  entry.inGroup && entry.groupColorCss
+                    ? ({
+                        "--group-border": entry.groupColorCss,
+                        "--group-bg": entry.groupBgCss,
+                      } as React.CSSProperties)
+                    : undefined
+                }
                 draggable={!isRenaming}
                 onDragStart={() => {
                   if (active && active.key === t.key) commitActiveRef.current?.();
@@ -510,7 +530,11 @@ export function RepeaterView() {
                   <button
                     type="button"
                     className={`${t.key === active?.key ? "on" : ""}${inBatch ? " in-batch" : ""}`}
-                    style={t.key === active?.key && dotColor ? { borderBottomColor: dotColor } : undefined}
+                    style={
+                      t.key === active?.key && (dotColor || entry.groupColorCss)
+                        ? { borderBottomColor: dotColor || entry.groupColorCss }
+                        : undefined
+                    }
                     title={[activeLabels(t.options, t.ws ? "ws" : "http").join(", "), t.group ? `Group: ${t.group}` : ""].filter(Boolean).join(" · ") || "Double-click to rename, right-click for actions"}
                     onClick={() => app.setRepeaterActive(t.key)}
                     onDoubleClick={() => startRename(t)}
@@ -2268,6 +2292,12 @@ function RepeaterTabView({
             onClick={() => openOrToggleDrawer("inspector")}
             title="Toggle Inspector"
           >
+            <span className="rail-icon" aria-hidden>
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <rect x="2" y="2" width="12" height="12" rx="2" />
+                <line x1="10" y1="2" x2="10" y2="14" />
+              </svg>
+            </span>
             <span className="rail-label">Inspector</span>
           </button>
           <button
@@ -2276,6 +2306,14 @@ function RepeaterTabView({
             onClick={() => openOrToggleDrawer("notes")}
             title="Toggle Notes"
           >
+            <span className="rail-icon" aria-hidden>
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <path d="M3 2h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z" />
+                <line x1="5" y1="5" x2="11" y2="5" />
+                <line x1="5" y1="8" x2="11" y2="8" />
+                <line x1="5" y1="11" x2="9" y2="11" />
+              </svg>
+            </span>
             <span className="rail-label">
               Notes
               {notes.trim().length > 0 && <span className="rail-dot" />}
@@ -2287,6 +2325,11 @@ function RepeaterTabView({
             onClick={() => openOrToggleDrawer("actions")}
             title="Toggle Custom Actions"
           >
+            <span className="rail-icon" aria-hidden>
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor">
+                <path d="M9 1.5L3 8.5h5l-1 6 6-7H8l1-6z" />
+              </svg>
+            </span>
             <span className="rail-label">
               Custom actions
               {actionsRevision >= 0 && loadCustomActions(project).some((a) => a.hook && a.hook !== "manual") && <span className="rail-dot" />}
@@ -2295,17 +2338,18 @@ function RepeaterTabView({
 
           <div className="rail-spacer" />
 
-          <div className="popover-anchor">
-            <button
-              ref={railSetBtnRef}
-              type="button"
-              className={`rail-gear${showRailSettings ? " on" : ""}`}
-              onClick={() => setShowRailSettings((v) => !v)}
-              title="Sidebar layout settings"
-              aria-label="Sidebar layout settings"
-            >
-              ⚙
-            </button>
+          <div className="rail-bottom">
+            <div className="popover-anchor">
+              <button
+                ref={railSetBtnRef}
+                type="button"
+                className={`rail-gear${showRailSettings ? " on" : ""}`}
+                onClick={() => setShowRailSettings((v) => !v)}
+                title="Sidebar layout settings"
+                aria-label="Sidebar layout settings"
+              >
+                ⚙
+              </button>
             <AnchoredPopover
               open={showRailSettings}
               anchorRef={railSetBtnRef}
@@ -2344,7 +2388,8 @@ function RepeaterTabView({
               </div>
             </AnchoredPopover>
           </div>
-        </nav>
+        </div>
+      </nav>
       </div>
 
       {/* Compact Repeater Status Footer (no telemetry/memory) */}

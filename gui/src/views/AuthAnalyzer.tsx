@@ -1,868 +1,1994 @@
-// Auth Analyzer: Authorization testing across multiple user sessions simultaneously
-// Replicates the exact feature set and custom branch additions (Live Proxy Sync, Target Host filtering,
-// Trigger Value Pattern Matching, Auto-Sync Rules) of your custom Auth Analyzer extension.
+// Auth Analyzer: Full multi-session authorization analyzer modeled on the user's Burp extension
+// (jules-17079425136524005820-c873f443), built natively for brainproxy with a collapsible top config
+// panel and a top-table / bottom-viewer vertical split.
 
-import { useEffect, useRef, useState } from "react";
-import { run, type HistoryItem } from "../api";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { bodyText, hostOf, MAX_BODY, pathOf, rawResponse, run, type Body, type HistoryEntry, type HistoryItem } from "../api";
 import { originOf, useApp } from "../store";
+import { HttpView } from "../ui/HttpView";
+import { Menu, useMenu, type MenuItem } from "../ui/Menu";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
+import { diff } from "./Comparer";
+import {
+  classifyBypassStatus,
+  createEmptySession,
+  createEmptyToken,
+  DEFAULT_COLUMN_VISIBILITY,
+  DEFAULT_FILTERS,
+  DEFAULT_SESSIONS,
+  DEFAULT_SETTINGS,
+  DEFAULT_TABLE_FILTER,
+  EMPTY_FILTER_COUNTS,
+  evaluateGlobalFilters,
+  extractLiveProxySyncFromRequest,
+  extractTokenValueFromResponse,
+  filterRequestRows,
+  formatFromToDisplay,
+  hasSameHeaderAsSession,
+  INSERTION_POINT,
+  modifyRequestForSession,
+  normalizeFilters,
+  normalizeSession,
+  parseFromToDisplay,
+  sessionScopeMatches,
+  type AnalyzerSettings,
+  type AnalyzerState,
+  type AuthRequestRow,
+  type AuthSession,
+  type BypassStatus,
+  type ColumnVisibility,
+  type FilterCounts,
+  type GlobalFilters,
+  type SessionResponseResult,
+  type TableFilterState,
+  type TokenMode,
+} from "./authAnalyzer";
+import {
+  AutoSyncModal,
+  ColumnSettingsModal,
+  DataExportModal,
+  MatchAndReplaceModal,
+  SessionHelpModal,
+  SettingsModal,
+  TableFilterModal,
+  TextPromptModal,
+  TokenSettingsModal,
+} from "./AuthAnalyzerDialogs";
 
-interface AutoSyncConfig {
-  id: string;
-  triggerHeaderName: string;
-  triggerHeaderValue: string;
-  sourceHeaderName: string;
-  extractionRegex: string;
-  targetTokenName: string;
-  targetHost: string;
-  valueFilter: string;
-  currentValue: string;
-}
+const STORE_SESSIONS = "auth-analyzer-sessions";
+const STORE_FILTERS = "auth-analyzer-filters";
+const STORE_SETTINGS = "auth-analyzer-settings";
+const STORE_COLUMNS = "auth-analyzer-columns";
+const STORE_CONFIG_OPEN = "auth-analyzer-config-open";
 
-interface Session {
-  id: string;
-  name: string;
-  enabled: boolean;
-  color: string;
-  headersToReplace: string;
-  headersToRemove: string;
-  removeHeaders: boolean;
-  restrictToScope: boolean;
-  autoSyncList: AutoSyncConfig[];
-}
-
-interface GlobalFilters {
-  onlyInScope: boolean;
-  onlyProxy: boolean;
-  excludeFiletypes: string;
-  excludeMethods: string;
-  excludeStatusCodes: string;
-  excludePaths: string;
-}
-
-interface ReplayedResponse {
-  status: number | null;
-  length: number | null;
-  duration_ms: number | null;
-  body?: string;
-  error?: string;
-}
-
-interface AuthRequestItem {
-  id: number;
-  method: string;
-  url: string;
-  rawRequest: string;
-  originalStatus: number | null;
-  originalLength: number | null;
-  responses: Record<string, ReplayedResponse>;
-  bypassed?: boolean;
-}
-
-const DEFAULT_SESSIONS: Session[] = [
-  {
-    id: "admin",
-    name: "Administrator",
-    enabled: false,
-    color: "#e74c3c",
-    headersToReplace: "Authorization: Bearer admin-token-xyz\nCookie: role=admin",
-    headersToRemove: "",
-    removeHeaders: false,
-    restrictToScope: true,
-    autoSyncList: [],
-  },
-  {
-    id: "user",
-    name: "Regular User",
-    enabled: true,
-    color: "#3498db",
-    headersToReplace: "Authorization: Bearer user-token-abc\nCookie: role=user",
-    headersToRemove: "",
-    removeHeaders: false,
-    restrictToScope: true,
-    autoSyncList: [
-      {
-        id: "sync-1",
-        triggerHeaderName: "X-CSRF-Token",
-        triggerHeaderValue: "",
-        sourceHeaderName: "Set-Cookie",
-        extractionRegex: "session=([^;]+)",
-        targetTokenName: "session",
-        targetHost: "",
-        valueFilter: "",
-        currentValue: "",
-      },
-    ],
-  },
-  {
-    id: "guest",
-    name: "Unauthenticated / Guest",
-    enabled: true,
-    color: "#95a5a6",
-    headersToReplace: "",
-    headersToRemove: "Authorization\nCookie",
-    removeHeaders: true,
-    restrictToScope: true,
-    autoSyncList: [],
-  },
-];
-
-const DEFAULT_FILTERS: GlobalFilters = {
-  onlyInScope: true,
-  onlyProxy: true,
-  excludeFiletypes: "jpg, png, gif, css, js, woff, woff2, ico, svg",
-  excludeMethods: "OPTIONS, TRACE",
-  excludeStatusCodes: "204, 304",
-  excludePaths: "",
-};
-
-type AnalyzerState = "stopped" | "running-all" | "manual-only";
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function normalizeAutoSync(raw: any, idx: number): AutoSyncConfig {
-  return {
-    id: typeof raw?.id === "string" && raw.id ? raw.id : `sync-${idx}-${Date.now()}`,
-    triggerHeaderName: typeof raw?.triggerHeaderName === "string" ? raw.triggerHeaderName : "",
-    triggerHeaderValue: typeof raw?.triggerHeaderValue === "string" ? raw.triggerHeaderValue : "",
-    sourceHeaderName: typeof raw?.sourceHeaderName === "string" ? raw.sourceHeaderName : "",
-    extractionRegex: typeof raw?.extractionRegex === "string" ? raw.extractionRegex : "",
-    targetTokenName: typeof raw?.targetTokenName === "string" ? raw.targetTokenName : "",
-    targetHost: typeof raw?.targetHost === "string" ? raw.targetHost : "",
-    valueFilter: typeof raw?.valueFilter === "string" ? raw.valueFilter : "",
-    currentValue: typeof raw?.currentValue === "string" ? raw.currentValue : "",
-  };
-}
-
-function normalizeSession(raw: any, idx: number): Session {
-  // Migrate older stored sessions that used `headers: { name, value }[]` without `headersToReplace` or `autoSyncList`.
-  let headersToReplace = typeof raw?.headersToReplace === "string" ? raw.headersToReplace : "";
-  if (!headersToReplace && Array.isArray(raw?.headers)) {
-    headersToReplace = raw.headers
-      .filter((h: any) => h && typeof h.name === "string" && h.name.trim())
-      .map((h: any) => `${h.name.trim()}: ${typeof h.value === "string" ? h.value : ""}`)
-      .join("\n");
-  }
-  return {
-    id: typeof raw?.id === "string" && raw.id ? raw.id : `sess-${idx}-${Date.now()}`,
-    name: typeof raw?.name === "string" && raw.name ? raw.name : `Session ${idx + 1}`,
-    enabled: typeof raw?.enabled === "boolean" ? raw.enabled : true,
-    color: typeof raw?.color === "string" && raw.color ? raw.color : "#3498db",
-    headersToReplace,
-    headersToRemove: typeof raw?.headersToRemove === "string" ? raw.headersToRemove : "",
-    removeHeaders: Boolean(raw?.removeHeaders),
-    restrictToScope: typeof raw?.restrictToScope === "boolean" ? raw.restrictToScope : true,
-    autoSyncList: Array.isArray(raw?.autoSyncList) ? raw.autoSyncList.map(normalizeAutoSync) : [],
-  };
-}
-
-function loadSessions(): Session[] {
+function loadJson<T>(key: string, fallback: T, normalize?: (raw: unknown) => T): T {
   try {
-    const saved = localStorage.getItem("auth-analyzer-sessions");
-    if (!saved) return DEFAULT_SESSIONS;
-    const parsed = JSON.parse(saved);
-    if (!Array.isArray(parsed) || parsed.length === 0) return DEFAULT_SESSIONS;
-    return parsed.map(normalizeSession);
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return normalize ? normalize(parsed) : (parsed as T);
   } catch {
-    return DEFAULT_SESSIONS;
+    return fallback;
   }
 }
 
-function loadFilters(): GlobalFilters {
-  try {
-    const saved = localStorage.getItem("auth-analyzer-filters");
-    if (!saved) return DEFAULT_FILTERS;
-    const parsed = JSON.parse(saved);
-    return parsed && typeof parsed === "object" ? { ...DEFAULT_FILTERS, ...parsed } : DEFAULT_FILTERS;
-  } catch {
-    return DEFAULT_FILTERS;
+function bypassBadgeClass(status: BypassStatus): string {
+  if (status === "SAME") return "aa-status aa-same";
+  if (status === "SIMILAR") return "aa-status aa-similar";
+  if (status === "DIFFERENT") return "aa-status aa-diff";
+  return "aa-status aa-na";
+}
+
+function statusClass(s: number | null): string {
+  if (s == null) return "s0";
+  return s >= 500 ? "s5" : s >= 400 ? "s4" : s >= 300 ? "s3" : "s2";
+}
+
+function getPaneText(
+  row: AuthRequestRow,
+  tabId: string,
+  subTab: "request" | "response",
+): string {
+  if (tabId === "original") {
+    return subTab === "request" ? row.rawRequest : row.rawResponse;
   }
+  const r = row.responses[tabId];
+  if (!r) return "";
+  return subTab === "request" ? r.rawRequest : r.rawResponse;
 }
 
 export function AuthAnalyzerView({ active }: { active: boolean }) {
   const app = useApp();
-  const [sessions, setSessions] = useState<Session[]>(loadSessions);
-  const [filters, setFilters] = useState<GlobalFilters>(loadFilters);
+
+  const [sessions, setSessions] = useState<AuthSession[]>(() =>
+    loadJson(STORE_SESSIONS, DEFAULT_SESSIONS, (raw) =>
+      Array.isArray(raw) && raw.length > 0 ? raw.map(normalizeSession) : DEFAULT_SESSIONS,
+    ),
+  );
+  const [filters, setFilters] = useState<GlobalFilters>(() => loadJson(STORE_FILTERS, DEFAULT_FILTERS, normalizeFilters));
+  const [settings, setSettings] = useState<AnalyzerSettings>(() =>
+    loadJson(STORE_SETTINGS, DEFAULT_SETTINGS, (raw) =>
+      raw && typeof raw === "object" ? { ...DEFAULT_SETTINGS, ...(raw as Partial<AnalyzerSettings>) } : DEFAULT_SETTINGS,
+    ),
+  );
+  const [columns, setColumns] = useState<ColumnVisibility>(() =>
+    loadJson(STORE_COLUMNS, DEFAULT_COLUMN_VISIBILITY, (raw) =>
+      raw && typeof raw === "object" ? { ...DEFAULT_COLUMN_VISIBILITY, ...(raw as Partial<ColumnVisibility>) } : DEFAULT_COLUMN_VISIBILITY,
+    ),
+  );
+  const [configOpen, setConfigOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORE_CONFIG_OPEN) !== "false";
+    } catch {
+      return true;
+    }
+  });
 
   useEffect(() => {
     try {
-      localStorage.setItem("auth-analyzer-sessions", JSON.stringify(sessions));
+      localStorage.setItem(STORE_SESSIONS, JSON.stringify(sessions));
     } catch {
-      /* storage unavailable */
+      /* ignore */
     }
   }, [sessions]);
 
   useEffect(() => {
     try {
-      localStorage.setItem("auth-analyzer-filters", JSON.stringify(filters));
+      localStorage.setItem(STORE_FILTERS, JSON.stringify(filters));
     } catch {
-      /* storage unavailable */
+      /* ignore */
     }
   }, [filters]);
 
-  // 3-state switch for Analyzer mode (Stopped -> Running (All) -> Manual Only -> Stopped)
-  const [analyzerState, setAnalyzerState] = useState<AnalyzerState>("stopped");
-  const [activeSessionId, setActiveSessionId] = useState<string>(() => sessions[0]?.id ?? "admin");
-  const [items, setItems] = useState<AuthRequestItem[]>([]);
-  const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [filterText, setFilterText] = useState("");
-  const [issuesOnly, setIssuesOnly] = useState(false);
-  const [showConfig, setShowConfig] = useState(false);
-  const [showFiltersModal, setShowFiltersModal] = useState(false);
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORE_SETTINGS, JSON.stringify(settings));
+    } catch {
+      /* ignore */
+    }
+  }, [settings]);
 
-  // Poll history when running or manual-only
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORE_COLUMNS, JSON.stringify(columns));
+    } catch {
+      /* ignore */
+    }
+  }, [columns]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORE_CONFIG_OPEN, String(configOpen));
+    } catch {
+      /* ignore */
+    }
+  }, [configOpen]);
+
+  const [analyzerState, setAnalyzerState] = useState<AnalyzerState>("stopped");
+  const [dropOriginal, setDropOriginal] = useState(false);
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => sessions[0]?.id ?? "admin");
+  const [rows, setRows] = useState<AuthRequestRow[]>([]);
+  const [selectedRowId, setSelectedRowId] = useState<number | null>(null);
+  const [filterCounts, setFilterCounts] = useState<FilterCounts>(EMPTY_FILTER_COUNTS);
+  const [pendingCount, setPendingCount] = useState(0);
+  const [tableFilter, setTableFilter] = useState<TableFilterState>(DEFAULT_TABLE_FILTER);
+  const [searchDraft, setSearchDraft] = useState("");
+  const [scopeHosts, setScopeHosts] = useState<string[]>([]);
+
+  // Message Viewer state (Bottom Pane)
+  const [compareView, setCompareView] = useState(false);
+  const [syncTabs, setSyncTabs] = useState(true);
+  const [showDiff, setShowDiff] = useState(false);
+  const [expandDiff, setExpandDiff] = useState(false);
+  const [pane1Session, setPane1Session] = useState<string>("original");
+  const [pane1Sub, setPane1Sub] = useState<"request" | "response">("request");
+  const [pane2Session, setPane2Session] = useState<string>(() => sessions[0]?.id ?? "original");
+  const [pane2Sub, setPane2Sub] = useState<"request" | "response">("response");
+
+  // Modals & Popups
+  const [showSettings, setShowSettings] = useState(false);
+  const [showAutoSync, setShowAutoSync] = useState(false);
+  const [showMatchReplace, setShowMatchReplace] = useState(false);
+  const [editingTokenId, setEditingTokenId] = useState<string | null>(null);
+  const [showTableFilters, setShowTableFilters] = useState(false);
+  const [showColumnsModal, setShowColumnsModal] = useState(false);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [showHelpModal, setShowHelpModal] = useState(false);
+  const [promptModal, setPromptModal] = useState<{
+    title: string;
+    label: string;
+    initialValue: string;
+    placeholder?: string;
+    onSubmit: (val: string) => void;
+  } | null>(null);
+  const [tokenPromptQueue, setTokenPromptQueue] = useState<{
+    title: string;
+    label: string;
+    initialValue: string;
+    resolve: (v: string | null) => void;
+  } | null>(null);
+
+  const headerReplaceRef = useRef<HTMLTextAreaElement>(null);
+  const { menu, open: openMenu, close: closeMenu } = useMenu();
+
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const dropOriginalRef = useRef(dropOriginal);
+  dropOriginalRef.current = dropOriginal;
+  const analyzerStateRef = useRef(analyzerState);
+  analyzerStateRef.current = analyzerState;
+  const nextRowIdRef = useRef(1);
+  const processedHistoryIds = useRef(new Set<number>()).current;
+
+  const askForTokenInput = useCallback((sessionName: string, tokenName: string): Promise<string | null> => {
+    return new Promise((resolve) => {
+      setTokenPromptQueue({
+        title: "Parameter Prompt for Input",
+        label: `Session "${sessionName}" — Enter value for parameter "${tokenName}"`,
+        initialValue: "",
+        resolve,
+      });
+    });
+  }, []);
+
+  // Load engagement scope whenever view becomes active or analyzer starts
+  useEffect(() => {
+    if (!active) return;
+    run<{ engagement?: { include?: string[] } }>(["engagement", "show"])
+      .then((d) => setScopeHosts(d.engagement?.include ?? []))
+      .catch(() => setScopeHosts([]));
+  }, [active, analyzerState]);
+
+  // Poll proxy history when active and analyzer is listening (running-all, running-manual, or syncFromAllTools)
+  const shouldPollHistory =
+    active && (analyzerState === "running-all" || analyzerState === "running-manual");
   const [historyData] = usePoll<{ items: HistoryItem[] }>(
     () => run(["history", "list", "--limit", "50"]),
     2000,
-    active && analyzerState !== "stopped",
+    shouldPollHistory,
   );
 
-  const processedHistoryIds = useRef(new Set<number>()).current;
+  const analyzeEntry = useCallback(
+    async (candidate: HistoryItem, manualBypassFilter = false) => {
+      const curState = analyzerStateRef.current;
+      const curFilters = filtersRef.current;
+      const curSettings = settingsRef.current;
 
-  const shouldFilterOut = (item: HistoryItem): boolean => {
-    if (filters.excludeFiletypes) {
-      const exts = filters.excludeFiletypes.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-      if (exts.some((ext) => item.url.toLowerCase().split("?")[0].endsWith(`.${ext}`))) return true;
-    }
-    if (filters.excludeMethods) {
-      const methods = filters.excludeMethods.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
-      if (methods.includes(item.method.toUpperCase())) return true;
-    }
-    if (filters.excludeStatusCodes && item.status != null) {
-      const codes = filters.excludeStatusCodes.split(",").map((s) => Number(s.trim())).filter(Number.isFinite);
-      if (codes.includes(item.status)) return true;
-    }
-    if (filters.excludePaths) {
-      const paths = filters.excludePaths.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-      if (paths.some((p) => item.url.toLowerCase().includes(p))) return true;
-    }
-    return false;
-  };
+      // Always check Live Proxy Sync if proxy or liveProxySyncFromAllTools is enabled
+      let rawEntry: HistoryEntry | null = null;
+      const ensureDetail = async (): Promise<HistoryEntry> => {
+        if (rawEntry) return rawEntry;
+        rawEntry = await run<HistoryEntry>(["history", "show", String(candidate.id), MAX_BODY]);
+        return rawEntry;
+      };
 
-  const testRequest = async (item: HistoryItem) => {
-    if (processedHistoryIds.has(item.id)) return;
-    processedHistoryIds.add(item.id);
-
-    if (shouldFilterOut(item)) return;
-
-    try {
-      const detail = await run<{ request: { content: string }; response?: { status: number; body?: { content: string } } }>(
-        ["history", "show", String(item.id), "50000"],
-      );
-      const rawReq = detail.request?.content ?? `GET ${item.url} HTTP/1.1\nHost: ${originOf(item.url).replace(/^https?:\/\//, "")}\n\n`;
-      const origStatus = item.status;
-      const origLen = item.resp_body_length;
-
-      const responses: Record<string, ReplayedResponse> = {};
-      let hasBypass = false;
-
-      for (const s of sessions.filter((x) => x.enabled)) {
-        let modifiedReq = rawReq;
-
-        // Apply Target Host filtering for Auto-Sync / Live Proxy Sync if specified
-        for (const sync of s.autoSyncList ?? []) {
-          if (sync.targetHost && !item.url.toLowerCase().includes(sync.targetHost.toLowerCase())) {
-            continue;
-          }
-          if (sync.valueFilter && !item.url.toLowerCase().includes(sync.valueFilter.toLowerCase()) && !rawReq.toLowerCase().includes(sync.valueFilter.toLowerCase())) {
-            continue;
-          }
-          if (sync.currentValue && sync.targetTokenName) {
-            modifiedReq = modifiedReq.replace(
-              new RegExp(`${escapeRegExp(sync.targetTokenName)}=[^;\\s]*`, "g"),
-              `${sync.targetTokenName}=${sync.currentValue}`,
-            );
-          }
-        }
-
-        if (s.removeHeaders && s.headersToRemove) {
-          const removeNames = s.headersToRemove.split("\n").map((n) => n.trim()).filter(Boolean);
-          const lines = modifiedReq.split("\n");
-          modifiedReq = lines.filter((l) => {
-            const colon = l.indexOf(":");
-            if (colon > 0) {
-              const name = l.slice(0, colon).trim();
-              if (removeNames.some((rn) => rn.toLowerCase() === name.toLowerCase())) return false;
+      const isManualMode = curState === "running-manual";
+      if (!manualBypassFilter && isManualMode && candidate.source.toLowerCase() === "proxy") {
+        // In Manual-Only mode, still run Live Proxy Sync if rules match, but don't auto-analyze proxy traffic
+        const hasSyncRules = sessionsRef.current.some((s) => s.autoSyncList.length > 0);
+        if (hasSyncRules) {
+          try {
+            const det = await ensureDetail();
+            const rawReq = bodyText(det.request);
+            const syncRes = extractLiveProxySyncFromRequest(rawReq, candidate.url, sessionsRef.current);
+            if (syncRes.updates.length > 0) {
+              setSessions(syncRes.sessions);
             }
-            return true;
-          }).join("\n");
+          } catch {
+            /* ignore */
+          }
+        }
+        return;
+      }
+
+      if (!manualBypassFilter || curSettings.applyFilterOnManualRepeat) {
+        const failedFilter = evaluateGlobalFilters(candidate, curFilters, scopeHosts);
+        if (failedFilter) {
+          setFilterCounts((c) => ({ ...c, [failedFilter]: c[failedFilter] + 1 }));
+          // Still evaluate Live Proxy Sync on filtered proxy traffic if it matches trigger rules
+          const hasSyncRules = sessionsRef.current.some((s) => s.autoSyncList.length > 0);
+          if (
+            hasSyncRules &&
+            (candidate.source.toLowerCase() === "proxy" || curSettings.liveProxySyncFromAllTools)
+          ) {
+            try {
+              const det = await ensureDetail();
+              const syncRes = extractLiveProxySyncFromRequest(bodyText(det.request), candidate.url, sessionsRef.current);
+              if (syncRes.updates.length > 0) setSessions(syncRes.sessions);
+            } catch {
+              /* ignore */
+            }
+          }
+          return;
+        }
+      }
+
+      setPendingCount((n) => n + 1);
+      try {
+        const detail = await ensureDetail();
+        const rawReq = bodyText(detail.request);
+        const dropOrig = dropOriginalRef.current;
+        const origStatus = dropOrig ? null : (detail.response?.status ?? candidate.status);
+        const origBody = dropOrig ? "" : bodyText(detail.response?.body);
+        const origRawResp = dropOrig ? "" : rawResponse(detail);
+        const origLen = dropOrig ? null : (detail.response ? origBody.length : candidate.resp_body_length);
+
+        // Trigger Live Proxy Sync on incoming request
+        let workingSessions = sessionsRef.current;
+        if (candidate.source.toLowerCase() === "proxy" || curSettings.liveProxySyncFromAllTools) {
+          const syncRes = extractLiveProxySyncFromRequest(rawReq, candidate.url, workingSessions);
+          if (syncRes.updates.length > 0) {
+            workingSessions = syncRes.sessions;
+            setSessions(workingSessions);
+          }
         }
 
-        if (s.headersToReplace) {
-          const replaceLines = s.headersToReplace.split("\n").map((l) => l.trim()).filter(Boolean);
-          for (const rl of replaceLines) {
-            const colon = rl.indexOf(":");
-            if (colon > 0) {
-              const hName = rl.slice(0, colon).trim();
-              const hVal = rl.slice(colon + 1).trim();
-              const headerRegex = new RegExp(`^${escapeRegExp(hName)}:.*$`, "im");
-              if (headerRegex.test(modifiedReq)) {
-                modifiedReq = modifiedReq.replace(headerRegex, `${hName}: ${hVal}`);
-              } else {
-                const lines = modifiedReq.split("\n");
-                lines.splice(1, 0, `${hName}: ${hVal}`);
-                modifiedReq = lines.join("\n");
+        const results: Record<string, SessionResponseResult> = {};
+        const tokenUpdates: Record<string, { value: string; time: string; historyId: number }> = {};
+        const filteredIncrements: Record<string, number> = {};
+
+        for (const sess of workingSessions) {
+          if (!sess.running) {
+            results[sess.id] = {
+              status: null,
+              length: null,
+              duration_ms: null,
+              rawRequest: "",
+              rawResponse: "",
+              body: "",
+              bypassStatus: "NA",
+              infoText: "Filtered due to paused session.",
+            };
+            filteredIncrements[sess.id] = (filteredIncrements[sess.id] ?? 0) + 1;
+            continue;
+          }
+          if (sess.filterRequestsWithSameHeader && hasSameHeaderAsSession(rawReq, sess)) {
+            results[sess.id] = {
+              status: null,
+              length: null,
+              duration_ms: null,
+              rawRequest: "",
+              rawResponse: "",
+              body: "",
+              bypassStatus: "NA",
+              infoText: "Filtered due to same header.",
+            };
+            filteredIncrements[sess.id] = (filteredIncrements[sess.id] ?? 0) + 1;
+            continue;
+          }
+          if (sess.restrictToScope && !sessionScopeMatches(candidate.url, sess)) {
+            results[sess.id] = {
+              status: null,
+              length: null,
+              duration_ms: null,
+              rawRequest: "",
+              rawResponse: "",
+              body: "",
+              bypassStatus: "NA",
+              infoText: "Filtered due to scope restriction.",
+            };
+            filteredIncrements[sess.id] = (filteredIncrements[sess.id] ?? 0) + 1;
+            continue;
+          }
+
+          // Prompt for any promptForInput tokens before building modified request
+          const promptOverrides: Record<string, string> = {};
+          for (const tok of sess.tokens) {
+            if (tok.mode === "promptForInput" && !tok.remove) {
+              const entered = await askForTokenInput(sess.name, tok.name);
+              if (entered !== null) {
+                promptOverrides[tok.id] = entered;
+                tokenUpdates[`${sess.id}:${tok.id}`] = {
+                  value: entered,
+                  time: new Date().toLocaleTimeString(),
+                  historyId: candidate.id,
+                };
               }
             }
           }
-        }
 
-        try {
-          const res = await run<{ response?: { status: number; body: { content: string }; raw_length: number }; duration_ms?: number }>(
-            ["send", `--target=${originOf(item.url)}`, "--no-store"],
-            { stdin: modifiedReq },
-          );
-          const status = res.response?.status ?? null;
-          const body = res.response?.body?.content ?? "";
-          const length = res.response?.raw_length ?? body.length;
-          responses[s.id] = { status, length, duration_ms: res.duration_ms ?? 10, body };
-
-          if (s.id !== "admin" && status === 200 && origStatus === 200) {
-            hasBypass = true;
+          const modifiedReq = modifyRequestForSession(rawReq, candidate.url, sess, promptOverrides);
+          if (curSettings.delayBetweenRequestsMs > 0) {
+            await new Promise((r) => setTimeout(r, curSettings.delayBetweenRequestsMs));
           }
-        } catch (e: any) {
-          responses[s.id] = { status: null, length: null, duration_ms: null, error: e.message };
+
+          try {
+            const sendRes = await run<{
+              response?: { status: number; reason?: string; headers?: string[]; body?: Body; raw_length?: number; http_version?: string };
+              duration_ms?: number;
+            }>(["send", `--target=${originOf(candidate.url)}`, "--no-store"], { stdin: modifiedReq });
+
+            const resp = sendRes.response;
+            const sessBody = resp?.body ? bodyText(resp.body) : "";
+            const sessHeaders = resp?.headers ?? [];
+            const sessRawResp = resp
+              ? `${resp.http_version ?? "HTTP/1.1"} ${resp.status} ${resp.reason ?? ""}\r\n${sessHeaders.join("\r\n")}\r\n\r\n${sessBody}`
+              : "";
+            const sessStatus = resp?.status ?? null;
+            const sessLen = resp ? (resp.raw_length ?? sessBody.length) : null;
+
+            // Extract tokens (Auto Extract / From To String) from session response
+            for (const tok of sess.tokens) {
+              if ((tok.mode === "autoExtract" || tok.mode === "fromToString") && !tok.remove) {
+                const extracted = extractTokenValueFromResponse(sessHeaders, sessBody, tok);
+                if (extracted !== null) {
+                  tokenUpdates[`${sess.id}:${tok.id}`] = {
+                    value: extracted,
+                    time: new Date().toLocaleTimeString(),
+                    historyId: candidate.id,
+                  };
+                }
+              }
+            }
+
+            const bypassStatus = dropOrig
+              ? "NA"
+              : classifyBypassStatus(origStatus, origBody, sessStatus, sessBody, curSettings);
+
+            results[sess.id] = {
+              status: sessStatus,
+              length: sessLen,
+              duration_ms: sendRes.duration_ms ?? null,
+              rawRequest: modifiedReq,
+              rawResponse: sessRawResp,
+              body: sessBody,
+              bypassStatus,
+            };
+          } catch (err: any) {
+            results[sess.id] = {
+              status: null,
+              length: null,
+              duration_ms: null,
+              rawRequest: modifiedReq,
+              rawResponse: "",
+              body: "",
+              bypassStatus: "NA",
+              error: err?.message ?? "Request failed",
+            };
+          }
         }
+
+        if (Object.keys(tokenUpdates).length > 0 || Object.keys(filteredIncrements).length > 0) {
+          setSessions((prev) =>
+            prev.map((s) => ({
+              ...s,
+              filteredCount: s.filteredCount + (filteredIncrements[s.id] ?? 0),
+              tokens: s.tokens.map((t) => {
+                const upd = tokenUpdates[`${s.id}:${t.id}`];
+                return upd
+                  ? { ...t, currentValue: upd.value, lastExtractedAt: upd.time, sourceHistoryId: upd.historyId }
+                  : t;
+              }),
+            })),
+          );
+        }
+
+        const rowId = nextRowIdRef.current++;
+        const host = hostOf(candidate.url);
+        const path = pathOf(candidate.url);
+        const newRow: AuthRequestRow = {
+          id: rowId,
+          historyId: candidate.id,
+          method: candidate.method,
+          host,
+          path,
+          url: candidate.url,
+          endpoint: `${candidate.method} ${host}${path.split("?")[0]}`,
+          rawRequest: rawReq,
+          rawResponse: origRawResp,
+          originalBody: origBody,
+          originalStatus: origStatus,
+          originalLength: origLen,
+          marked: false,
+          comment: "",
+          infoText: dropOrig ? "Request Dropped. No Response to show." : undefined,
+          responses: results,
+        };
+        setRows((prev) => [newRow, ...prev]);
+        setSelectedRowId((cur) => cur ?? rowId);
+      } catch {
+        /* ignore transient history fetch errors */
+      } finally {
+        setPendingCount((n) => Math.max(0, n - 1));
       }
+    },
+    [askForTokenInput, scopeHosts],
+  );
 
-      const newItem: AuthRequestItem = {
-        id: item.id,
-        method: item.method,
-        url: item.url,
-        rawRequest: rawReq,
-        originalStatus: origStatus,
-        originalLength: origLen,
-        responses,
-        bypassed: hasBypass,
-      };
-
-      setItems((prev) => [newItem, ...prev]);
-    } catch {
-      /* ignore transient fetch error */
-    }
-  };
-
+  // Process newly arrived history entries while running
   useEffect(() => {
-    if (analyzerState === "stopped" || !historyData?.items) return;
-    for (const h of historyData.items) {
+    if ((analyzerState !== "running-all" && analyzerState !== "running-manual") || !historyData?.items) return;
+    // Iterate chronologically (oldest unseen first) so dynamic tokens extract in order
+    const ordered = [...historyData.items].sort((a, b) => a.id - b.id);
+    for (const h of ordered) {
       if (!processedHistoryIds.has(h.id)) {
-        void testRequest(h);
+        processedHistoryIds.add(h.id);
+        void analyzeEntry(h);
       }
     }
-  }, [historyData, analyzerState]);
+  }, [historyData, analyzerState, analyzeEntry, processedHistoryIds]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
-  const selectedItem = items.find((i) => i.id === selectedId);
-  const enabledSessions = sessions.filter((s) => s.enabled);
-
-  const filteredItems = items.filter((i) => {
-    if (issuesOnly && !i.bypassed) return false;
-    if (!filterText.trim()) return true;
-    return i.url.toLowerCase().includes(filterText.toLowerCase()) || i.method.toLowerCase().includes(filterText.toLowerCase());
-  });
-
-  const cycleAnalyzerState = () => {
-    if (analyzerState === "stopped") setAnalyzerState("running-all");
-    else if (analyzerState === "running-all") setAnalyzerState("manual-only");
-    else setAnalyzerState("stopped");
+  const updateActiveSession = (updater: (s: AuthSession) => AuthSession) => {
+    if (!activeSession) return;
+    setSessions((prev) => prev.map((s) => (s.id === activeSession.id ? updater(s) : s)));
   };
 
+  // Validate sessions before starting
+  const handleStartStop = () => {
+    if (sessions.length === 0) {
+      app.toast("Create at least one session first.", "error");
+      return;
+    }
+    if (analyzerState !== "stopped") {
+      setAnalyzerState("stopped");
+      setDropOriginal(false);
+      return;
+    }
+    for (const s of sessions) {
+      for (const tok of s.tokens) {
+        if (!tok.name.trim()) {
+          setActiveSessionId(s.id);
+          app.toast(`Session "${s.name}" has a parameter with an empty name.`, "error");
+          return;
+        }
+        if (tok.mode === "fromToString" && !tok.remove && !parseFromToDisplay(formatFromToDisplay(tok.grepFromString, tok.grepToString))) {
+          setActiveSessionId(s.id);
+          app.toast(`Invalid From/To pattern for parameter "${tok.name}" in "${s.name}".`, "error");
+          return;
+        }
+      }
+      if (s.restrictToScope && s.scopeUrl.trim()) {
+        try {
+          new URL(s.scopeUrl.trim());
+        } catch {
+          setActiveSessionId(s.id);
+          app.toast(`Invalid Scope URL in session "${s.name}".`, "error");
+          return;
+        }
+      }
+    }
+    setFilterCounts(EMPTY_FILTER_COUNTS);
+    setSessions((prev) => prev.map((s) => ({ ...s, filteredCount: 0 })));
+    setAnalyzerState("running-all");
+  };
+
+  // 3-state adjacent switch matching Burp ConfigurationPanel: ALL_TRAFFIC (=) -> PAUSED (⏸) -> PLAY_MANUAL_ONLY (▶) -> ALL_TRAFFIC (=)
+  const handleCycleTrafficState = () => {
+    if (analyzerState === "stopped") return;
+    if (analyzerState === "running-all") setAnalyzerState("paused");
+    else if (analyzerState === "paused") setAnalyzerState("running-manual");
+    else setAnalyzerState("running-all");
+  };
+
+  const sessionIds = useMemo(() => sessions.map((s) => s.id), [sessions]);
+  const filteredRows = useMemo(() => filterRequestRows(rows, tableFilter, sessionIds), [rows, tableFilter, sessionIds]);
+  const selectedRow = useMemo(() => rows.find((r) => r.id === selectedRowId) ?? null, [rows, selectedRowId]);
+
+  const activeFilterNotice = useMemo(() => {
+    const parts: string[] = [];
+    if (tableFilter.onlyMarked) parts.push("Marked");
+    if (!tableFilter.showDuplicates) parts.push("No Duplicates");
+    if (!tableFilter.showSame || !tableFilter.showSimilar || !tableFilter.showDifferent || !tableFilter.showNA) {
+      parts.push("Status");
+    }
+    if (tableFilter.searchPattern.trim()) parts.push(`Search: "${tableFilter.searchPattern.trim()}"`);
+    return parts.length > 0 ? `Table Filters active (${parts.join(", ")})` : "";
+  }, [tableFilter]);
+
+  const sessionMenu = (e: React.MouseEvent) => {
+    const items: (MenuItem | "-")[] = [
+      {
+        label: "New Session…",
+        action: () =>
+          setPromptModal({
+            title: "Create New Session",
+            label: "Session Name",
+            initialValue: `session_${sessions.length + 1}`,
+            onSubmit: (val) => {
+              const name = val.trim();
+              if (!name) return;
+              if (sessions.some((s) => s.name === name)) {
+                app.toast("Session name already exists.", "error");
+                return;
+              }
+              const ns = createEmptySession(name, sessions.length);
+              setSessions((prev) => [...prev, ns]);
+              setActiveSessionId(ns.id);
+            },
+          }),
+      },
+      {
+        label: "Clone Current Session…",
+        disabled: !activeSession,
+        action: () => {
+          if (!activeSession) return;
+          setPromptModal({
+            title: "Clone Session",
+            label: "New Session Name",
+            initialValue: `${activeSession.name}_copy`,
+            onSubmit: (val) => {
+              const name = val.trim();
+              if (!name) return;
+              const cloned: AuthSession = {
+                ...structuredClone(activeSession),
+                id: `sess-${Date.now()}`,
+                name,
+                filteredCount: 0,
+              };
+              setSessions((prev) => [...prev, cloned]);
+              setActiveSessionId(cloned.id);
+            },
+          });
+        },
+      },
+      {
+        label: "Rename Session…",
+        disabled: !activeSession || analyzerState !== "stopped",
+        action: () => {
+          if (!activeSession) return;
+          setPromptModal({
+            title: "Rename Session",
+            label: "Session Name",
+            initialValue: activeSession.name,
+            onSubmit: (val) => {
+              const name = val.trim();
+              if (name) updateActiveSession((s) => ({ ...s, name }));
+            },
+          });
+        },
+      },
+      "-",
+      {
+        label: "Delete Current Session",
+        disabled: !activeSession || sessions.length <= 1 || analyzerState !== "stopped",
+        action: () => {
+          if (!activeSession || sessions.length <= 1) return;
+          const remaining = sessions.filter((x) => x.id !== activeSession.id);
+          setSessions(remaining);
+          setActiveSessionId(remaining[0].id);
+        },
+      },
+    ];
+    openMenu(e, items);
+  };
+
+  const openRowMenu = (e: React.MouseEvent, row: AuthRequestRow) => {
+    setSelectedRowId(row.id);
+    const items: (MenuItem | "-")[] = [
+      {
+        label: row.marked ? "Unmark Row" : "Mark Row",
+        action: () => setRows((prev) => prev.map((r) => (r.id === row.id ? { ...r, marked: !r.marked } : r))),
+      },
+      {
+        label: "Add / Edit Comment…",
+        action: () =>
+          setPromptModal({
+            title: `Comment on #${row.id}`,
+            label: "Comment",
+            initialValue: row.comment,
+            onSubmit: (val) =>
+              setRows((prev) => prev.map((r) => (r.id === row.id ? { ...r, comment: val } : r))),
+          }),
+      },
+      "-",
+      {
+        label: "Repeat Request",
+        action: () => {
+          void analyzeEntry(
+            {
+              id: row.historyId,
+              time: "",
+              source: "manual",
+              method: row.method,
+              url: row.url,
+              status: row.originalStatus,
+              resp_content_type: null,
+              resp_body_length: row.originalLength,
+              title: null,
+              duration_ms: null,
+              error: null,
+              note: null,
+              tags: [],
+            },
+            true,
+          );
+        },
+      },
+      {
+        label: "Send Original to Replay",
+        action: () =>
+          app.sendToRepeater({
+            raw: row.rawRequest,
+            target: originOf(row.url),
+            title: `Auth #${row.id}`,
+          }),
+      },
+      {
+        label: "Send Original Response to Diff",
+        disabled: !row.rawResponse,
+        action: () => app.sendToComparer(row.rawResponse),
+      },
+      "-",
+      {
+        label: "Delete Row",
+        action: () => {
+          setRows((prev) => prev.filter((r) => r.id !== row.id));
+          if (selectedRowId === row.id) setSelectedRowId(null);
+        },
+      },
+    ];
+    openMenu(e, items);
+  };
+
+  const insertTokenMarkerAtCursor = (tokenName: string) => {
+    const el = headerReplaceRef.current;
+    if (!activeSession || !tokenName.trim()) return;
+    const marker = `${INSERTION_POINT}${tokenName}${INSERTION_POINT}`;
+    if (!el) {
+      updateActiveSession((s) => ({ ...s, headersToReplace: s.headersToReplace + marker }));
+      return;
+    }
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? el.value.length;
+    const next = el.value.slice(0, start) + marker + el.value.slice(end);
+    updateActiveSession((s) => ({ ...s, headersToReplace: next }));
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(start + marker.length, start + marker.length);
+    });
+  };
+
+  const openHeadersReplaceContextMenu = (e: React.MouseEvent) => {
+    if (!activeSession || activeSession.tokens.length === 0) return;
+    e.preventDefault();
+    openMenu(
+      e,
+      activeSession.tokens.map((t) => ({
+        label: `Set Insertion Point for "${t.name || "(unnamed)"}"`,
+        action: () => insertTokenMarkerAtCursor(t.name),
+      })),
+    );
+  };
+
+  const editFilterListModal = (
+    title: string,
+    label: string,
+    currentVal: string,
+    placeholder: string,
+    onApply: (next: string) => void,
+  ) => {
+    setPromptModal({ title, label, initialValue: currentVal, placeholder, onSubmit: onApply });
+  };
+
+  const editingToken = activeSession?.tokens.find((t) => t.id === editingTokenId) ?? null;
+
+  // Diff lines between Pane 1 and Pane 2 active messages
+  const diffLines = useMemo(() => {
+    if (!selectedRow || !compareView || !showDiff) return [];
+    const aText = getPaneText(selectedRow, pane1Session, pane1Sub).split(/\r?\n/);
+    const bText = getPaneText(selectedRow, pane2Session, pane2Sub).split(/\r?\n/);
+    return diff(aText, bText);
+  }, [selectedRow, compareView, showDiff, pane1Session, pane1Sub, pane2Session, pane2Sub]);
+
+  const pane1Label = pane1Session === "original" ? "Original" : (sessions.find((s) => s.id === pane1Session)?.name ?? pane1Session);
+  const pane2Label = pane2Session === "original" ? "Original" : (sessions.find((s) => s.id === pane2Session)?.name ?? pane2Session);
+
+  const isStopped = analyzerState === "stopped";
+  const switchGlyph = analyzerState === "paused" ? "⏸" : analyzerState === "running-manual" ? "▶" : "=";
+  const switchTitle =
+    analyzerState === "stopped"
+      ? "Analyzer is Stopped"
+      : analyzerState === "running-all"
+        ? "All Traffic (=) — click to Pause"
+        : analyzerState === "paused"
+          ? "Paused (⏸) — click for Manual Only"
+          : "Play / Manual Only (▶) — click for All Traffic";
+
   return (
-    <div className="col fill aa-view">
-      {/* Top Toolbar with 3-State Switch */}
-      <div className="toolbar" style={{ background: "var(--panel-2)", borderBottom: "1px solid var(--border)" }}>
-        <button
-          className={`btn small ${analyzerState !== "stopped" ? "primary live" : ""}`}
-          onClick={cycleAnalyzerState}
-          style={{ fontWeight: 600 }}
-          title="Click to cycle state: Stopped -> Running (All) -> Manual Only -> Stopped"
-        >
-          {analyzerState === "stopped" && <><span style={{ color: "var(--high)" }}>●</span> Analyzer Stopped</>}
-          {analyzerState === "running-all" && "● Analyzer Running (All Sessions + Live Sync)"}
-          {analyzerState === "manual-only" && "◐ Analyzer Running (Manual Only)"}
-        </button>
-        <button className="btn small" onClick={() => setShowFiltersModal(true)}>
-          Global Filters
-        </button>
-        <button className="btn small" onClick={() => setShowConfig(true)} disabled={!activeSession}>
-          Session Config & Auto-Sync
-        </button>
-        <button className="btn small" onClick={() => setItems([])}>
-          Clear Table
-        </button>
-        <div className="toolbar-end">
-          <input
-            className="input search"
-            style={{ width: 220 }}
-            placeholder="Filter URL or method…"
-            value={filterText}
-            onChange={(e) => setFilterText(e.target.value)}
-          />
-          <label className="check">
-            <input type="checkbox" checked={issuesOnly} onChange={(e) => setIssuesOnly(e.target.checked)} />
-            Bypasses / Issues Only
-          </label>
+    <div className="col fill aa-root">
+      {/* Always-visible slim top bar */}
+      <div className="aa-topbar">
+        <div className="aa-ctrl-group">
+          <button
+            type="button"
+            className={`btn small aa-start-btn ${!isStopped ? "primary" : ""}`}
+            onClick={handleStartStop}
+          >
+            {analyzerState === "stopped" && <><span className="aa-dot aa-dot-stop" /> Analyzer Stopped</>}
+            {analyzerState === "running-all" && <><span className="aa-dot aa-dot-run" /> Analyzer Running</>}
+            {analyzerState === "paused" && <><span className="aa-dot aa-dot-pause" /> Analyzer Paused</>}
+            {analyzerState === "running-manual" && <><span className="aa-dot aa-dot-run" /> Running (Manual Only)</>}
+          </button>
+          <button
+            type="button"
+            className="btn small aa-mode-btn"
+            disabled={isStopped}
+            onClick={handleCycleTrafficState}
+            title={switchTitle}
+          >
+            {switchGlyph}
+          </button>
+          <button
+            type="button"
+            className={`btn small aa-collapse-btn ${configOpen ? "on" : ""}`}
+            onClick={() => setConfigOpen((v) => !v)}
+            title={configOpen ? "Collapse configuration panel" : "Expand configuration panel"}
+            aria-expanded={configOpen}
+          >
+            {configOpen ? "▾" : "▸"}
+          </button>
+        </div>
+
+        <div className="aa-topbar-summary">
+          {!configOpen && (
+            <>
+              <span className="small muted">Sessions:</span>
+              {sessions.map((s) => (
+                <span key={s.id} className="tag" style={{ borderLeft: `3px solid ${s.color}` }}>
+                  {s.name}
+                  {s.autoSyncList.length > 0 ? ` (Sync:${s.autoSyncList.length})` : ""}
+                </span>
+              ))}
+            </>
+          )}
+          {pendingCount > 0 && <span className="aa-pending-badge">Pending Queue: {pendingCount}</span>}
+          {activeFilterNotice && <span className="aa-filter-badge">{activeFilterNotice}</span>}
+          <span className="muted small" style={{ marginLeft: "auto" }}>
+            {rows.length} captured{filteredRows.length !== rows.length ? ` (${filteredRows.length} shown)` : ""}
+          </span>
         </div>
       </div>
 
-      {/* Session Tabbed Bar */}
-      <div className="aa-session-tabs" style={{ display: "flex", background: "var(--panel)", borderBottom: "1px solid var(--border)", padding: "0 8px", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
-        {sessions.map((s) => {
-          const syncCount = s.autoSyncList?.length ?? 0;
-          return (
-            <div
-              key={s.id}
-              onClick={() => setActiveSessionId(s.id)}
-              style={{
-                padding: "8px 16px",
-                cursor: "pointer",
-                borderBottom: activeSession?.id === s.id ? "2px solid var(--accent)" : "2px solid transparent",
-                background: activeSession?.id === s.id ? "var(--bg)" : "transparent",
-                color: s.color,
-                fontWeight: 600,
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-              }}
+      {/* Collapsible 3-Column Configuration Panel */}
+      {configOpen && (
+        <div className="aa-config-panel">
+          {/* Column 1: Left Action Stack */}
+          <div className="aa-config-controls">
+            <button
+              type="button"
+              className={`btn small ${dropOriginal ? "danger" : ""}`}
+              disabled={isStopped}
+              onClick={() => setDropOriginal((v) => !v)}
+              title="In desktop proxy mode, marks original responses as dropped during analysis (live packet dropping happens in Proxy › Intercept)"
             >
-              <input
-                type="checkbox"
-                checked={s.enabled}
-                onClick={(e) => e.stopPropagation()}
-                onChange={(e) => {
-                  const val = e.target.checked;
-                  setSessions((list) => list.map((x) => (x.id === s.id ? { ...x, enabled: val } : x)));
-                }}
-                title="Enable session for testing"
-              />
-              {s.name}
-              {syncCount > 0 && <span className="tag" style={{ fontSize: 10 }}>Sync ({syncCount})</span>}
+              {dropOriginal ? "Drop Original: ON" : "Drop Original Requests"}
+            </button>
+            <button type="button" className="btn small" onClick={() => setShowSettings(true)}>
+              Settings
+            </button>
+            <div className="muted small" style={{ lineHeight: 1.35, marginTop: 2 }}>
+              {sessions.filter((s) => s.running).length}/{sessions.length} active
+              {scopeHosts.length > 0 ? ` · ${scopeHosts.length} scope` : ""}
             </div>
-          );
-        })}
-        <button
-          className="btn small"
-          style={{ marginLeft: 8 }}
-          onClick={() => {
-            const newS: Session = {
-              id: `sess-${Date.now()}`,
-              name: `Session ${sessions.length + 1}`,
-              enabled: true,
-              color: "#2ecc71",
-              headersToReplace: "Cookie: session=new",
-              headersToRemove: "",
-              removeHeaders: false,
-              restrictToScope: true,
-              autoSyncList: [],
-            };
-            setSessions([...sessions, newS]);
-            setActiveSessionId(newS.id);
-          }}
-        >
-          + New Session
-        </button>
-      </div>
-
-      {/* Main Split View: Table & Inspector */}
-      <div className="col fill" style={{ overflow: "hidden" }}>
-        <Split id="auth-analyzer-main" dir="col" initial={0.55}>
-          <div className="col fill table-body" style={{ overflow: "auto" }}>
-            <table className="table" style={{ width: "100%", borderCollapse: "collapse" }}>
-              <thead>
-                <tr>
-                  <th style={{ padding: 8, textAlign: "left" }}>ID</th>
-                  <th style={{ padding: 8, textAlign: "left" }}>Method</th>
-                  <th style={{ padding: 8, textAlign: "left" }}>URL</th>
-                  <th style={{ padding: 8, textAlign: "center" }}>Original</th>
-                  {enabledSessions.map((s) => (
-                    <th key={s.id} style={{ padding: 8, textAlign: "center", color: s.color }}>
-                      {s.name}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {filteredItems.map((item) => (
-                  <tr
-                    key={item.id}
-                    className={`tr ${item.id === selectedId ? "selected" : ""} ${item.bypassed ? "risk-high" : ""}`}
-                    onClick={() => setSelectedId(item.id)}
-                    style={{ cursor: "pointer", borderBottom: "1px solid var(--border)" }}
-                  >
-                    <td style={{ padding: 8 }}>#{item.id}</td>
-                    <td style={{ padding: 8 }}>
-                      <span className={`st-badge method ${item.method}`}>{item.method}</span>
-                    </td>
-                    <td style={{ padding: 8, maxWidth: 350, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={item.url}>
-                      {item.url}
-                    </td>
-                    <td style={{ padding: 8, textAlign: "center" }} className="muted">
-                      {item.originalStatus ?? "-"} ({item.originalLength ?? 0}B)
-                    </td>
-                    {enabledSessions.map((s) => {
-                      const r = item.responses?.[s.id];
-                      const isBypass = s.id !== "admin" && r?.status === 200 && item.originalStatus === 200;
-                      return (
-                        <td key={s.id} style={{ padding: 8, textAlign: "center" }}>
-                          {r ? (
-                            <span
-                              className={`badge ${r.status === 200 ? "s2" : r.status && r.status >= 400 ? "s4" : ""}`}
-                              style={{
-                                padding: "2px 6px",
-                                borderRadius: 4,
-                                background: isBypass ? "rgba(231, 76, 60, 0.25)" : undefined,
-                                color: isBypass ? "#e74c3c" : undefined,
-                                fontWeight: isBypass ? 700 : 400,
-                              }}
-                              title={isBypass ? "Potential Authorization Bypass: 200 OK received for non-admin session!" : undefined}
-                            >
-                              {r.status ?? "Err"} ({r.length ?? 0}B) {isBypass ? "⚠️" : ""}
-                            </span>
-                          ) : (
-                            <span className="muted">-</span>
-                          )}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-                {filteredItems.length === 0 && (
-                  <tr>
-                    <td colSpan={4 + enabledSessions.length} style={{ textAlign: "center", padding: 48 }} className="muted">
-                      {analyzerState !== "stopped"
-                        ? "Analyzer running with Live Proxy Sync. Browse your app through the proxy to test authorization."
-                        : "Click 'Analyzer Stopped' to start capturing and testing requests."}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
           </div>
 
-          {/* Inspector Panel */}
-          <div className="col fill" style={{ background: "var(--panel)", padding: 12, overflow: "auto" }}>
-            {selectedItem ? (
-              <div className="col gap">
-                <div className="row gap">
-                  <h3 className="grow ellipsis">
-                    #{selectedItem.id} {selectedItem.method} {selectedItem.url}
-                  </h3>
+          {/* Column 2: Center Sessions Titled Box */}
+          <fieldset className="aa-box aa-sessions-box">
+            <legend>Sessions</legend>
+            <div className="aa-session-tabs">
+              {sessions.map((s) => {
+                const isSel = activeSession?.id === s.id;
+                return (
+                  <div
+                    key={s.id}
+                    className={`aa-session-tab ${isSel ? "on" : ""}`}
+                    onClick={() => setActiveSessionId(s.id)}
+                    onDoubleClick={() => {
+                      if (!isStopped) return;
+                      setPromptModal({
+                        title: "Rename Session",
+                        label: "Session Name",
+                        initialValue: s.name,
+                        onSubmit: (val) => {
+                          const n = val.trim();
+                          if (n) setSessions((prev) => prev.map((x) => (x.id === s.id ? { ...x, name: n } : x)));
+                        },
+                      });
+                    }}
+                    title="Click to select, double-click to rename when stopped"
+                  >
+                    <span className="aa-sess-dot" style={{ background: s.color }} />
+                    <span>{s.name}</span>
+                    {isStopped && sessions.length > 1 && (
+                      <button
+                        type="button"
+                        className="aa-tab-x"
+                        aria-label={`Remove session ${s.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const rem = sessions.filter((x) => x.id !== s.id);
+                          setSessions(rem);
+                          if (activeSession?.id === s.id) setActiveSessionId(rem[0].id);
+                        }}
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+              {isStopped && (
+                <button
+                  type="button"
+                  className="aa-session-menu-btn"
+                  onClick={sessionMenu}
+                  title="New, clone, rename, or delete sessions"
+                >
+                  ···
+                </button>
+              )}
+            </div>
+
+            {activeSession && isStopped && (
+              <div className="aa-session-body">
+                <div className="aa-session-field">
+                  <span className="label">Header(s) to Replace</span>
+                  <textarea
+                    ref={headerReplaceRef}
+                    className="input mono aa-header-textarea"
+                    rows={2}
+                    value={activeSession.headersToReplace}
+                    onContextMenu={openHeadersReplaceContextMenu}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      updateActiveSession((s) => ({ ...s, headersToReplace: val }));
+                    }}
+                    placeholder={"Cookie: Session=d3c2b484...;\nAuthorization: Bearer ..."}
+                  />
+                </div>
+
+                {activeSession.removeHeaders && (
+                  <div className="aa-session-field">
+                    <span className="label">Header(s) to Remove</span>
+                    <textarea
+                      className="input mono aa-header-textarea"
+                      rows={2}
+                      value={activeSession.headersToRemove}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        updateActiveSession((s) => ({ ...s, headersToRemove: val }));
+                      }}
+                      placeholder={"Authorization\nCookie"}
+                    />
+                  </div>
+                )}
+
+                {activeSession.restrictToScope && (
+                  <div className="row gap">
+                    <span className="label">Scope URL</span>
+                    <input
+                      className="input grow"
+                      placeholder="https://restrict_to_this.domain/restrict/to/this/path"
+                      value={activeSession.scopeUrl}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        updateActiveSession((s) => ({ ...s, scopeUrl: val }));
+                      }}
+                    />
+                  </div>
+                )}
+
+                <div className="aa-session-checks">
+                  <label className="check small" title="Remove specified header names from original requests before applying Header(s) to Replace">
+                    <input
+                      type="checkbox"
+                      checked={activeSession.removeHeaders}
+                      onChange={(e) => updateActiveSession((s) => ({ ...s, removeHeaders: e.target.checked }))}
+                    />
+                    Remove Header(s)
+                    <span className="aa-info">i</span>
+                  </label>
+                  <label className="check small" title="Only analyze requests matching a specific URL scope prefix for this session">
+                    <input
+                      type="checkbox"
+                      checked={activeSession.restrictToScope}
+                      onChange={(e) => updateActiveSession((s) => ({ ...s, restrictToScope: e.target.checked }))}
+                    />
+                    Restrict to Scope
+                    <span className="aa-info">i</span>
+                  </label>
+                  <label className="check small" title="Rewrites HTTP method to OPTIONS when sending requests for this session">
+                    <input
+                      type="checkbox"
+                      checked={activeSession.testCors}
+                      onChange={(e) => updateActiveSession((s) => ({ ...s, testCors: e.target.checked }))}
+                    />
+                    Test CORS
+                    <span className="aa-info">i</span>
+                  </label>
+                  <label className="check small" title="Skip repeating if the original request already has exact identical replacement headers">
+                    <input
+                      type="checkbox"
+                      checked={activeSession.filterRequestsWithSameHeader}
+                      onChange={(e) => updateActiveSession((s) => ({ ...s, filterRequestsWithSameHeader: e.target.checked }))}
+                    />
+                    Filter Same Header
+                  </label>
+                </div>
+
+                {activeSession.tokens.length > 0 && (
+                  <div className="aa-tokens-list">
+                    <div className="aa-token-head">
+                      <span className="label">Parameter Name</span>
+                      <span className="label">Parameter Value</span>
+                      <span className="label">Static Value / From-To</span>
+                      <span />
+                      <span />
+                    </div>
+                    {activeSession.tokens.map((tok) => {
+                      const genericText =
+                        tok.mode === "staticValue"
+                          ? tok.staticValue
+                          : tok.mode === "fromToString"
+                            ? formatFromToDisplay(tok.grepFromString, tok.grepToString)
+                            : "";
+                      return (
+                        <div key={tok.id} className="aa-token-row">
+                          <input
+                            className="input"
+                            placeholder="Param Name (*)"
+                            value={tok.name}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              updateActiveSession((s) => ({
+                                ...s,
+                                tokens: s.tokens.map((x) => (x.id === tok.id ? { ...x, name: v, extractName: v } : x)),
+                              }));
+                            }}
+                          />
+                          <select
+                            className="input"
+                            disabled={tok.remove}
+                            value={tok.mode}
+                            onChange={(e) => {
+                              const mode = e.target.value as TokenMode;
+                              updateActiveSession((s) => ({
+                                ...s,
+                                tokens: s.tokens.map((x) => (x.id === tok.id ? { ...x, mode } : x)),
+                              }));
+                            }}
+                          >
+                            <option value="autoExtract">Auto Extract</option>
+                            <option value="staticValue">Static Value</option>
+                            <option value="fromToString">From To String</option>
+                            <option value="promptForInput">Prompt for Input</option>
+                          </select>
+                          <input
+                            className="input mono"
+                            disabled={tok.remove || tok.mode === "autoExtract" || tok.mode === "promptForInput"}
+                            placeholder={
+                              tok.mode === "staticValue"
+                                ? "Enter static value..."
+                                : tok.mode === "fromToString"
+                                  ? "from [prefix] to [suffix]"
+                                  : tok.remove
+                                    ? "[Remove Parameter]"
+                                    : "(extracted automatically)"
+                            }
+                            value={genericText}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              updateActiveSession((s) => ({
+                                ...s,
+                                tokens: s.tokens.map((x) => {
+                                  if (x.id !== tok.id) return x;
+                                  if (x.mode === "staticValue") return { ...x, staticValue: val, currentValue: val };
+                                  if (x.mode === "fromToString") {
+                                    const parsed = parseFromToDisplay(val);
+                                    return parsed
+                                      ? { ...x, grepFromString: parsed.from, grepToString: parsed.to }
+                                      : { ...x, grepFromString: val, grepToString: "" };
+                                  }
+                                  return x;
+                                }),
+                              }));
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn tiny"
+                            title="Parameter Settings"
+                            onClick={() => setEditingTokenId(tok.id)}
+                          >
+                            ⚙
+                          </button>
+                          <button
+                            type="button"
+                            className="btn tiny danger"
+                            title="Remove Parameter"
+                            onClick={() =>
+                              updateActiveSession((s) => ({
+                                ...s,
+                                tokens: s.tokens.filter((x) => x.id !== tok.id),
+                              }))
+                            }
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="aa-session-actions">
                   <button
+                    type="button"
+                    className="btn small"
+                    onClick={() =>
+                      updateActiveSession((s) => ({
+                        ...s,
+                        tokens: [...s.tokens, createEmptyToken()],
+                      }))
+                    }
+                  >
+                    Add Parameter
+                  </button>
+                  <button type="button" className="btn small" onClick={() => setShowMatchReplace(true)}>
+                    Match and Replace{activeSession.matchAndReplaceList.length > 0 ? ` (${activeSession.matchAndReplaceList.length})` : ""}
+                  </button>
+                  <button type="button" className="btn small" onClick={() => setShowAutoSync(true)}>
+                    Live Proxy Sync ({activeSession.autoSyncList.length})
+                  </button>
+                  <button type="button" className="btn small" onClick={() => setShowHelpModal(true)} title="Session & Token Help">
+                    ?
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Live StatusPanel view when Analyzer is running / paused */}
+            {activeSession && !isStopped && (
+              <div className="aa-status-panel">
+                <div className="row gap" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => updateActiveSession((s) => ({ ...s, running: !s.running }))}
+                  >
+                    <span className={`aa-dot ${activeSession.running ? "aa-dot-run" : "aa-dot-pause"}`} />{" "}
+                    {activeSession.running ? "Session Running" : "Session Paused"}
+                  </button>
+                  {activeSession.filteredCount > 0 && (
+                    <span className="small" style={{ color: "var(--medium)" }}>
+                      Filtered Requests: {activeSession.filteredCount}
+                    </span>
+                  )}
+                  <div className="row gap">
+                    <button type="button" className="btn tiny" onClick={() => setShowAutoSync(true)}>
+                      Live Proxy Sync ({activeSession.autoSyncList.length})
+                    </button>
+                  </div>
+                </div>
+
+                {activeSession.headersToReplace.trim() && (
+                  <div className="small">
+                    <strong>Header(s) to Replace:</strong>{" "}
+                    <span className="mono muted">{activeSession.headersToReplace.replace(/\n/g, " | ")}</span>
+                  </div>
+                )}
+                {activeSession.removeHeaders && (
+                  <div className="small">
+                    <strong>Header(s) to Remove:</strong>{" "}
+                    <span className="mono muted">{activeSession.headersToRemove.replace(/\n/g, ", ") || "None"}</span>
+                  </div>
+                )}
+
+                {activeSession.tokens.map((tok) => (
+                  <div key={tok.id} className="aa-live-token-row">
+                    <div className="grow ellipsis small">
+                      <strong>{tok.name}</strong>{" "}
+                      <span className="muted">
+                        ({tok.mode}{tok.lastExtractedAt ? ` @ ${tok.lastExtractedAt}` : ""})
+                      </span>{" "}
+                      ={" "}
+                      <code className={tok.remove ? "s5" : tok.mode === "staticValue" ? "s3" : "s2"}>
+                        {tok.remove
+                          ? "[Remove]"
+                          : (tok.mode === "staticValue" ? tok.staticValue : tok.currentValue) ?? "null"}
+                      </code>
+                    </div>
+                    {(tok.mode === "autoExtract" || tok.mode === "fromToString") && (
+                      <div className="row" style={{ gap: 4 }}>
+                        <button
+                          type="button"
+                          className="btn tiny"
+                          disabled={!tok.sourceHistoryId}
+                          title="Refresh token value from last source request"
+                          onClick={() => {
+                            if (!tok.sourceHistoryId) return;
+                            void analyzeEntry({
+                              id: tok.sourceHistoryId,
+                              source: "manual",
+                              method: "GET",
+                              url: "",
+                              status: 200,
+                              resp_body_length: 0,
+                            } as TrafficCandidateLike as HistoryItem, true);
+                          }}
+                        >
+                          ↻
+                        </button>
+                        <button
+                          type="button"
+                          className="btn tiny"
+                          disabled={!tok.currentValue}
+                          title="Erase extracted value"
+                          onClick={() =>
+                            updateActiveSession((s) => ({
+                              ...s,
+                              tokens: s.tokens.map((t) =>
+                                t.id === tok.id ? { ...t, currentValue: null, lastExtractedAt: null } : t,
+                              ),
+                            }))
+                          }
+                        >
+                          ⌫
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+
+                {activeSession.autoSyncList.map((sync) => (
+                  <div key={sync.id} className="aa-live-token-row">
+                    <div className="grow ellipsis small">
+                      <strong>{sync.targetTokenName}</strong>{" "}
+                      <span className="muted">
+                        (Live Sync: {sync.triggerHeaderName}={sync.triggerHeaderValue || "*"}
+                        {sync.lastSyncedAt ? ` @ ${sync.lastSyncedAt}` : ""})
+                      </span>{" "}
+                      = <code className="s2">{sync.currentValue || "null"}</code>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn tiny"
+                      disabled={!sync.currentValue}
+                      title="Erase Live Sync value"
+                      onClick={() =>
+                        updateActiveSession((s) => ({
+                          ...s,
+                          autoSyncList: s.autoSyncList.map((x) =>
+                            x.id === sync.id ? { ...x, currentValue: "", lastSyncedAt: null } : x,
+                          ),
+                        }))
+                      }
+                    >
+                      ⌫
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </fieldset>
+
+          {/* Column 3: Right Filters Titled Box */}
+          <fieldset className="aa-box aa-filters-box">
+            <legend>Filters</legend>
+            <label className="aa-filter-row" title="Filter out all requests that are not in the engagement scope">
+              <input
+                type="checkbox"
+                checked={filters.onlyInScope}
+                onChange={(e) => setFilters({ ...filters, onlyInScope: e.target.checked })}
+              />
+              <span>Only In Scope</span>
+              {filterCounts.onlyInScope > 0 && <span className="aa-fcount">({filterCounts.onlyInScope})</span>}
+              <span className="aa-info">i</span>
+            </label>
+
+            <label className="aa-filter-row" title="Analyze only Proxy traffic (uncheck to include Replay/manual/scanner requests)">
+              <input
+                type="checkbox"
+                checked={filters.onlyProxy}
+                onChange={(e) => setFilters({ ...filters, onlyProxy: e.target.checked })}
+              />
+              <span>Only Proxy Traffic</span>
+              {filterCounts.onlyProxy > 0 && <span className="aa-fcount">({filterCounts.onlyProxy})</span>}
+              <span className="aa-info">i</span>
+            </label>
+
+            <div className="aa-filter-row">
+              <label className="check small grow" title={`Excluded extensions: ${filters.excludeFiletypesList || "(none)"}`}>
+                <input
+                  type="checkbox"
+                  checked={filters.excludeFiletypes}
+                  onChange={(e) => setFilters({ ...filters, excludeFiletypes: e.target.checked })}
+                />
+                <span>Exclude Filetypes</span>
+                {filterCounts.excludeFiletypes > 0 && <span className="aa-fcount">({filterCounts.excludeFiletypes})</span>}
+              </label>
+              <button
+                type="button"
+                className="aa-edit-btn"
+                title={`Edit filetypes: ${filters.excludeFiletypesList}`}
+                onClick={() =>
+                  editFilterListModal("Exclude Filetypes", "Comma-separated file extensions", filters.excludeFiletypesList, "js, gif, jpg, png, css", (v) =>
+                    setFilters({ ...filters, excludeFiletypesList: v }),
+                  )
+                }
+              >
+                ✎
+              </button>
+              <span className="aa-info" title={`Exclude file extensions:\n${filters.excludeFiletypesList}`}>i</span>
+            </div>
+
+            <div className="aa-filter-row">
+              <label className="check small grow" title={`Excluded HTTP methods: ${filters.excludeMethodsList || "(none)"}`}>
+                <input
+                  type="checkbox"
+                  checked={filters.excludeMethods}
+                  onChange={(e) => setFilters({ ...filters, excludeMethods: e.target.checked })}
+                />
+                <span>Exclude HTTP Methods</span>
+                {filterCounts.excludeMethods > 0 && <span className="aa-fcount">({filterCounts.excludeMethods})</span>}
+              </label>
+              <button
+                type="button"
+                className="aa-edit-btn"
+                title={`Edit HTTP methods: ${filters.excludeMethodsList}`}
+                onClick={() =>
+                  editFilterListModal("Exclude HTTP Methods", "Comma-separated HTTP methods", filters.excludeMethodsList, "OPTIONS, TRACE", (v) =>
+                    setFilters({ ...filters, excludeMethodsList: v }),
+                  )
+                }
+              >
+                ✎
+              </button>
+              <span className="aa-info" title={`Exclude HTTP methods:\n${filters.excludeMethodsList}`}>i</span>
+            </div>
+
+            <div className="aa-filter-row">
+              <label className="check small grow" title={`Excluded status codes: ${filters.excludeStatusCodesList || "(none)"}`}>
+                <input
+                  type="checkbox"
+                  checked={filters.excludeStatusCodes}
+                  onChange={(e) => setFilters({ ...filters, excludeStatusCodes: e.target.checked })}
+                />
+                <span>Exclude Status Codes</span>
+                {filterCounts.excludeStatusCodes > 0 && <span className="aa-fcount">({filterCounts.excludeStatusCodes})</span>}
+              </label>
+              <button
+                type="button"
+                className="aa-edit-btn"
+                title={`Edit status codes: ${filters.excludeStatusCodesList}`}
+                onClick={() =>
+                  editFilterListModal("Exclude Status Codes", "Comma-separated HTTP status codes", filters.excludeStatusCodesList, "204, 304", (v) =>
+                    setFilters({ ...filters, excludeStatusCodesList: v }),
+                  )
+                }
+              >
+                ✎
+              </button>
+              <span className="aa-info" title={`Exclude status codes:\n${filters.excludeStatusCodesList}`}>i</span>
+            </div>
+
+            <div className="aa-filter-row">
+              <label className="check small grow" title={`Excluded path literals: ${filters.excludePathsList || "(none)"}`}>
+                <input
+                  type="checkbox"
+                  checked={filters.excludePaths}
+                  onChange={(e) => setFilters({ ...filters, excludePaths: e.target.checked })}
+                />
+                <span>Exclude Paths</span>
+                {filterCounts.excludePaths > 0 && <span className="aa-fcount">({filterCounts.excludePaths})</span>}
+              </label>
+              <button
+                type="button"
+                className="aa-edit-btn"
+                title={`Edit excluded paths: ${filters.excludePathsList}`}
+                onClick={() =>
+                  editFilterListModal("Exclude Paths", "Comma-separated path literals (case-insensitive)", filters.excludePathsList, "analytics, metrics", (v) =>
+                    setFilters({ ...filters, excludePathsList: v }),
+                  )
+                }
+              >
+                ✎
+              </button>
+              <span className="aa-info" title={`Exclude paths containing:\n${filters.excludePathsList || "(none)"}`}>i</span>
+            </div>
+
+            <div className="aa-filter-row">
+              <label className="check small grow" title={`Excluded query literals: ${filters.excludeQueriesList || "(none)"}`}>
+                <input
+                  type="checkbox"
+                  checked={filters.excludeQueries}
+                  onChange={(e) => setFilters({ ...filters, excludeQueries: e.target.checked })}
+                />
+                <span>Exclude Queries / Params</span>
+                {filterCounts.excludeQueries > 0 && <span className="aa-fcount">({filterCounts.excludeQueries})</span>}
+              </label>
+              <button
+                type="button"
+                className="aa-edit-btn"
+                title={`Edit excluded query/param literals: ${filters.excludeQueriesList}`}
+                onClick={() =>
+                  editFilterListModal("Exclude Queries / Params", "Comma-separated query string literals", filters.excludeQueriesList, "utm_, callback=", (v) =>
+                    setFilters({ ...filters, excludeQueriesList: v }),
+                  )
+                }
+              >
+                ✎
+              </button>
+              <span className="aa-info" title={`Exclude queries containing:\n${filters.excludeQueriesList || "(none)"}`}>i</span>
+            </div>
+          </fieldset>
+        </div>
+      )}
+
+      {/* Vertical Split (Table on Top, Tabbed Request/Response & Diff Viewer on Bottom) */}
+      <div className="col fill" style={{ overflow: "hidden" }}>
+        <Split id="auth-analyzer-main" dir="col" initial={0.5}>
+          {/* Top Pane: Request Table & Table Controls */}
+          <div className="col fill">
+            <div className="aa-table-toolbar">
+              <form
+                className="row"
+                style={{ gap: 4 }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setTableFilter((t) => ({ ...t, searchPattern: searchDraft }));
+                }}
+              >
+                <input
+                  className="input search"
+                  placeholder="Enter Search Pattern..."
+                  value={searchDraft}
+                  onChange={(e) => {
+                    setSearchDraft(e.target.value);
+                    if (e.target.value === "") setTableFilter((t) => ({ ...t, searchPattern: "" }));
+                  }}
+                />
+                <button type="submit" className="btn small">Search</button>
+              </form>
+              <button
+                type="button"
+                className={`btn small ${activeFilterNotice ? "primary" : ""}`}
+                onClick={() => setShowTableFilters(true)}
+                title="Table Filters & Search Options"
+              >
+                ⏚ Filters
+              </button>
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => setShowColumnsModal(true)}
+                title="Show / Hide Columns"
+              >
+                ⚙ Columns
+              </button>
+              <div className="toolbar-end">
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => {
+                    setRows([]);
+                    setSelectedRowId(null);
+                  }}
+                >
+                  Clear Table
+                </button>
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={filteredRows.length === 0}
+                  onClick={() => setShowExportModal(true)}
+                >
+                  Export Table Data
+                </button>
+              </div>
+            </div>
+
+            <div className="aa-table-wrap">
+              <table className="aa-table">
+                <thead>
+                  <tr>
+                    {columns.id && <th>ID</th>}
+                    {columns.method && <th>Method</th>}
+                    {columns.host && <th>Host</th>}
+                    {columns.path && <th>Path</th>}
+                    {columns.origCode && <th className="right">Code</th>}
+                    {columns.sessionCode &&
+                      sessions.map((s) => (
+                        <th key={`hc-${s.id}`} className="right" style={{ color: s.color }}>
+                          {s.name} Code
+                        </th>
+                      ))}
+                    {columns.origLength && <th className="right">Length</th>}
+                    {columns.sessionLength &&
+                      sessions.map((s) => (
+                        <th key={`hl-${s.id}`} className="right" style={{ color: s.color }}>
+                          {s.name} Length
+                        </th>
+                      ))}
+                    {columns.sessionDiff &&
+                      sessions.map((s) => (
+                        <th key={`hd-${s.id}`} className="right" style={{ color: s.color }}>
+                          {s.name} Diff
+                        </th>
+                      ))}
+                    {columns.sessionStatus &&
+                      sessions.map((s) => (
+                        <th key={`hs-${s.id}`} className="center" style={{ color: s.color }}>
+                          {s.name} Status
+                        </th>
+                      ))}
+                    {columns.comment && <th>Comment</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredRows.map((row) => {
+                    const sel = row.id === selectedRowId;
+                    return (
+                      <tr
+                        key={row.id}
+                        className={`${sel ? "selected" : ""} ${row.marked ? "aa-marked" : ""}`}
+                        onClick={() => setSelectedRowId(row.id)}
+                        onContextMenu={(e) => openRowMenu(e, row)}
+                      >
+                        {columns.id && (
+                          <td className="mono">
+                            {row.marked ? "★ " : ""}
+                            {row.id}
+                          </td>
+                        )}
+                        {columns.method && (
+                          <td>
+                            <span className="method">{row.method}</span>
+                          </td>
+                        )}
+                        {columns.host && (
+                          <td className="ellipsis" style={{ maxWidth: 160 }} title={row.host}>
+                            {row.host}
+                          </td>
+                        )}
+                        {columns.path && (
+                          <td className="ellipsis mono" style={{ maxWidth: 340 }} title={row.url}>
+                            {row.path}
+                          </td>
+                        )}
+                        {columns.origCode && (
+                          <td className={`right ${statusClass(row.originalStatus)}`}>
+                            {row.originalStatus ?? "—"}
+                          </td>
+                        )}
+                        {columns.sessionCode &&
+                          sessions.map((s) => {
+                            const r = row.responses[s.id];
+                            return (
+                              <td key={`rc-${s.id}`} className={`right ${statusClass(r?.status ?? null)}`}>
+                                {r?.status ?? "—"}
+                              </td>
+                            );
+                          })}
+                        {columns.origLength && (
+                          <td className="right muted">{row.originalLength ?? "—"}</td>
+                        )}
+                        {columns.sessionLength &&
+                          sessions.map((s) => {
+                            const r = row.responses[s.id];
+                            return (
+                              <td key={`rl-${s.id}`} className="right muted">
+                                {r?.length ?? "—"}
+                              </td>
+                            );
+                          })}
+                        {columns.sessionDiff &&
+                          sessions.map((s) => {
+                            const r = row.responses[s.id];
+                            const d =
+                              row.originalLength != null && r?.length != null
+                                ? row.originalLength - r.length
+                                : null;
+                            return (
+                              <td key={`rd-${s.id}`} className="right muted">
+                                {d ?? "—"}
+                              </td>
+                            );
+                          })}
+                        {columns.sessionStatus &&
+                          sessions.map((s) => {
+                            const r = row.responses[s.id];
+                            const st = r?.bypassStatus ?? "NA";
+                            return (
+                              <td key={`rs-${s.id}`} className="center" title={r?.infoText || r?.error}>
+                                <span className={bypassBadgeClass(st)}>{st === "NA" ? "N/A" : st}</span>
+                              </td>
+                            );
+                          })}
+                        {columns.comment && (
+                          <td className="ellipsis note" style={{ maxWidth: 160 }} title={row.comment}>
+                            {row.comment}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                  {filteredRows.length === 0 && (
+                    <tr>
+                      <td colSpan={32} className="muted center" style={{ padding: 36 }}>
+                        {isStopped
+                          ? 'Click "Analyzer Stopped" to start analyzing requests across your configured sessions.'
+                          : "Analyzer listening. Browse through the proxy (or Replay requests if Only Proxy Traffic is unchecked)."}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Bottom Pane: Tabbed Request/Response Viewer + Compare View + Diff View */}
+          <div className="col fill aa-viewer-pane">
+            <div className="aa-viewer-bar">
+              <button
+                type="button"
+                className={`btn small ${compareView ? "primary" : ""}`}
+                onClick={() => {
+                  const next = !compareView;
+                  setCompareView(next);
+                  if (!next) setExpandDiff(false);
+                }}
+              >
+                {compareView ? "Single View ▢" : "Compare View ⧉"}
+              </button>
+              <label className="check small">
+                <input
+                  type="checkbox"
+                  disabled={!compareView}
+                  checked={syncTabs}
+                  onChange={(e) => setSyncTabs(e.target.checked)}
+                />
+                Sync Tabs
+              </label>
+              <label className="check small">
+                <input
+                  type="checkbox"
+                  disabled={!compareView}
+                  checked={showDiff}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setShowDiff(checked);
+                    if (!checked) setExpandDiff(false);
+                  }}
+                />
+                Show Diff
+              </label>
+              <button
+                type="button"
+                className="btn small"
+                disabled={!compareView || !showDiff}
+                onClick={() => setExpandDiff((v) => !v)}
+              >
+                {expandDiff ? "Collapse Diff View ▽" : "Expand Diff View ▷"}
+              </button>
+
+              {selectedRow && (
+                <div className="toolbar-end">
+                  <span className="muted small mono ellipsis" style={{ maxWidth: 320 }}>
+                    #{selectedRow.id} {selectedRow.method} {selectedRow.path}
+                  </span>
+                  <button
+                    type="button"
                     className="btn small primary"
                     onClick={() =>
                       app.sendToRepeater({
-                        raw: selectedItem.rawRequest,
-                        target: originOf(selectedItem.url),
-                        title: `Auth #${selectedItem.id}`,
+                        raw: selectedRow.rawRequest,
+                        target: originOf(selectedRow.url),
+                        title: `Auth #${selectedRow.id}`,
                       })
                     }
                   >
                     Send to Replay
                   </button>
                 </div>
-                <div className="label">Original Request</div>
-                <div className="mono small" style={{ background: "var(--bg)", padding: 8, borderRadius: 4, maxHeight: 120, overflow: "auto" }}>
-                  {selectedItem.rawRequest}
-                </div>
-                <div className="label">Responses Across Sessions</div>
-                {enabledSessions.map((s) => {
-                  const r = selectedItem.responses?.[s.id];
-                  return (
-                    <div key={s.id} className="col gap" style={{ borderLeft: `3px solid ${s.color}`, paddingLeft: 8, marginTop: 4 }}>
-                      <div className="row gap">
-                        <span style={{ fontWeight: 600, color: s.color }}>{s.name}</span>
-                        <span className="muted">Status: {r?.status ?? "N/A"} | Length: {r?.length ?? 0}B | Time: {r?.duration_ms ?? 0}ms</span>
-                      </div>
-                      {r?.body && (
-                        <div className="mono small" style={{ background: "var(--bg)", padding: 6, borderRadius: 4, maxHeight: 100, overflow: "auto" }}>
-                          {r.body.slice(0, 1500)}
-                        </div>
-                      )}
+              )}
+            </div>
+
+            {selectedRow ? (
+              <div className="col fill" style={{ minHeight: 0 }}>
+                {!(compareView && showDiff && expandDiff) && (
+                  <div className="col fill" style={{ minHeight: 0, flex: compareView && showDiff ? 1.3 : 1 }}>
+                    {compareView ? (
+                      <Split id="auth-analyzer-compare" dir="row" initial={0.5}>
+                        <MessageTabsPane
+                          row={selectedRow}
+                          sessions={sessions}
+                          activeSessionTab={pane1Session}
+                          activeSubTab={pane1Sub}
+                          onSelectSessionTab={setPane1Session}
+                          onSelectSubTab={(sub) => {
+                            setPane1Sub(sub);
+                            if (syncTabs) setPane2Sub(sub);
+                          }}
+                          onToast={app.toast}
+                          onSendToDecoder={app.sendToDecoder}
+                          onSendToComparer={app.sendToComparer}
+                        />
+                        <MessageTabsPane
+                          row={selectedRow}
+                          sessions={sessions}
+                          activeSessionTab={pane2Session}
+                          activeSubTab={pane2Sub}
+                          onSelectSessionTab={setPane2Session}
+                          onSelectSubTab={(sub) => {
+                            setPane2Sub(sub);
+                            if (syncTabs) setPane1Sub(sub);
+                          }}
+                          onToast={app.toast}
+                          onSendToDecoder={app.sendToDecoder}
+                          onSendToComparer={app.sendToComparer}
+                        />
+                      </Split>
+                    ) : (
+                      <MessageTabsPane
+                        row={selectedRow}
+                        sessions={sessions}
+                        activeSessionTab={pane1Session}
+                        activeSubTab={pane1Sub}
+                        onSelectSessionTab={setPane1Session}
+                        onSelectSubTab={setPane1Sub}
+                        onToast={app.toast}
+                        onSendToDecoder={app.sendToDecoder}
+                        onSendToComparer={app.sendToComparer}
+                      />
+                    )}
+                  </div>
+                )}
+
+                {compareView && showDiff && (
+                  <div className="aa-diff-panel">
+                    <div className="aa-diff-head">
+                      <strong>
+                        Diff: {pane1Label} ({pane1Sub === "request" ? "Request" : "Response"}) &rarr; {pane2Label} ({pane2Sub === "request" ? "Request" : "Response"})
+                      </strong>
+                      <span className="muted small">
+                        <span className="cmp-ins" style={{ padding: "0 4px" }}>+Inserts</span>{" "}
+                        <span className="cmp-del" style={{ padding: "0 4px" }}>-Deletes</span>
+                      </span>
                     </div>
-                  );
-                })}
+                    <div className="aa-diff-body mono">
+                      {diffLines.map(([op, line], i) => (
+                        <div key={i} className={op === 1 ? "cmp-ins" : op === -1 ? "cmp-del" : undefined}>
+                          <span className="cmp-sign">{op === 1 ? "+" : op === -1 ? "-" : " "}</span>
+                          {line || " "}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
-              <div className="muted" style={{ textAlign: "center", marginTop: 80 }}>
-                Select any request row to inspect response bodies and compare authorization across sessions.
+              <div className="empty">
+                Select any row above to inspect Original &amp; Session Requests/Responses or compare responses side-by-side.
               </div>
             )}
           </div>
         </Split>
       </div>
 
-      {/* Session Config & Auto-Sync Modal */}
-      {showConfig && activeSession && (
-        <SessionConfigModal
-          key={activeSession.id}
-          session={activeSession}
-          onSave={(updated) => {
-            setSessions((list) => list.map((x) => (x.id === updated.id ? updated : x)));
-            setShowConfig(false);
-          }}
-          onDelete={(id) => {
-            if (sessions.length <= 1) {
-              app.toast("You must keep at least one session.", "error");
-              return;
-            }
-            const remaining = sessions.filter((x) => x.id !== id);
-            setSessions(remaining);
-            setActiveSessionId(remaining[0]?.id ?? "");
-            setShowConfig(false);
-          }}
-          onClose={() => setShowConfig(false)}
-        />
-      )}
+      {/* Context Menu */}
+      <Menu menu={menu} close={closeMenu} />
 
-      {/* Global Filters Modal */}
-      {showFiltersModal && (
-        <FiltersModal
+      {/* Modals */}
+      {showSettings && (
+        <SettingsModal
+          settings={settings}
+          sessions={sessions}
           filters={filters}
-          onSave={(f) => {
-            setFilters(f);
-            setShowFiltersModal(false);
+          onSaveSettings={setSettings}
+          onLoadSetup={(loaded) => {
+            setSessions(loaded.sessions);
+            setActiveSessionId(loaded.sessions[0]?.id ?? "");
+            if (loaded.filters) setFilters(loaded.filters);
+            if (loaded.settings) setSettings(loaded.settings);
           }}
-          onClose={() => setShowFiltersModal(false)}
+          onToast={app.toast}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {showAutoSync && activeSession && (
+        <AutoSyncModal
+          session={activeSession}
+          syncFromAllTools={settings.liveProxySyncFromAllTools}
+          onToggleSyncAllTools={(v) => setSettings({ ...settings, liveProxySyncFromAllTools: v })}
+          onSaveRules={(rules) => updateActiveSession((s) => ({ ...s, autoSyncList: rules }))}
+          onClose={() => setShowAutoSync(false)}
+        />
+      )}
+
+      {showMatchReplace && activeSession && (
+        <MatchAndReplaceModal
+          session={activeSession}
+          onSave={(list) => updateActiveSession((s) => ({ ...s, matchAndReplaceList: list }))}
+          onClose={() => setShowMatchReplace(false)}
+        />
+      )}
+
+      {editingToken && activeSession && (
+        <TokenSettingsModal
+          token={editingToken}
+          onSave={(nextTok) =>
+            updateActiveSession((s) => ({
+              ...s,
+              tokens: s.tokens.map((t) => (t.id === nextTok.id ? nextTok : t)),
+            }))
+          }
+          onClose={() => setEditingTokenId(null)}
+        />
+      )}
+
+      {showTableFilters && (
+        <TableFilterModal
+          tableFilter={tableFilter}
+          onSave={setTableFilter}
+          onClose={() => setShowTableFilters(false)}
+        />
+      )}
+
+      {showColumnsModal && (
+        <ColumnSettingsModal
+          columns={columns}
+          onSave={setColumns}
+          onClose={() => setShowColumnsModal(false)}
+        />
+      )}
+
+      {showExportModal && (
+        <DataExportModal
+          rows={filteredRows}
+          sessions={sessions}
+          onToast={app.toast}
+          onClose={() => setShowExportModal(false)}
+        />
+      )}
+
+      {showHelpModal && <SessionHelpModal onClose={() => setShowHelpModal(false)} />}
+
+      {promptModal && (
+        <TextPromptModal
+          title={promptModal.title}
+          label={promptModal.label}
+          initialValue={promptModal.initialValue}
+          placeholder={promptModal.placeholder}
+          onSubmit={promptModal.onSubmit}
+          onClose={() => setPromptModal(null)}
+        />
+      )}
+
+      {tokenPromptQueue && (
+        <TextPromptModal
+          title={tokenPromptQueue.title}
+          label={tokenPromptQueue.label}
+          initialValue={tokenPromptQueue.initialValue}
+          onSubmit={(val) => {
+            tokenPromptQueue.resolve(val);
+            setTokenPromptQueue(null);
+          }}
+          onClose={() => {
+            tokenPromptQueue.resolve(null);
+            setTokenPromptQueue(null);
+          }}
         />
       )}
     </div>
   );
 }
 
-function SessionConfigModal({
-  session,
-  onSave,
-  onDelete,
-  onClose,
-}: {
-  session: Session;
-  onSave: (s: Session) => void;
-  onDelete: (id: string) => void;
-  onClose: () => void;
-}) {
-  const [name, setName] = useState(session.name);
-  const [color, setColor] = useState(session.color);
-  const [headersToReplace, setHeadersToReplace] = useState(session.headersToReplace);
-  const [removeHeaders, setRemoveHeaders] = useState(session.removeHeaders);
-  const [headersToRemove, setHeadersToRemove] = useState(session.headersToRemove);
-  const [autoSyncList, setAutoSyncList] = useState<AutoSyncConfig[]>(session.autoSyncList ?? []);
-
-  return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Configure Session" onMouseDown={onClose}>
-      <div className="modal-box modal-wide" onMouseDown={(e) => e.stopPropagation()}>
-        <div className="modal-head">
-          <span>Configure Session & Live Proxy Sync: {session.name}</span>
-          <button className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
-        </div>
-        <div className="modal-body">
-          <div className="row gap">
-            <div className="grow modal-field">
-              <label className="label">Session Name</label>
-              <input className="input full" value={name} onChange={(e) => setName(e.target.value)} />
-            </div>
-            <div className="modal-field">
-              <label className="label">Color</label>
-              <input type="color" value={color} onChange={(e) => setColor(e.target.value)} style={{ height: 32, width: 48, cursor: "pointer" }} />
-            </div>
-          </div>
-          <div className="modal-field">
-            <label className="label">Headers to Replace / Add (One per line)</label>
-            <textarea
-              className="input full mono"
-              rows={3}
-              value={headersToReplace}
-              onChange={(e) => setHeadersToReplace(e.target.value)}
-              placeholder={"Authorization: Bearer token123\nCookie: session=xyz"}
-            />
-          </div>
-          <div className="modal-field">
-            <label className="check">
-              <input type="checkbox" checked={removeHeaders} onChange={(e) => setRemoveHeaders(e.target.checked)} />
-              Remove specific headers from original request
-            </label>
-            {removeHeaders && (
-              <textarea
-                className="input full mono"
-                rows={2}
-                value={headersToRemove}
-                onChange={(e) => setHeadersToRemove(e.target.value)}
-                placeholder={"Authorization\nCookie"}
-              />
-            )}
-          </div>
-
-          <div style={{ borderTop: "1px solid var(--border)", paddingTop: 12 }}>
-            <div className="row gap">
-              <span className="label font-bold">Live Proxy Sync / Auto-Sync Rules</span>
-              <span className="grow" />
-              <button
-                className="btn small primary"
-                onClick={() =>
-                  setAutoSyncList([
-                    ...autoSyncList,
-                    {
-                      id: `sync-${Date.now()}`,
-                      triggerHeaderName: "",
-                      triggerHeaderValue: "",
-                      sourceHeaderName: "",
-                      extractionRegex: "",
-                      targetTokenName: "",
-                      targetHost: "",
-                      valueFilter: "",
-                      currentValue: "",
-                    },
-                  ])
-                }
-              >
-                + Add Auto-Sync Rule
-              </button>
-            </div>
-            <p className="muted small">Extract dynamic tokens (CSRF, session cookies) from responses and sync them into requests during Live Proxy Sync.</p>
-            {autoSyncList.map((sync, idx) => (
-              <div key={sync.id} className="col gap" style={{ background: "var(--bg)", padding: 8, borderRadius: 6, marginTop: 8, border: "1px solid var(--border)" }}>
-                <div className="row gap">
-                  <span className="small font-bold">Rule #{idx + 1}</span>
-                  <span className="grow" />
-                  <button
-                    className="btn small danger"
-                    onClick={() => setAutoSyncList(autoSyncList.filter((_, i) => i !== idx))}
-                  >
-                    Remove
-                  </button>
-                </div>
-                <div className="row gap">
-                  <input
-                    className="input grow"
-                    placeholder="Target Host Filter (e.g. api.example.com)"
-                    value={sync.targetHost}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setAutoSyncList(autoSyncList.map((x, i) => (i === idx ? { ...x, targetHost: val } : x)));
-                    }}
-                  />
-                  <input
-                    className="input grow"
-                    placeholder="Value Pattern Filter"
-                    value={sync.valueFilter}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setAutoSyncList(autoSyncList.map((x, i) => (i === idx ? { ...x, valueFilter: val } : x)));
-                    }}
-                  />
-                </div>
-                <div className="row gap">
-                  <input
-                    className="input grow"
-                    placeholder="Target Token Name"
-                    value={sync.targetTokenName}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setAutoSyncList(autoSyncList.map((x, i) => (i === idx ? { ...x, targetTokenName: val } : x)));
-                    }}
-                  />
-                  <input
-                    className="input grow"
-                    placeholder="Extraction Regex"
-                    value={sync.extractionRegex}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setAutoSyncList(autoSyncList.map((x, i) => (i === idx ? { ...x, extractionRegex: val } : x)));
-                    }}
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-        <div className="modal-foot">
-          <button className="btn danger" onClick={() => onDelete(session.id)}>
-            Delete Session
-          </button>
-          <span className="grow" />
-          <button className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button
-            className="btn primary"
-            onClick={() => onSave({ ...session, name, color, headersToReplace, removeHeaders, headersToRemove, autoSyncList })}
-          >
-            Save Configuration
-          </button>
-        </div>
-      </div>
-    </div>
-  );
+interface TrafficCandidateLike {
+  id: number;
+  source: string;
+  method: string;
+  url: string;
+  status: number | null;
+  resp_body_length: number | null;
 }
 
-function FiltersModal({
-  filters,
-  onSave,
-  onClose,
+function MessageTabsPane({
+  row,
+  sessions,
+  activeSessionTab,
+  activeSubTab,
+  onSelectSessionTab,
+  onSelectSubTab,
+  onToast,
+  onSendToDecoder,
+  onSendToComparer,
 }: {
-  filters: GlobalFilters;
-  onSave: (f: GlobalFilters) => void;
-  onClose: () => void;
+  row: AuthRequestRow;
+  sessions: AuthSession[];
+  activeSessionTab: string;
+  activeSubTab: "request" | "response";
+  onSelectSessionTab: (id: string) => void;
+  onSelectSubTab: (sub: "request" | "response") => void;
+  onToast: (msg: string, kind?: "info" | "error") => void;
+  onSendToDecoder: (text: string) => void;
+  onSendToComparer: (text: string) => void;
 }) {
-  const [f, setF] = useState<GlobalFilters>(filters);
+  const validTab =
+    activeSessionTab === "original" || sessions.some((s) => s.id === activeSessionTab)
+      ? activeSessionTab
+      : "original";
+
+  const sessResult = validTab !== "original" ? row.responses[validTab] : undefined;
+  const sessObj = validTab !== "original" ? sessions.find((s) => s.id === validTab) : undefined;
+  const rawText = getPaneText(row, validTab, activeSubTab);
+  const infoNotice =
+    validTab === "original"
+      ? activeSubTab === "response" && row.infoText
+        ? row.infoText
+        : ""
+      : sessResult?.infoText || sessResult?.error || "";
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Global Filters" onMouseDown={onClose}>
-      <div className="modal-box" onMouseDown={(e) => e.stopPropagation()}>
-        <div className="modal-head">
-          <span>Global Filters</span>
-          <button className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
-        </div>
-        <div className="modal-body">
-          <div className="modal-field">
-            <label className="label">Exclude Filetypes (comma separated)</label>
-            <input
-              className="input full"
-              value={f.excludeFiletypes}
-              onChange={(e) => setF({ ...f, excludeFiletypes: e.target.value })}
-              placeholder="jpg, png, js, css, woff"
-            />
-          </div>
-          <div className="modal-field">
-            <label className="label">Exclude HTTP Methods (comma separated)</label>
-            <input
-              className="input full"
-              value={f.excludeMethods}
-              onChange={(e) => setF({ ...f, excludeMethods: e.target.value })}
-              placeholder="OPTIONS, TRACE"
-            />
-          </div>
-          <div className="modal-field">
-            <label className="label">Exclude Status Codes (comma separated)</label>
-            <input
-              className="input full"
-              value={f.excludeStatusCodes}
-              onChange={(e) => setF({ ...f, excludeStatusCodes: e.target.value })}
-              placeholder="204, 304"
-            />
-          </div>
-          <div className="modal-field">
-            <label className="label">Exclude Paths (comma separated string literals)</label>
-            <input
-              className="input full"
-              value={f.excludePaths}
-              onChange={(e) => setF({ ...f, excludePaths: e.target.value })}
-              placeholder="log, analytics, static"
-            />
-          </div>
-        </div>
-        <div className="modal-foot">
-          <span className="grow" />
-          <button className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="btn primary" onClick={() => onSave(f)}>
-            Save Filters
-          </button>
-        </div>
+    <div className="col fill" style={{ minHeight: 0 }}>
+      <div className="subtabs">
+        <button
+          type="button"
+          className={validTab === "original" ? "on" : ""}
+          onClick={() => onSelectSessionTab("original")}
+        >
+          Original
+        </button>
+        {sessions.map((s) => {
+          const st = row.responses[s.id]?.bypassStatus;
+          return (
+            <Fragment key={s.id}>
+              <button
+                type="button"
+                className={validTab === s.id ? "on" : ""}
+                onClick={() => onSelectSessionTab(s.id)}
+              >
+                <span className="aa-sess-dot" style={{ background: s.color }} />
+                {s.name}
+                {st && st !== "NA" && <span className={`small ${st === "SAME" ? "s5" : st === "SIMILAR" ? "s4" : "s2"}`}>({st})</span>}
+              </button>
+            </Fragment>
+          );
+        })}
       </div>
+
+      <div className="subtabs aa-subtabs-msg">
+        <button
+          type="button"
+          className={activeSubTab === "request" ? "on" : ""}
+          onClick={() => onSelectSubTab("request")}
+        >
+          Request
+        </button>
+        <button
+          type="button"
+          className={activeSubTab === "response" ? "on" : ""}
+          onClick={() => onSelectSubTab("response")}
+        >
+          Response
+        </button>
+      </div>
+
+      {infoNotice && !rawText ? (
+        <div className="empty">{infoNotice}</div>
+      ) : rawText ? (
+        <HttpView
+          value={rawText}
+          title={
+            validTab === "original"
+              ? `Original ${activeSubTab === "request" ? "Request" : "Response"}`
+              : `${sessObj?.name ?? validTab} ${activeSubTab === "request" ? "Request" : "Response"}`
+          }
+          target={originOf(row.url)}
+          onToast={onToast}
+          onSendToDecoder={onSendToDecoder}
+          onSendToComparer={onSendToComparer}
+        />
+      ) : (
+        <div className="empty">No {activeSubTab} captured for this session.</div>
+      )}
     </div>
   );
 }

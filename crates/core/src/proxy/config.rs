@@ -21,6 +21,42 @@ pub use crate::rules::{
 pub const SCOPE_KEY: &str = "scope";
 pub const INTERCEPT_KEY: &str = "intercept";
 pub const AUTHZ_KEY: &str = "authz";
+pub const PWNFOX_KEY: &str = "pwnfox";
+pub const PWNFOX_HEADER: &str = "X-Pwnfox-Color";
+
+fn default_true() -> bool {
+    true
+}
+
+/// PwnFox browser container highlighting (`X-Pwnfox-Color`): reads the header on incoming proxy
+/// requests to color-code Traffic and Intercept rows, and optionally removes it before forwarding.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PwnFoxSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub strip_header: bool,
+}
+
+impl Default for PwnFoxSettings {
+    fn default() -> Self {
+        Self { enabled: false, strip_header: true }
+    }
+}
+
+const PWNFOX_COLORS: &[&str] =
+    &["blue", "turquoise", "cyan", "green", "yellow", "orange", "red", "pink", "purple", "magenta", "gray", "grey"];
+
+/// Extracts and normalizes the PwnFox container color from `X-Pwnfox-Color`, if recognized.
+pub fn pwnfox_color(headers: &[(String, String)]) -> Option<&'static str> {
+    let raw = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(PWNFOX_HEADER)).map(|(_, v)| v.trim())?;
+    PWNFOX_COLORS.iter().copied().find(|c| raw.eq_ignore_ascii_case(c))
+}
+
+/// Tag recorded on `history` rows for a PwnFox container color.
+pub fn pwnfox_tag(color: &str) -> String {
+    format!("pwnfox:{color}")
+}
 
 /// Live access-control testing (`proxy start --authz`): each in-scope request the proxy
 /// records that carries credentials, uses a safe method and isn't excluded is also sent
@@ -402,5 +438,16 @@ mod tests {
             ask("GET /feed HTTP/1.1\r\nHost: app.test\r\n\r\n")
         ));
         assert!(!i.matches_ws(Direction::ToClient, "app.test", "/chat", |_| unreachable!()));
+    }
+
+    #[test]
+    fn pwnfox_color_parses_known_colors_case_insensitively() {
+        let headers = |v: &str| vec![("Host".into(), "a.test".into()), ("x-pwnfox-color".into(), v.into())];
+        assert_eq!(pwnfox_color(&headers("Blue")), Some("blue"));
+        assert_eq!(pwnfox_color(&headers(" turquoise ")), Some("turquoise"));
+        assert_eq!(pwnfox_color(&headers("RED")), Some("red"));
+        assert_eq!(pwnfox_color(&headers("unknown")), None);
+        assert_eq!(pwnfox_color(&[("Host".into(), "a.test".into())]), None);
+        assert_eq!(pwnfox_tag("blue"), "pwnfox:blue");
     }
 }

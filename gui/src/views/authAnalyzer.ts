@@ -1,0 +1,1423 @@
+// Core logic, state models, request modification, token extraction, Live Proxy Sync,
+// filtering, bypass classification, and export helpers for Auth Analyzer.
+
+export type AnalyzerState = "stopped" | "running-all" | "running-manual" | "paused";
+export type BypassStatus = "SAME" | "SIMILAR" | "DIFFERENT" | "NA";
+export type TokenMode = "autoExtract" | "staticValue" | "fromToString" | "promptForInput";
+export type TokenLocation = "PATH" | "URL" | "BODY" | "COOKIE" | "JSON";
+export type AutoExtractLocation = "COOKIE" | "HTML" | "JSON";
+export type FromToExtractLocation = "ALL" | "HEADER" | "BODY" | "HTML" | "JSON";
+
+export const ALL_TOKEN_LOCATIONS: TokenLocation[] = ["PATH", "URL", "BODY", "COOKIE", "JSON"];
+export const DEFAULT_AUTO_EXTRACT_LOCATIONS: AutoExtractLocation[] = ["COOKIE", "HTML", "JSON"];
+export const DEFAULT_FROM_TO_LOCATIONS: FromToExtractLocation[] = ["ALL", "HEADER", "BODY"];
+export const INSERTION_POINT = "\u00a7";
+
+export interface TokenConfig {
+  id: string;
+  name: string;
+  mode: TokenMode;
+  staticValue: string;
+  grepFromString: string;
+  grepToString: string;
+  extractName: string;
+  remove: boolean;
+  addIfNotExists: boolean;
+  urlEncoded: boolean;
+  urlDecoded: boolean;
+  caseSensitiveTokenName: boolean;
+  aliases: string;
+  tokenLocationSet: TokenLocation[];
+  autoExtractLocationSet: AutoExtractLocation[];
+  fromToExtractLocationSet: FromToExtractLocation[];
+  currentValue: string | null;
+  lastExtractedAt: string | null;
+  sourceHistoryId: number | null;
+}
+
+export interface MatchAndReplaceRule {
+  id: string;
+  match: string;
+  replace: string;
+}
+
+export interface AutoSyncRule {
+  id: string;
+  triggerHeaderName: string;
+  triggerHeaderValue: string;
+  sourceHeaderName: string;
+  valueFilter: string;
+  extractionRegex: string;
+  targetTokenName: string;
+  targetHost: string;
+  currentValue: string;
+  lastSyncedAt: string | null;
+}
+
+export interface AuthSession {
+  id: string;
+  name: string;
+  running: boolean;
+  color: string;
+  headersToReplace: string;
+  removeHeaders: boolean;
+  headersToRemove: string;
+  filterRequestsWithSameHeader: boolean;
+  restrictToScope: boolean;
+  scopeUrl: string;
+  testCors: boolean;
+  tokens: TokenConfig[];
+  matchAndReplaceList: MatchAndReplaceRule[];
+  autoSyncList: AutoSyncRule[];
+  filteredCount: number;
+}
+
+export interface GlobalFilters {
+  onlyInScope: boolean;
+  onlyProxy: boolean;
+  excludeFiletypes: boolean;
+  excludeFiletypesList: string;
+  excludeMethods: boolean;
+  excludeMethodsList: string;
+  excludeStatusCodes: boolean;
+  excludeStatusCodesList: string;
+  excludePaths: boolean;
+  excludePathsList: string;
+  excludeQueries: boolean;
+  excludeQueriesList: string;
+}
+
+export interface FilterCounts {
+  onlyInScope: number;
+  onlyProxy: number;
+  excludeFiletypes: number;
+  excludeMethods: number;
+  excludeStatusCodes: number;
+  excludePaths: number;
+  excludeQueries: number;
+}
+
+export interface AnalyzerSettings {
+  autoSetParamStaticPatterns: string;
+  autoSetParamDynamicPatterns: string;
+  numberOfThreads: number;
+  delayBetweenRequestsMs: number;
+  onlyOneThreadIfPrompt: boolean;
+  applyFilterOnManualRepeat: boolean;
+  statusSameResponseCode: boolean;
+  statusSimilarResponseCode: boolean;
+  statusSimilarResponseLengthPct: number;
+  liveProxySyncFromAllTools: boolean;
+}
+
+export interface TableFilterState {
+  searchPattern: string;
+  searchInPath: boolean;
+  searchInRequest: boolean;
+  searchInResponse: boolean;
+  negativeSearch: boolean;
+  onlyMarked: boolean;
+  showDuplicates: boolean;
+  showSame: boolean;
+  showSimilar: boolean;
+  showDifferent: boolean;
+  showNA: boolean;
+}
+
+export interface ColumnVisibility {
+  id: boolean;
+  method: boolean;
+  host: boolean;
+  path: boolean;
+  origCode: boolean;
+  origLength: boolean;
+  sessionCode: boolean;
+  sessionLength: boolean;
+  sessionDiff: boolean;
+  sessionStatus: boolean;
+  comment: boolean;
+}
+
+export interface SessionResponseResult {
+  status: number | null;
+  length: number | null;
+  duration_ms: number | null;
+  rawRequest: string;
+  rawResponse: string;
+  body: string;
+  bypassStatus: BypassStatus;
+  infoText?: string;
+  error?: string;
+}
+
+export interface AuthRequestRow {
+  id: number;
+  historyId: number;
+  method: string;
+  host: string;
+  path: string;
+  url: string;
+  endpoint: string;
+  rawRequest: string;
+  rawResponse: string;
+  originalBody: string;
+  originalStatus: number | null;
+  originalLength: number | null;
+  marked: boolean;
+  comment: string;
+  infoText?: string;
+  responses: Record<string, SessionResponseResult>;
+}
+
+export interface TrafficCandidate {
+  id: number;
+  source: string;
+  method: string;
+  url: string;
+  status: number | null;
+  resp_body_length: number | null;
+}
+
+export const SESSION_PALETTE = [
+  "#e06c75",
+  "#61afef",
+  "#e5c07b",
+  "#98c379",
+  "#c678dd",
+  "#56b6c2",
+];
+
+export const DEFAULT_FILTERS: GlobalFilters = {
+  onlyInScope: true,
+  onlyProxy: true,
+  excludeFiletypes: true,
+  excludeFiletypesList: "js, gif, jpg, png, css, woff, woff2, ico, svg",
+  excludeMethods: true,
+  excludeMethodsList: "OPTIONS, TRACE",
+  excludeStatusCodes: true,
+  excludeStatusCodesList: "204, 304",
+  excludePaths: false,
+  excludePathsList: "",
+  excludeQueries: false,
+  excludeQueriesList: "",
+};
+
+export const EMPTY_FILTER_COUNTS: FilterCounts = {
+  onlyInScope: 0,
+  onlyProxy: 0,
+  excludeFiletypes: 0,
+  excludeMethods: 0,
+  excludeStatusCodes: 0,
+  excludePaths: 0,
+  excludeQueries: 0,
+};
+
+export const DEFAULT_SETTINGS: AnalyzerSettings = {
+  autoSetParamStaticPatterns: "token,code,user,mail,pass,key,csrf,xsrf",
+  autoSetParamDynamicPatterns: "viewstate,eventvalidation,requestverificationtoken",
+  numberOfThreads: 5,
+  delayBetweenRequestsMs: 0,
+  onlyOneThreadIfPrompt: true,
+  applyFilterOnManualRepeat: false,
+  statusSameResponseCode: true,
+  statusSimilarResponseCode: true,
+  statusSimilarResponseLengthPct: 5,
+  liveProxySyncFromAllTools: false,
+};
+
+export const DEFAULT_TABLE_FILTER: TableFilterState = {
+  searchPattern: "",
+  searchInPath: true,
+  searchInRequest: false,
+  searchInResponse: false,
+  negativeSearch: false,
+  onlyMarked: false,
+  showDuplicates: true,
+  showSame: true,
+  showSimilar: true,
+  showDifferent: true,
+  showNA: true,
+};
+
+export const DEFAULT_COLUMN_VISIBILITY: ColumnVisibility = {
+  id: true,
+  method: true,
+  host: true,
+  path: true,
+  origCode: true,
+  origLength: true,
+  sessionCode: true,
+  sessionLength: true,
+  sessionDiff: false,
+  sessionStatus: true,
+  comment: true,
+};
+
+export function createEmptyToken(name = ""): TokenConfig {
+  return {
+    id: `tok-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    name,
+    mode: "autoExtract",
+    staticValue: "",
+    grepFromString: "",
+    grepToString: "",
+    extractName: name,
+    remove: false,
+    addIfNotExists: false,
+    urlEncoded: true,
+    urlDecoded: false,
+    caseSensitiveTokenName: true,
+    aliases: "",
+    tokenLocationSet: [...ALL_TOKEN_LOCATIONS],
+    autoExtractLocationSet: [...DEFAULT_AUTO_EXTRACT_LOCATIONS],
+    fromToExtractLocationSet: [...DEFAULT_FROM_TO_LOCATIONS],
+    currentValue: null,
+    lastExtractedAt: null,
+    sourceHistoryId: null,
+  };
+}
+
+export function createEmptySession(name: string, idx = 0): AuthSession {
+  return {
+    id: `sess-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    running: true,
+    color: SESSION_PALETTE[idx % SESSION_PALETTE.length],
+    headersToReplace: "",
+    removeHeaders: false,
+    headersToRemove: "",
+    filterRequestsWithSameHeader: false,
+    restrictToScope: false,
+    scopeUrl: "",
+    testCors: false,
+    tokens: [],
+    matchAndReplaceList: [],
+    autoSyncList: [],
+    filteredCount: 0,
+  };
+}
+
+export const DEFAULT_SESSIONS: AuthSession[] = [
+  {
+    id: "admin",
+    name: "admin",
+    running: true,
+    color: SESSION_PALETTE[0],
+    headersToReplace: "Cookie: session=admin-token",
+    removeHeaders: false,
+    headersToRemove: "",
+    filterRequestsWithSameHeader: false,
+    restrictToScope: false,
+    scopeUrl: "",
+    testCors: false,
+    tokens: [],
+    matchAndReplaceList: [],
+    autoSyncList: [],
+    filteredCount: 0,
+  },
+  {
+    id: "user",
+    name: "user",
+    running: true,
+    color: SESSION_PALETTE[1],
+    headersToReplace: "Cookie: session=user-token",
+    removeHeaders: false,
+    headersToRemove: "",
+    filterRequestsWithSameHeader: false,
+    restrictToScope: false,
+    scopeUrl: "",
+    testCors: false,
+    tokens: [],
+    matchAndReplaceList: [],
+    autoSyncList: [
+      {
+        id: "sync-1",
+        triggerHeaderName: "X-PwnFox-Color",
+        triggerHeaderValue: "blue",
+        sourceHeaderName: "Cookie",
+        valueFilter: "",
+        extractionRegex: "session=([^;]+)",
+        targetTokenName: "session",
+        targetHost: "",
+        currentValue: "",
+        lastSyncedAt: null,
+      },
+    ],
+    filteredCount: 0,
+  },
+  {
+    id: "guest",
+    name: "unauthenticated",
+    running: true,
+    color: SESSION_PALETTE[2],
+    headersToReplace: "",
+    removeHeaders: true,
+    headersToRemove: "Authorization\nCookie",
+    filterRequestsWithSameHeader: false,
+    restrictToScope: false,
+    scopeUrl: "",
+    testCors: false,
+    tokens: [],
+    matchAndReplaceList: [],
+    autoSyncList: [],
+    filteredCount: 0,
+  },
+];
+
+export function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function normalizeAutoSync(raw: any, idx: number): AutoSyncRule {
+  return {
+    id: typeof raw?.id === "string" && raw.id ? raw.id : `sync-${idx}-${Date.now()}`,
+    triggerHeaderName: typeof raw?.triggerHeaderName === "string" ? raw.triggerHeaderName : "",
+    triggerHeaderValue: typeof raw?.triggerHeaderValue === "string" ? raw.triggerHeaderValue : "",
+    sourceHeaderName: typeof raw?.sourceHeaderName === "string" ? raw.sourceHeaderName : "",
+    valueFilter: typeof raw?.valueFilter === "string" ? raw.valueFilter : "",
+    extractionRegex: typeof raw?.extractionRegex === "string" ? raw.extractionRegex : "",
+    targetTokenName: typeof raw?.targetTokenName === "string" ? raw.targetTokenName : "",
+    targetHost: typeof raw?.targetHost === "string" ? raw.targetHost : "",
+    currentValue: typeof raw?.currentValue === "string" ? raw.currentValue : "",
+    lastSyncedAt: typeof raw?.lastSyncedAt === "string" ? raw.lastSyncedAt : null,
+  };
+}
+
+export function normalizeToken(raw: any, idx: number): TokenConfig {
+  let mode: TokenMode = "autoExtract";
+  if (raw?.mode === "staticValue" || raw?.staticValue === true) mode = "staticValue";
+  else if (raw?.mode === "fromToString" || raw?.fromToString === true) mode = "fromToString";
+  else if (raw?.mode === "promptForInput" || raw?.promptForInput === true) mode = "promptForInput";
+  else if (raw?.mode === "autoExtract" || raw?.autoExtract === true) mode = "autoExtract";
+
+  const staticVal =
+    mode === "staticValue"
+      ? typeof raw?.staticValue === "string"
+        ? raw.staticValue
+        : typeof raw?.value === "string"
+          ? raw.value
+          : ""
+      : "";
+
+  const name = typeof raw?.name === "string" ? raw.name : `param_${idx + 1}`;
+  const locArr = Array.isArray(raw?.tokenLocationSet) ? raw.tokenLocationSet.filter((x: unknown) => ALL_TOKEN_LOCATIONS.includes(x as TokenLocation)) : [];
+  const autoArr = Array.isArray(raw?.autoExtractLocationSet)
+    ? raw.autoExtractLocationSet.filter((x: unknown) => DEFAULT_AUTO_EXTRACT_LOCATIONS.includes(x as AutoExtractLocation))
+    : [];
+  const fromToArr = Array.isArray(raw?.fromToExtractLocationSet)
+    ? raw.fromToExtractLocationSet.filter((x: unknown) => ["ALL", "HEADER", "BODY", "HTML", "JSON"].includes(String(x)))
+    : [];
+
+  return {
+    id: typeof raw?.id === "string" && raw.id ? raw.id : `tok-${idx}-${Date.now()}`,
+    name,
+    mode,
+    staticValue: staticVal,
+    grepFromString: typeof raw?.grepFromString === "string" ? raw.grepFromString : "",
+    grepToString: typeof raw?.grepToString === "string" ? raw.grepToString : "",
+    extractName: typeof raw?.extractName === "string" && raw.extractName ? raw.extractName : name,
+    remove: Boolean(raw?.remove),
+    addIfNotExists: Boolean(raw?.addIfNotExists),
+    urlEncoded: typeof raw?.urlEncoded === "boolean" ? raw.urlEncoded : true,
+    urlDecoded: Boolean(raw?.urlDecoded),
+    caseSensitiveTokenName: typeof raw?.caseSensitiveTokenName === "boolean" ? raw.caseSensitiveTokenName : true,
+    aliases: typeof raw?.aliases === "string" ? raw.aliases : "",
+    tokenLocationSet: locArr.length > 0 ? locArr : [...ALL_TOKEN_LOCATIONS],
+    autoExtractLocationSet: autoArr.length > 0 ? autoArr : [...DEFAULT_AUTO_EXTRACT_LOCATIONS],
+    fromToExtractLocationSet: fromToArr.length > 0 ? fromToArr : [...DEFAULT_FROM_TO_LOCATIONS],
+    currentValue: mode === "staticValue" ? staticVal : typeof raw?.currentValue === "string" ? raw.currentValue : null,
+    lastExtractedAt: typeof raw?.lastExtractedAt === "string" ? raw.lastExtractedAt : null,
+    sourceHistoryId: typeof raw?.sourceHistoryId === "number" ? raw.sourceHistoryId : null,
+  };
+}
+
+export function normalizeSession(raw: any, idx: number): AuthSession {
+  let headersToReplace = typeof raw?.headersToReplace === "string" ? raw.headersToReplace : "";
+  if (!headersToReplace && Array.isArray(raw?.headers)) {
+    headersToReplace = raw.headers
+      .filter((h: any) => h && typeof h.name === "string" && h.name.trim())
+      .map((h: any) => `${h.name.trim()}: ${typeof h.value === "string" ? h.value : ""}`)
+      .join("\n");
+  }
+  const matchList: MatchAndReplaceRule[] = Array.isArray(raw?.matchAndReplaceList)
+    ? raw.matchAndReplaceList
+        .filter((m: any) => m && typeof m.match === "string" && typeof m.replace === "string")
+        .map((m: any, i: number) => ({
+          id: typeof m.id === "string" && m.id ? m.id : `mr-${i}-${Date.now()}`,
+          match: m.match,
+          replace: m.replace,
+        }))
+    : [];
+
+  return {
+    id: typeof raw?.id === "string" && raw.id ? raw.id : `sess-${idx}-${Date.now()}`,
+    name: typeof raw?.name === "string" && raw.name ? raw.name : `Session ${idx + 1}`,
+    running: typeof raw?.running === "boolean" ? raw.running : typeof raw?.enabled === "boolean" ? raw.enabled : true,
+    color: typeof raw?.color === "string" && raw.color ? raw.color : SESSION_PALETTE[idx % SESSION_PALETTE.length],
+    headersToReplace,
+    removeHeaders: Boolean(raw?.removeHeaders),
+    headersToRemove: typeof raw?.headersToRemove === "string" ? raw.headersToRemove : "",
+    filterRequestsWithSameHeader: Boolean(raw?.filterRequestsWithSameHeader),
+    restrictToScope: Boolean(raw?.restrictToScope),
+    scopeUrl: typeof raw?.scopeUrl === "string" ? raw.scopeUrl : "",
+    testCors: Boolean(raw?.testCors),
+    tokens: Array.isArray(raw?.tokens) ? raw.tokens.map(normalizeToken) : [],
+    matchAndReplaceList: matchList,
+    autoSyncList: Array.isArray(raw?.autoSyncList) ? raw.autoSyncList.map(normalizeAutoSync) : [],
+    filteredCount: 0,
+  };
+}
+
+export function normalizeFilters(raw: any): GlobalFilters {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_FILTERS };
+  return {
+    onlyInScope: typeof raw.onlyInScope === "boolean" ? raw.onlyInScope : DEFAULT_FILTERS.onlyInScope,
+    onlyProxy: typeof raw.onlyProxy === "boolean" ? raw.onlyProxy : DEFAULT_FILTERS.onlyProxy,
+    excludeFiletypes:
+      typeof raw.excludeFiletypes === "boolean" ? raw.excludeFiletypes : DEFAULT_FILTERS.excludeFiletypes,
+    excludeFiletypesList:
+      typeof raw.excludeFiletypesList === "string"
+        ? raw.excludeFiletypesList
+        : typeof raw.excludeFiletypes === "string"
+          ? raw.excludeFiletypes
+          : DEFAULT_FILTERS.excludeFiletypesList,
+    excludeMethods: typeof raw.excludeMethods === "boolean" ? raw.excludeMethods : DEFAULT_FILTERS.excludeMethods,
+    excludeMethodsList:
+      typeof raw.excludeMethodsList === "string"
+        ? raw.excludeMethodsList
+        : typeof raw.excludeMethods === "string"
+          ? raw.excludeMethods
+          : DEFAULT_FILTERS.excludeMethodsList,
+    excludeStatusCodes:
+      typeof raw.excludeStatusCodes === "boolean" ? raw.excludeStatusCodes : DEFAULT_FILTERS.excludeStatusCodes,
+    excludeStatusCodesList:
+      typeof raw.excludeStatusCodesList === "string"
+        ? raw.excludeStatusCodesList
+        : typeof raw.excludeStatusCodes === "string"
+          ? raw.excludeStatusCodes
+          : DEFAULT_FILTERS.excludeStatusCodesList,
+    excludePaths: typeof raw.excludePaths === "boolean" ? raw.excludePaths : DEFAULT_FILTERS.excludePaths,
+    excludePathsList:
+      typeof raw.excludePathsList === "string"
+        ? raw.excludePathsList
+        : typeof raw.excludePaths === "string"
+          ? raw.excludePaths
+          : DEFAULT_FILTERS.excludePathsList,
+    excludeQueries: typeof raw.excludeQueries === "boolean" ? raw.excludeQueries : DEFAULT_FILTERS.excludeQueries,
+    excludeQueriesList:
+      typeof raw.excludeQueriesList === "string" ? raw.excludeQueriesList : DEFAULT_FILTERS.excludeQueriesList,
+  };
+}
+
+export function formatFromToDisplay(fromStr: string, toStr: string): string {
+  return `from [${fromStr}] to [${toStr}]`;
+}
+
+export function parseFromToDisplay(text: string): { from: string; to: string } | null {
+  const trimmed = text.trim();
+  const marker = "] to [";
+  if (!trimmed.startsWith("from [") || !trimmed.endsWith("]")) return null;
+  const body = trimmed.slice("from [".length, -1);
+  const splitIdx = body.indexOf(marker);
+  if (splitIdx === -1) return null;
+  const from = body.slice(0, splitIdx);
+  const to = body.slice(splitIdx + marker.length);
+  if (!from || from.includes("\n") || to.includes("\n")) return null;
+  return { from, to };
+}
+
+export function parseCsvLiterals(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function urlMatchesEngagementScope(urlStr: string, scopeEntries: string[]): boolean {
+  if (!scopeEntries || scopeEntries.length === 0) return true;
+  let host = "";
+  let origin = "";
+  try {
+    const u = new URL(urlStr);
+    host = u.hostname.toLowerCase();
+    origin = u.origin.toLowerCase();
+  } catch {
+    return true;
+  }
+  return scopeEntries.some((entry) => {
+    const trimmed = entry.trim().toLowerCase();
+    if (!trimmed) return false;
+    if (trimmed === "*" || trimmed === "all") return true;
+    const clean = trimmed.replace(/^https?:\/\//, "").replace(/\/.*$/, "").split(":")[0];
+    if (origin === trimmed || host === clean) return true;
+    if (clean.startsWith("*.")) {
+      const suffix = clean.slice(1);
+      return host.endsWith(suffix) || host === clean.slice(2);
+    }
+    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+      return urlStr.toLowerCase().startsWith(trimmed);
+    }
+    return host === clean || host.endsWith(`.${clean}`);
+  });
+}
+
+export function evaluateGlobalFilters(
+  candidate: TrafficCandidate,
+  filters: GlobalFilters,
+  scopeEntries: string[],
+): keyof FilterCounts | null {
+  if (filters.onlyInScope && scopeEntries.length > 0) {
+    if (!urlMatchesEngagementScope(candidate.url, scopeEntries)) {
+      return "onlyInScope";
+    }
+  }
+  if (filters.onlyProxy) {
+    const src = (candidate.source || "").toLowerCase();
+    if (src && src !== "proxy") {
+      return "onlyProxy";
+    }
+  }
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(candidate.url);
+  } catch {
+    parsed = null;
+  }
+  const pathname = parsed ? parsed.pathname : candidate.url.split("?")[0];
+  const search = parsed ? parsed.search.replace(/^\?/, "") : candidate.url.includes("?") ? candidate.url.split("?")[1] : "";
+
+  if (filters.excludeFiletypes) {
+    const exts = parseCsvLiterals(filters.excludeFiletypesList).map((s) => s.toLowerCase().replace(/^\./, ""));
+    const lowerPath = pathname.toLowerCase();
+    if (exts.some((ext) => lowerPath.endsWith(`.${ext}`))) {
+      return "excludeFiletypes";
+    }
+  }
+  if (filters.excludeMethods) {
+    const methods = parseCsvLiterals(filters.excludeMethodsList).map((s) => s.toUpperCase());
+    if (methods.includes((candidate.method || "").toUpperCase())) {
+      return "excludeMethods";
+    }
+  }
+  if (filters.excludeStatusCodes && candidate.status != null) {
+    const codes = parseCsvLiterals(filters.excludeStatusCodesList).map((s) => Number(s)).filter(Number.isFinite);
+    if (codes.includes(candidate.status)) {
+      return "excludeStatusCodes";
+    }
+  }
+  if (filters.excludePaths) {
+    const literals = parseCsvLiterals(filters.excludePathsList).map((s) => s.toLowerCase());
+    const fullPath = (pathname + (search ? `?${search}` : "")).toLowerCase();
+    if (literals.some((lit) => fullPath.includes(lit))) {
+      return "excludePaths";
+    }
+  }
+  if (filters.excludeQueries && search) {
+    const literals = parseCsvLiterals(filters.excludeQueriesList).map((s) => s.toLowerCase());
+    const lowerQuery = search.toLowerCase();
+    if (literals.some((lit) => lowerQuery.includes(lit))) {
+      return "excludeQueries";
+    }
+  }
+  return null;
+}
+
+export function sessionScopeMatches(requestUrl: string, session: AuthSession): boolean {
+  if (!session.restrictToScope) return true;
+  if (!session.scopeUrl.trim()) return false;
+  try {
+    const req = new URL(requestUrl);
+    const scope = new URL(session.scopeUrl.trim());
+    if (req.host.toLowerCase() !== scope.host.toLowerCase() || req.protocol !== scope.protocol) {
+      return false;
+    }
+    if (!scope.pathname || scope.pathname === "/") return true;
+    return req.pathname === scope.pathname || req.pathname.startsWith(scope.pathname.endsWith("/") ? scope.pathname : `${scope.pathname}/`);
+  } catch {
+    return false;
+  }
+}
+
+export function splitRawHttp(raw: string): { eol: string; requestLine: string; headers: string[]; body: string } {
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const norm = raw.replace(/\r\n/g, "\n");
+  const sep = norm.indexOf("\n\n");
+  const head = sep >= 0 ? norm.slice(0, sep) : norm;
+  const body = sep >= 0 ? norm.slice(sep + 2) : "";
+  const lines = head.split("\n");
+  const requestLine = lines[0] ?? "";
+  const headers = lines.slice(1).filter((l) => l.length > 0);
+  return { eol, requestLine, headers, body };
+}
+
+export function joinRawHttp(eol: string, requestLine: string, headers: string[], body: string): string {
+  const headLines = [requestLine, ...headers].join(eol);
+  return `${headLines}${eol}${eol}${body}`;
+}
+
+export function hasSameHeaderAsSession(rawRequest: string, session: AuthSession): boolean {
+  const { headers } = splitRawHttp(rawRequest);
+  const needed = session.headersToReplace
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (needed.length === 0) return false;
+  const headerSet = new Set(headers.map((h) => h.trim()));
+  return needed.every((h) => headerSet.has(h));
+}
+
+export function isHostMatch(requestHost: string, targetHostConfig: string): boolean {
+  if (!targetHostConfig || !targetHostConfig.trim()) return true;
+  if (!requestHost || !requestHost.trim()) return false;
+  const host = requestHost.trim().toLowerCase();
+  const patterns = targetHostConfig.split(",");
+  for (const rawPat of patterns) {
+    const pattern = rawPat.trim().toLowerCase();
+    if (!pattern) continue;
+    if (host === pattern || host.includes(pattern)) return true;
+    if (pattern.includes("*")) {
+      const globRegex = "^" + pattern.split("*").map(escapeRegExp).join(".*") + "$";
+      try {
+        if (new RegExp(globRegex, "i").test(host)) return true;
+      } catch {
+        /* ignore invalid regex */
+      }
+    }
+    try {
+      if (new RegExp(pattern, "i").test(host)) return true;
+    } catch {
+      /* ignore invalid regex */
+    }
+  }
+  return false;
+}
+
+export function isValueFilterMatch(sourceValue: string, valueFilterConfig: string): boolean {
+  if (!valueFilterConfig || !valueFilterConfig.trim()) return true;
+  if (!sourceValue) return false;
+  const val = sourceValue.trim();
+  const filter = valueFilterConfig.trim();
+  const valLower = val.toLowerCase();
+  const filterLower = filter.toLowerCase();
+  if (valLower === filterLower || valLower.startsWith(filterLower) || valLower.includes(filterLower)) {
+    return true;
+  }
+  try {
+    return new RegExp(filter, "i").test(val);
+  } catch {
+    return false;
+  }
+}
+
+export function extractLiveProxySyncFromRequest(
+  rawRequest: string,
+  requestUrl: string,
+  sessions: AuthSession[],
+  nowStr = new Date().toLocaleTimeString(),
+): { sessions: AuthSession[]; updates: { sessionName: string; targetToken: string; value: string }[] } {
+  const { headers } = splitRawHttp(rawRequest);
+  let host = "";
+  try {
+    host = new URL(requestUrl).hostname;
+  } catch {
+    const hostLine = headers.find((h) => h.toLowerCase().startsWith("host:"));
+    if (hostLine) host = hostLine.slice(5).trim().split(":")[0].trim();
+  }
+
+  const updates: { sessionName: string; targetToken: string; value: string }[] = [];
+  const nextSessions = sessions.map((session) => {
+    if (!session.autoSyncList || session.autoSyncList.length === 0) return session;
+    let changed = false;
+    const nextSyncList = session.autoSyncList.map((rule) => {
+      if (!rule.triggerHeaderName.trim() || !rule.sourceHeaderName.trim() || !rule.targetTokenName.trim()) {
+        return rule;
+      }
+      if (!isHostMatch(host, rule.targetHost)) return rule;
+
+      const trigPrefix = `${rule.triggerHeaderName.trim().toLowerCase()}:`;
+      const triggerMatched = headers.some((h) => {
+        if (!h.toLowerCase().startsWith(trigPrefix)) return false;
+        const val = h.slice(h.indexOf(":") + 1).trim();
+        if (!rule.triggerHeaderValue.trim()) return true;
+        return val.toLowerCase() === rule.triggerHeaderValue.trim().toLowerCase();
+      });
+      if (!triggerMatched) return rule;
+
+      const srcPrefix = `${rule.sourceHeaderName.trim().toLowerCase()}:`;
+      const srcHeader = headers.find((h) => h.toLowerCase().startsWith(srcPrefix));
+      if (!srcHeader) return rule;
+      const sourceValue = srcHeader.slice(srcHeader.indexOf(":") + 1).trim();
+      if (!isValueFilterMatch(sourceValue, rule.valueFilter)) return rule;
+
+      let extractedValue: string | null = null;
+      if (rule.extractionRegex.trim()) {
+        try {
+          const m = new RegExp(rule.extractionRegex).exec(sourceValue);
+          if (m) {
+            extractedValue = m[1] !== undefined ? m[1] : m[0];
+          }
+        } catch {
+          /* ignore invalid regex */
+        }
+      } else if (rule.sourceHeaderName.trim().toLowerCase() === "cookie") {
+        const cookies = sourceValue.split(";");
+        for (const c of cookies) {
+          const eq = c.indexOf("=");
+          if (eq !== -1) {
+            const cName = c.slice(0, eq).trim();
+            const cVal = c.slice(eq + 1).trim();
+            if (cName.toLowerCase() === rule.targetTokenName.trim().toLowerCase()) {
+              extractedValue = cVal;
+              break;
+            }
+          }
+        }
+      } else {
+        extractedValue = sourceValue;
+      }
+
+      if (extractedValue !== null && extractedValue !== rule.currentValue) {
+        changed = true;
+        updates.push({ sessionName: session.name, targetToken: rule.targetTokenName, value: extractedValue });
+        return { ...rule, currentValue: extractedValue, lastSyncedAt: nowStr };
+      }
+      return rule;
+    });
+
+    return changed ? { ...session, autoSyncList: nextSyncList } : session;
+  });
+
+  return { sessions: nextSessions, updates };
+}
+
+function getEffectiveTokenValue(token: TokenConfig, overrideValue?: string): string | null {
+  const rawVal = overrideValue !== undefined ? overrideValue : token.mode === "staticValue" ? token.staticValue : token.currentValue;
+  if (rawVal == null) return null;
+  let val = rawVal;
+  if (token.urlDecoded) {
+    try {
+      val = decodeURIComponent(val);
+    } catch {
+      /* keep raw */
+    }
+  }
+  if (token.urlEncoded && token.mode !== "staticValue") {
+    try {
+      // Avoid double-encoding if it already matches simple encoding expectations only on dynamic extracted values
+      val = encodeURIComponent(val);
+    } catch {
+      /* keep raw */
+    }
+  }
+  return val;
+}
+
+function tokenNameMatches(paramName: string, token: TokenConfig): boolean {
+  const names = [token.name];
+  if (token.aliases.trim()) {
+    for (const a of token.aliases.split(",")) {
+      const t = a.trim();
+      if (t) names.push(t);
+    }
+  }
+  for (const candidate of names) {
+    if (candidate === paramName) return true;
+    try {
+      if (encodeURIComponent(candidate) === paramName) return true;
+    } catch {
+      /* ignore */
+    }
+    if (!token.caseSensitiveTokenName && candidate.toLowerCase() === paramName.toLowerCase()) return true;
+  }
+  return false;
+}
+
+function applyJsonTokenModification(body: string, token: TokenConfig, val: string | null): { body: string; matched: boolean } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return { body, matched: false };
+  }
+  let matched = false;
+
+  const coerceJsonVal = (v: string): unknown => {
+    const lower = v.toLowerCase();
+    if (lower === "true") return true;
+    if (lower === "false") return false;
+    if (lower === "null") return null;
+    if (/^-?\d+$/.test(v)) return Number.parseInt(v, 10);
+    return v;
+  };
+
+  const walk = (node: unknown) => {
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (node && typeof node === "object") {
+      const obj = node as Record<string, unknown>;
+      for (const key of Object.keys(obj)) {
+        const v = obj[key];
+        if (v !== null && typeof v === "object") {
+          walk(v);
+        } else if (tokenNameMatches(key, token)) {
+          matched = true;
+          if (token.remove) {
+            delete obj[key];
+          } else if (val !== null) {
+            obj[key] = coerceJsonVal(val);
+          }
+        }
+      }
+    }
+  };
+
+  walk(parsed);
+  if (!matched && token.addIfNotExists && val !== null && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    (parsed as Record<string, unknown>)[token.name] = coerceJsonVal(val);
+    matched = true;
+  }
+  return matched ? { body: JSON.stringify(parsed), matched: true } : { body, matched: false };
+}
+
+function updateQueryOrFormString(str: string, token: TokenConfig, val: string | null, isAddTarget: boolean): { text: string; matched: boolean } {
+  if (!str && !(isAddTarget && token.addIfNotExists && val !== null && !token.remove)) {
+    return { text: str, matched: false };
+  }
+  const parts = str ? str.split("&") : [];
+  let matched = false;
+  const out: string[] = [];
+
+  for (const part of parts) {
+    const eq = part.indexOf("=");
+    const rawKey = eq >= 0 ? part.slice(0, eq) : part;
+    let decodedKey = rawKey;
+    try {
+      decodedKey = decodeURIComponent(rawKey.replace(/\+/g, " "));
+    } catch {
+      /* keep raw */
+    }
+    if (token.name === "*" && token.mode === "staticValue" && val !== null && !token.remove) {
+      matched = true;
+      out.push(`${rawKey}=${val}`);
+    } else if (tokenNameMatches(rawKey, token) || tokenNameMatches(decodedKey, token)) {
+      matched = true;
+      if (!token.remove && val !== null) {
+        out.push(`${rawKey}=${val}`);
+      }
+    } else {
+      out.push(part);
+    }
+  }
+
+  if (!matched && isAddTarget && token.addIfNotExists && !token.remove && val !== null) {
+    let encodedKey = token.name;
+    try {
+      encodedKey = encodeURIComponent(token.name);
+    } catch {
+      /* keep raw */
+    }
+    out.push(`${encodedKey}=${val}`);
+    matched = true;
+  }
+  return { text: out.join("&"), matched };
+}
+
+function applyPathToken(requestLine: string, token: TokenConfig, val: string): string {
+  const m = /^(\S+\s+)(\S+)(\s+HTTP\/\S+)?$/.exec(requestLine);
+  if (!m) return requestLine;
+  const [, methodSp, target, ver = " HTTP/1.1"] = m;
+  const qIdx = target.indexOf("?");
+  let pathPart = qIdx >= 0 ? target.slice(0, qIdx) : target;
+  const queryPart = qIdx >= 0 ? target.slice(qIdx) : "";
+
+  const flags = token.caseSensitiveTokenName ? "g" : "gi";
+  // Matrix /path/name/val style
+  const segRegex = new RegExp(`(\/${escapeRegExp(token.name)}\/)([^/;\\s]+)`, flags);
+  pathPart = pathPart.replace(segRegex, `$1${val}`);
+  // Semicolon ;name=val style
+  const semiRegex = new RegExp(`(;${escapeRegExp(token.name)}=)([^;\\s]+)`, flags);
+  pathPart = pathPart.replace(semiRegex, `$1${val}`);
+
+  return `${methodSp}${pathPart}${queryPart}${ver}`;
+}
+
+export function modifyRequestForSession(
+  rawRequest: string,
+  requestUrl: string,
+  session: AuthSession,
+  promptOverrides: Record<string, string> = {},
+): string {
+  // 1. Apply session Match and Replace rules (string literals across whole request)
+  let working = rawRequest;
+  for (const rule of session.matchAndReplaceList) {
+    if (rule.match) {
+      working = working.split(rule.match).join(rule.replace);
+    }
+  }
+
+  const parsed = splitRawHttp(working);
+  const eol = parsed.eol;
+  let requestLine = parsed.requestLine;
+  let headers = [...parsed.headers];
+  let body = parsed.body;
+
+  // Prepare temporary tokens for Live Proxy Sync targets alongside configured tokens
+  let reqHost = "";
+  try {
+    reqHost = new URL(requestUrl).hostname;
+  } catch {
+    /* ignore */
+  }
+  const syncTokens: TokenConfig[] = [];
+  for (const sync of session.autoSyncList) {
+    if (!sync.currentValue?.trim() || !sync.targetTokenName.trim()) continue;
+    if (!isHostMatch(reqHost, sync.targetHost)) continue;
+    if (!isValueFilterMatch(working, sync.valueFilter) && !isValueFilterMatch(requestUrl, sync.valueFilter)) continue;
+    syncTokens.push({
+      ...createEmptyToken(sync.targetTokenName.trim()),
+      mode: "staticValue",
+      staticValue: sync.currentValue.trim(),
+      currentValue: sync.currentValue.trim(),
+      urlEncoded: false,
+    });
+  }
+
+  const allTokens = [...session.tokens, ...syncTokens];
+
+  // 2. Apply Token / Parameter modifications across PATH, URL, COOKIE, BODY, JSON, and HEADERS
+  for (const token of allTokens) {
+    const val = getEffectiveTokenValue(token, promptOverrides[token.id]);
+    if (!token.remove && val === null) continue;
+    let foundAnywhere = false;
+
+    if (!token.remove && val !== null && token.tokenLocationSet.includes("PATH")) {
+      const nextLine = applyPathToken(requestLine, token, val);
+      if (nextLine !== requestLine) {
+        requestLine = nextLine;
+        foundAnywhere = true;
+      }
+    }
+
+    if (token.tokenLocationSet.includes("URL")) {
+      const lineMatch = /^(\S+\s+)(\S+)(\s+HTTP\/\S+)?$/.exec(requestLine);
+      if (lineMatch) {
+        const [, methodSp, target, ver = " HTTP/1.1"] = lineMatch;
+        const qIdx = target.indexOf("?");
+        const pathOnly = qIdx >= 0 ? target.slice(0, qIdx) : target;
+        const queryOnly = qIdx >= 0 ? target.slice(qIdx + 1) : "";
+        if (queryOnly || (!foundAnywhere && token.addIfNotExists && !body.trim().startsWith("{"))) {
+          const isFormOrUrlAdd = !body.includes("=");
+          const upd = updateQueryOrFormString(queryOnly, token, val, isFormOrUrlAdd);
+          if (upd.matched) {
+            foundAnywhere = true;
+            const nextTarget = upd.text ? `${pathOnly}?${upd.text}` : pathOnly;
+            requestLine = `${methodSp}${nextTarget}${ver}`;
+          }
+        }
+      }
+    }
+
+    if (token.tokenLocationSet.includes("COOKIE")) {
+      headers = headers.map((h) => {
+        if (!h.toLowerCase().startsWith("cookie:")) return h;
+        const rawCookies = h.slice(7).trim();
+        const parts = rawCookies.split(";").map((p) => p.trim()).filter(Boolean);
+        const nextParts: string[] = [];
+        let cookieMatched = false;
+        for (const p of parts) {
+          const eq = p.indexOf("=");
+          if (eq >= 0) {
+            const cName = p.slice(0, eq).trim();
+            if (tokenNameMatches(cName, token)) {
+              cookieMatched = true;
+              foundAnywhere = true;
+              if (!token.remove && val !== null) nextParts.push(`${cName}=${val}`);
+              continue;
+            }
+          }
+          nextParts.push(p);
+        }
+        return cookieMatched ? `Cookie: ${nextParts.join("; ")}` : h;
+      }).filter((h) => h.toLowerCase() !== "cookie:");
+    }
+
+    if (token.tokenLocationSet.includes("JSON") && body.trimStart().startsWith("{")) {
+      const res = applyJsonTokenModification(body, token, val);
+      if (res.matched) {
+        body = res.body;
+        foundAnywhere = true;
+      }
+    }
+
+    if (token.tokenLocationSet.includes("BODY") && body && !body.trimStart().startsWith("{")) {
+      const upd = updateQueryOrFormString(body, token, val, !foundAnywhere);
+      if (upd.matched) {
+        body = upd.text;
+        foundAnywhere = true;
+      }
+    }
+
+    // Automatically replace/remove header matching token name
+    const hdrPrefix = `${token.name.toLowerCase()}:`;
+    const nextHeaders: string[] = [];
+    for (const h of headers) {
+      if (h.toLowerCase().startsWith(hdrPrefix)) {
+        if (!token.remove && val !== null) {
+          nextHeaders.push(`${token.name}: ${val}`);
+        }
+      } else {
+        nextHeaders.push(h);
+      }
+    }
+    headers = nextHeaders;
+  }
+
+  // 3. Test CORS (OPTIONS method)
+  if (session.testCors) {
+    requestLine = requestLine.replace(/^\S+/, "OPTIONS");
+  }
+
+  // 4. Remove Header(s)
+  if (session.removeHeaders && session.headersToRemove.trim()) {
+    const removeKeys = new Set(
+      session.headersToRemove
+        .replace(/\r/g, "")
+        .split("\n")
+        .map((l) => l.split(":")[0].trim().toLowerCase())
+        .filter(Boolean),
+    );
+    headers = headers.filter((h) => !removeKeys.has(h.split(":")[0].trim().toLowerCase()));
+  }
+
+  // 5. Replace / Add Header(s) (resolving §tokenName§ insertion points)
+  if (session.headersToReplace.trim()) {
+    const lines = session.headersToReplace.replace(/\r/g, "").split("\n").filter((l) => l.trim().length > 0);
+    for (let rl of lines) {
+      for (const token of allTokens) {
+        const marker = `${INSERTION_POINT}${token.name}${INSERTION_POINT}`;
+        if (rl.includes(marker)) {
+          const val = getEffectiveTokenValue(token, promptOverrides[token.id]);
+          if (val !== null) {
+            rl = rl.split(marker).join(val);
+          }
+        }
+      }
+      const colon = rl.indexOf(":");
+      if (colon > 0) {
+        const keyLower = rl.slice(0, colon).trim().toLowerCase();
+        const idx = headers.findIndex((h) => h.split(":")[0].trim().toLowerCase() === keyLower);
+        if (idx >= 0) headers[idx] = rl.trim();
+        else headers.push(rl.trim());
+      }
+    }
+  }
+
+  // Update Content-Length if present and body length changed
+  const bodyLen = new TextEncoder().encode(body).length;
+  headers = headers.map((h) =>
+    h.toLowerCase().startsWith("content-length:") ? `Content-Length: ${bodyLen}` : h,
+  );
+
+  return joinRawHttp(eol, requestLine, headers, body);
+}
+
+export function extractTokenValueFromResponse(
+  rawHeaders: string[],
+  body: string,
+  token: TokenConfig,
+): string | null {
+  if (token.mode === "autoExtract") {
+    if (token.autoExtractLocationSet.includes("COOKIE")) {
+      for (const h of rawHeaders) {
+        if (!h.toLowerCase().startsWith("set-cookie:")) continue;
+        const pair = h.slice(11).split(";")[0];
+        const eq = pair.indexOf("=");
+        if (eq > 0) {
+          const name = pair.slice(0, eq).trim();
+          const val = pair.slice(eq + 1).trim();
+          if (name === token.extractName || name === token.name) return val;
+        }
+      }
+    }
+    if (token.autoExtractLocationSet.includes("HTML") && body) {
+      const escaped = escapeRegExp(token.extractName || token.name);
+      const inputAttrRegex1 = new RegExp(
+        `<(?:input|meta)\\b[^>]*\\bname=["']${escaped}["'][^>]*\\b(?:value|content)=["']([^"']*)["']`,
+        "i",
+      );
+      const inputAttrRegex2 = new RegExp(
+        `<(?:input|meta)\\b[^>]*\\b(?:value|content)=["']([^"']*)["'][^>]*\\bname=["']${escaped}["']`,
+        "i",
+      );
+      const m = inputAttrRegex1.exec(body) || inputAttrRegex2.exec(body);
+      if (m && m[1] !== "") return m[1];
+    }
+    if (token.autoExtractLocationSet.includes("JSON") && body.trimStart().match(/^[{\[]/)) {
+      try {
+        const parsed = JSON.parse(body);
+        const search = (node: unknown): string | null => {
+          if (Array.isArray(node)) {
+            for (const x of node) {
+              const found = search(x);
+              if (found !== null) return found;
+            }
+          } else if (node && typeof node === "object") {
+            const obj = node as Record<string, unknown>;
+            for (const k of Object.keys(obj)) {
+              const v = obj[k];
+              if (v !== null && typeof v === "object") {
+                const found = search(v);
+                if (found !== null) return found;
+              } else if (k === (token.extractName || token.name) && v != null) {
+                return String(v);
+              }
+            }
+          }
+          return null;
+        };
+        const found = search(parsed);
+        if (found !== null) return found;
+      } catch {
+        /* ignore non-JSON */
+      }
+    }
+  }
+
+  if (token.mode === "fromToString" && token.grepFromString) {
+    const useHeader = token.fromToExtractLocationSet.includes("HEADER") || token.fromToExtractLocationSet.includes("ALL");
+    const useBody = token.fromToExtractLocationSet.includes("BODY") || token.fromToExtractLocationSet.includes("ALL");
+    const headerStr = rawHeaders.join("\n");
+    const haystacks: string[] = [];
+    if (useHeader && useBody) haystacks.push(`${headerStr}\n\n${body}`);
+    else if (useHeader) haystacks.push(headerStr);
+    else if (useBody) haystacks.push(body);
+    else haystacks.push(`${headerStr}\n\n${body}`);
+
+    for (const hay of haystacks) {
+      const idx = hay.indexOf(token.grepFromString);
+      if (idx !== -1) {
+        const after = hay.slice(idx + token.grepFromString.length);
+        const firstLine = after.split(/\r?\n/)[0];
+        if (!token.grepToString) return firstLine;
+        const toIdx = firstLine.indexOf(token.grepToString);
+        if (toIdx !== -1) return firstLine.slice(0, toIdx);
+      }
+    }
+  }
+  return null;
+}
+
+export function classifyBypassStatus(
+  originalStatus: number | null,
+  originalBody: string,
+  sessionStatus: number | null,
+  sessionBody: string,
+  settings: AnalyzerSettings,
+): BypassStatus {
+  if (originalStatus == null || sessionStatus == null) return "NA";
+  const sameStatus = originalStatus === sessionStatus;
+  if (originalBody === sessionBody && (sameStatus || !settings.statusSameResponseCode)) {
+    return "SAME";
+  }
+  if (sameStatus || !settings.statusSimilarResponseCode) {
+    const origLen = originalBody.length;
+    const pct = Math.max(1, Math.min(100, settings.statusSimilarResponseLengthPct));
+    const tolerance = Math.floor(origLen * (pct / 100));
+    if (Math.abs(origLen - sessionBody.length) <= tolerance) {
+      return "SIMILAR";
+    }
+  }
+  return "DIFFERENT";
+}
+
+export function filterRequestRows(
+  rows: AuthRequestRow[],
+  tf: TableFilterState,
+  sessionIds: string[],
+): AuthRequestRow[] {
+  const seenEndpoints = new Set<string>();
+  const pat = tf.searchPattern.trim().toLowerCase();
+
+  return rows.filter((row) => {
+    const isDuplicate = seenEndpoints.has(row.endpoint);
+    seenEndpoints.add(row.endpoint);
+
+    if (tf.onlyMarked && !row.marked) return false;
+    if (!tf.showDuplicates && isDuplicate) return false;
+
+    const statuses = sessionIds.map((id) => row.responses[id]?.bypassStatus ?? "NA");
+    if (statuses.length > 0) {
+      const anyAllowed = statuses.some((st) => {
+        if (st === "SAME") return tf.showSame;
+        if (st === "SIMILAR") return tf.showSimilar;
+        if (st === "DIFFERENT") return tf.showDifferent;
+        return tf.showNA;
+      });
+      if (!anyAllowed) return false;
+    }
+
+    if (pat) {
+      let matched = false;
+      if (tf.searchInPath && (`${row.method} ${row.host}${row.path}`.toLowerCase().includes(pat) || row.url.toLowerCase().includes(pat))) {
+        matched = true;
+      }
+      if (!matched && tf.searchInRequest) {
+        if (row.rawRequest.toLowerCase().includes(pat)) matched = true;
+        else if (sessionIds.some((id) => row.responses[id]?.rawRequest?.toLowerCase().includes(pat))) matched = true;
+      }
+      if (!matched && tf.searchInResponse) {
+        if (row.rawResponse.toLowerCase().includes(pat)) matched = true;
+        else if (sessionIds.some((id) => row.responses[id]?.rawResponse?.toLowerCase().includes(pat))) matched = true;
+      }
+      if (tf.negativeSearch ? matched : !matched) return false;
+    }
+
+    return true;
+  });
+}
+
+export function serializeSetupJson(sessions: AuthSession[], filters: GlobalFilters, settings: AnalyzerSettings): string {
+  return JSON.stringify(
+    {
+      version: 1,
+      sessions,
+      filters,
+      settings,
+    },
+    null,
+    2,
+  );
+}
+
+export function parseSetupJson(
+  jsonText: string,
+): { sessions: AuthSession[]; filters?: GlobalFilters; settings?: AnalyzerSettings } {
+  const parsed = JSON.parse(jsonText);
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.sessions)) {
+    throw new Error("Setup JSON must contain a 'sessions' array.");
+  }
+  const sessions = parsed.sessions.map(normalizeSession);
+  const filters = parsed.filters && !Array.isArray(parsed.filters) ? normalizeFilters(parsed.filters) : undefined;
+  const settings =
+    parsed.settings && typeof parsed.settings === "object"
+      ? { ...DEFAULT_SETTINGS, ...parsed.settings }
+      : undefined;
+  return { sessions, filters, settings };
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
+}
+
+function escapeCsv(s: string): string {
+  if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+export function exportRowsAsHtml(
+  rows: AuthRequestRow[],
+  sessions: AuthSession[],
+  includeMessages = false,
+): string {
+  const headers = [
+    "ID",
+    "Method",
+    "Host",
+    "Path",
+    "Comment",
+    "Original Code",
+    "Original Length",
+    ...(includeMessages ? ["Original Request", "Original Response"] : []),
+    ...sessions.flatMap((s) => [
+      `${s.name} Code`,
+      `${s.name} Length`,
+      `${s.name} Status`,
+      ...(includeMessages ? [`${s.name} Request`, `${s.name} Response`] : []),
+    ]),
+  ];
+  const bodyRows = rows.map((r) => {
+    const cells = [
+      `<td>${r.id}</td>`,
+      `<td>${escapeHtml(r.method)}</td>`,
+      `<td>${escapeHtml(r.host)}</td>`,
+      `<td>${escapeHtml(r.path)}</td>`,
+      `<td>${escapeHtml(r.comment)}</td>`,
+      `<td>${r.originalStatus ?? "-"}</td>`,
+      `<td>${r.originalLength ?? "-"}</td>`,
+      ...(includeMessages
+        ? [`<td><div>${escapeHtml(r.rawRequest)}</div></td>`, `<td><div>${escapeHtml(r.rawResponse)}</div></td>`]
+        : []),
+      ...sessions.flatMap((s) => {
+        const res = r.responses[s.id];
+        const st = res?.bypassStatus ?? "NA";
+        const bg =
+          st === "SAME"
+            ? "background:rgba(255,0,0,0.28)"
+            : st === "SIMILAR"
+              ? "background:rgba(255,165,0,0.28)"
+              : st === "DIFFERENT"
+                ? "background:rgba(0,200,80,0.22)"
+                : "";
+        return [
+          `<td>${res?.status ?? "-"}</td>`,
+          `<td>${res?.length ?? "-"}</td>`,
+          `<td style="${bg}">${st}</td>`,
+          ...(includeMessages
+            ? [
+                `<td><div>${escapeHtml(res?.rawRequest ?? "")}</div></td>`,
+                `<td><div>${escapeHtml(res?.rawResponse ?? "")}</div></td>`,
+              ]
+            : []),
+        ];
+      }),
+    ];
+    return `<tr>${cells.join("")}</tr>`;
+  });
+
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Auth Analyzer Report</title><style>
+body{font-family:Arial,sans-serif;font-size:13px;margin:16px}
+table{border-collapse:collapse;width:100%}
+th{background:#333;color:#fff;text-align:left;padding:8px;border:1px solid #ccc}
+td{border:1px solid #ddd;padding:6px;vertical-align:top}
+tr:nth-child(even){background:#f7f7f7}
+div{max-width:520px;max-height:240px;overflow:auto;font-family:monospace;font-size:11px;white-space:pre-wrap}
+</style></head><body><h2>Auth Analyzer Report</h2><table><tr>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr>${bodyRows.join("\n")}</table></body></html>`;
+}
+
+export function exportRowsAsCsv(rows: AuthRequestRow[], sessions: AuthSession[]): string {
+  const headers = [
+    "ID",
+    "Method",
+    "Host",
+    "Path",
+    "Comment",
+    "Original Code",
+    "Original Length",
+    ...sessions.flatMap((s) => [`${s.name} Code`, `${s.name} Length`, `${s.name} Status`]),
+  ];
+  const lines = [headers.map(escapeCsv).join(",")];
+  for (const r of rows) {
+    const cols = [
+      String(r.id),
+      r.method,
+      r.host,
+      r.path,
+      r.comment,
+      r.originalStatus == null ? "" : String(r.originalStatus),
+      r.originalLength == null ? "" : String(r.originalLength),
+      ...sessions.flatMap((s) => {
+        const res = r.responses[s.id];
+        return [
+          res?.status == null ? "" : String(res.status),
+          res?.length == null ? "" : String(res.length),
+          res?.bypassStatus ?? "NA",
+        ];
+      }),
+    ];
+    lines.push(cols.map(escapeCsv).join(","));
+  }
+  return lines.join("\n");
+}

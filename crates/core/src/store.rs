@@ -18,7 +18,7 @@ use crate::http::{Exchange, Target};
 
 /// The schema this build writes. A proxy records it when it starts, so `proxy status` can tell
 /// one started by an older build.
-pub const SCHEMA_VERSION: i64 = 25;
+pub const SCHEMA_VERSION: i64 = 26;
 
 /// The most history rows [`Store::prune_unreferenced`] deletes in one transaction.
 pub const PRUNE_CHUNK: usize = 500;
@@ -160,6 +160,12 @@ ALTER TABLE suppressions ADD COLUMN confidence TEXT;
 ALTER TABLE suppressions ADD COLUMN url_regex TEXT;
 ALTER TABLE suppressions ADD COLUMN param_regex TEXT;
 ALTER TABLE findings ADD COLUMN rated_by INTEGER;
+";
+
+/// v26: PwnFox container color on held intercept rows, so Traffic and Intercept both keep the
+/// container color even when X-Pwnfox-Color is stripped before forwarding.
+const SCHEMA_V26: &str = "
+ALTER TABLE intercepts ADD COLUMN color TEXT;
 ";
 
 /// Tables that hold secrets, which `query` can't read.
@@ -383,6 +389,7 @@ pub const INTERCEPT_COLUMNS: &[(&str, &str, &str)] = &[
         "gui, cli or mcp: who forwarded or dropped it; NULL while pending, when it expired, or when the proxy \
          dropped it itself (its connection closed)",
     ),
+    ("color", "TEXT", "PwnFox container color from X-Pwnfox-Color, when PwnFox highlighting is enabled"),
 ];
 
 /// Column documentation, served by `brainproxy schema` so an agent can write SQL
@@ -599,6 +606,9 @@ pub struct InterceptEntry {
     pub resolved_by: Option<String>,
     /// It was forwarded with a replacement that differs from the message as held.
     pub edited: bool,
+    /// PwnFox container color (`blue`, `red`, etc.), if enabled and present on the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 /// An intercept's state as the proxy polls it.
@@ -837,6 +847,9 @@ impl Store {
         // doesn't know to keep the environments' secrets from an agent, so it must refuse.
         if version < 25 {
             self.conn.execute_batch(crate::environment::SCHEMA)?;
+        }
+        if version < 26 {
+            add_missing_columns(&self.conn, SCHEMA_V26)?;
         }
         if version < SCHEMA_VERSION {
             self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1285,10 +1298,11 @@ impl Store {
         url: &str,
         status: Option<u16>,
         original: &[u8],
+        color: Option<&str>,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO intercepts (direction, method, url, status, original) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![direction, method, url, status, original],
+            "INSERT INTO intercepts (direction, method, url, status, original, color) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![direction, method, url, status, original, color],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -1323,7 +1337,7 @@ impl Store {
     pub fn intercept_list(&self, state: Option<&str>, limit: u32) -> Result<Vec<InterceptEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, time, direction, state, method, url, status, length(original), resolved_time, resolved_by,
-                coalesce(edited != original, 0)
+                coalesce(edited != original, 0), color
              FROM intercepts WHERE (?1 IS NULL OR state = ?1) ORDER BY id LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![state, limit], |r| {
@@ -1339,6 +1353,7 @@ impl Store {
                 resolved_time: r.get(8)?,
                 resolved_by: r.get(9)?,
                 edited: r.get(10)?,
+                color: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -1348,7 +1363,7 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT id, time, direction, state, method, url, status, length(original), resolved_time, original, edited,
-                    resolved_by, coalesce(edited != original, 0)
+                    resolved_by, coalesce(edited != original, 0), color
                  FROM intercepts WHERE id = ?1",
                 [id],
                 |r| {
@@ -1364,6 +1379,7 @@ impl Store {
                         resolved_time: r.get(8)?,
                         resolved_by: r.get(11)?,
                         edited: r.get(12)?,
+                        color: r.get(13)?,
                     };
                     Ok((entry, r.get(9)?, r.get(10)?))
                 },
@@ -2345,10 +2361,15 @@ mod tests {
             (Some(crate::provenance::origin()), Some(crate::provenance::origin()))
         );
         assert!(e.note_changed_at.is_some() && e.tags_changed_at.is_some() && e.edited_by.is_empty());
-        let held = store.intercept_create("request", "GET", "http://a.test/", None, b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let held = store
+            .intercept_create("request", "GET", "http://a.test/", None, b"GET / HTTP/1.1\r\n\r\n", Some("blue"))
+            .unwrap();
         store.intercept_resolve(held, "forwarded", Some(b"GET /x HTTP/1.1\r\n\r\n"), Some("mcp")).unwrap();
         let (entry, _, _) = store.intercept_get(held).unwrap();
-        assert_eq!((entry.resolved_by.as_deref(), entry.edited), (Some("mcp"), true));
+        assert_eq!(
+            (entry.resolved_by.as_deref(), entry.edited, entry.color.as_deref()),
+            (Some("mcp"), true, Some("blue"))
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2463,6 +2484,32 @@ mod tests {
             );
             assert_eq!((list[0]["path_prefix"].as_str(), list[0]["origin"].as_str()), (Some("/static/"), Some("gui")));
             assert!(store.filters_list().unwrap().is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_on_v25_gets_intercept_color() {
+        let dir = std::env::temp_dir().join(format!("bp-store-v25-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.bpdb");
+        let _ = std::fs::remove_file(&path);
+        drop(Store::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE intercepts DROP COLUMN color;
+             INSERT INTO intercepts (kind, method, url, request) VALUES ('request', 'GET', 'http://a.test/', x'');
+             PRAGMA user_version = 25;",
+        )
+        .unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+            assert!(has_column(&store.conn, "intercepts", "color").unwrap());
+            let list = store.intercept_list(None, 10).unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].color, None);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

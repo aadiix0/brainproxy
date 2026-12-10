@@ -12,6 +12,7 @@ import { confirm } from "../ui/Confirm";
 import { usePoll } from "../ui/usePoll";
 import { useRunner } from "../ui/useRunner";
 import { DEFAULT_PROXY_PORT, lowPortNote, moveProxy, portOf, portProblem, proxyListen, saveProxyPort, savedProxyPort, startProxy } from "./proxyPort";
+import { pwnfoxFrom, pwnfoxSetArgs, type PwnFoxSettings } from "./pwnfox";
 import {
   DEFAULT_SETUP,
   networkNote,
@@ -1624,6 +1625,78 @@ function ProxyRestart(p: { proxy: ProxyStatus | null; port: number | null; setup
   );
 }
 
+/** PwnFox container highlighting (`X-Pwnfox-Color`), reloaded live by the running proxy. */
+function ProxyPwnfox() {
+  const app = useApp();
+  const [settings, setSettings] = useState<PwnFoxSettings | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    run(["proxy", "pwnfox", "show"]).then(
+      (d) => setSettings(pwnfoxFrom(d)),
+      (e: any) => setError(e?.message ?? String(e)),
+    );
+  }, []);
+
+  const update = async (patch: Partial<PwnFoxSettings>) => {
+    if (!settings || saving) return;
+    setSaving(true);
+    try {
+      const saved = pwnfoxFrom(await run(pwnfoxSetArgs(patch)));
+      setSettings(saved);
+      app.toast(
+        patch.enabled !== undefined
+          ? `PwnFox highlighting ${saved.enabled ? "enabled" : "disabled"}.`
+          : `X-Pwnfox-Color will be ${saved.strip_header ? "stripped before forwarding" : "kept on forwarded requests"}.`,
+      );
+    } catch (e: any) {
+      app.toast(e?.message ?? String(e), "error");
+    }
+    setSaving(false);
+  };
+
+  return (
+    <>
+      <h3>PwnFox browser containers</h3>
+      {settings ? (
+        <div className="col" style={{ gap: 6 }}>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={settings.enabled}
+              disabled={saving}
+              onChange={(e) => update({ enabled: e.target.checked })}
+            />
+            <span>
+              Enable PwnFox container colors (<span className="mono">X-Pwnfox-Color</span>)
+            </span>
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={settings.strip_header}
+              disabled={saving || !settings.enabled}
+              onChange={(e) => update({ strip_header: e.target.checked })}
+            />
+            <span>
+              Strip <span className="mono">X-Pwnfox-Color</span> before sending to target
+            </span>
+          </label>
+        </div>
+      ) : (
+        <p className="muted">{error ? `PwnFox settings couldn't be read: ${error}` : "Loading…"}</p>
+      )}
+      <p className="muted small">
+        Reads the <span className="mono">X-Pwnfox-Color</span> header sent by the PwnFox Firefox extension, highlights
+        rows in <strong>Traffic</strong> and <strong>Intercept</strong>, and tags them <span className="mono">pwnfox:&lt;color&gt;</span>.
+        Uncheck stripping if you want the header kept on the request (for example, to inspect or match it in rules). Applies
+        immediately to a running proxy without restarting.
+      </p>
+    </>
+  );
+}
+
 /** Whether the proxy runs, and how to point a browser, curl, or a shell at it. */
 function ProxySetup() {
   const app = useApp();
@@ -1732,6 +1805,7 @@ function ProxySetup() {
       ) : (
         <p className="muted">{setupError ? `Who can connect, invisible mode and the redirect couldn't be read: ${setupError}` : "Loading…"}</p>
       )}
+      <ProxyPwnfox />
     </div>
   );
 }

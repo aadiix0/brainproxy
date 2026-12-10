@@ -1411,7 +1411,7 @@ byte, side by side or unified.
 
 Every app action is a command; `--format json` (the default when output isn't a terminal)
 gives one JSON object per call, with `ok`, the command, and `data` or an `error` with a
-`kind`. `brainproxy capabilities` describes all 216 commands, their flags, and exit codes.
+`kind`. `brainproxy capabilities` describes all 218 commands, their flags, and exit codes.
 
 When a command's output can contain anything from the target (bodies, headers, page
 titles, out-of-band interactions, finding evidence), the object also has
@@ -2685,6 +2685,8 @@ brainproxy proxy start --listen 0.0.0.0:8080 --invisible  # also serve clients t
 brainproxy proxy start --listen 127.0.0.1:8443 --redirect https://app.acme.test  # everything to one origin
 brainproxy proxy setup set --network all --invisible   # how the desktop app starts this project's proxy
 brainproxy proxy setup show
+brainproxy proxy pwnfox set --enabled=true --strip-header=true
+brainproxy proxy pwnfox show
 ```
 
 With `--invisible`, plain requests in origin form (`GET /path`) go to their Host header's
@@ -2703,6 +2705,13 @@ too); other devices use this computer's LAN address.
 `--redirect URL`, replacing the whole setup each time; `proxy setup show` prints it with the
 `proxy start` options it stands for. An MCP tool call can't save `--network all`,
 `--invisible` or `--redirect`: the app would start the person's proxy with them.
+
+`proxy pwnfox set --enabled=true|false --strip-header=true|false` enables or disables
+PwnFox container highlighting (`X-Pwnfox-Color`), reloaded within a second by any running
+proxy: requests carrying a recognized container color are tagged `pwnfox:<color>` in history
+and carry `color` in the intercept queue (and rows are highlighted in the GUI), while
+`--strip-header=true` (the default) removes `X-Pwnfox-Color` before forwarding upstream so the
+target never sees it. `proxy pwnfox show` prints the saved settings.
 
 To move a running proxy to another address or options, restart it in one step:
 

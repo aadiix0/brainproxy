@@ -2466,3 +2466,64 @@ fn stopping_the_proxy_records_requests_still_waiting() {
         serde_json::json!([["/never", null, "proxy stopped before the response arrived"], ["/slow", 200, null]])
     );
 }
+
+#[test]
+fn proxy_pwnfox_highlights_and_strips_header() {
+    let env = Env::new("pwnfox");
+    let http_port = spawn_echo(false, &env.dir);
+
+    let defaults = env.ok(&["proxy", "pwnfox", "show"]);
+    assert_eq!(defaults, serde_json::json!({"enabled": false, "strip_header": true}));
+
+    let started = env.ok(&["proxy", "start", "--listen", "127.0.0.1:0"]);
+    let proxy = started["usage"]["proxy_url"].as_str().unwrap().to_string();
+    assert_eq!(env.ok(&["proxy", "status"])["pwnfox"], defaults);
+
+    // Disabled by default: header passes through untouched and history isn't tagged.
+    let url = format!("http://127.0.0.1:{http_port}");
+    let (code, body) = curl(&proxy, &env.ca(), &format!("{url}/off"), &["-H", "X-Pwnfox-Color: Blue"]);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("X-Pwnfox-Color: Blue"), "disabled should leave header alone: {body}");
+    let tags = env.ok(&["query", "SELECT tags FROM history ORDER BY id DESC LIMIT 1"])["rows"][0][0].clone();
+    assert_eq!(tags, "[]");
+
+    // Enable PwnFox with stripping on (live reload, no restart): tags history and strips header.
+    let saved = env.ok(&["proxy", "pwnfox", "set", "--enabled=true", "--strip-header=true"]);
+    assert_eq!(saved, serde_json::json!({"enabled": true, "strip_header": true}));
+    assert_eq!(env.ok(&["proxy", "pwnfox", "show"]), saved);
+    wait_for_settings();
+
+    let (code, body) = curl(&proxy, &env.ca(), &format!("{url}/blue"), &["-H", "X-Pwnfox-Color: Blue"]);
+    assert_eq!(code, 200, "{body}");
+    assert!(!body.to_ascii_lowercase().contains("x-pwnfox-color"), "header should be stripped: {body}");
+    let listed = env.ok(&["history", "list", "--filter", "tag:pwnfox:blue"]);
+    assert_eq!(listed["count"], 1, "{listed}");
+
+    // Held intercept carries the normalized container color; forwarding strips the header too.
+    env.ok(&["intercept", "enable", "--timeout", "30"]);
+    wait_for_settings();
+    let (p, ca, u) = (proxy.clone(), env.ca(), format!("{url}/held"));
+    let client = std::thread::spawn(move || curl(&p, &ca, &u, &["-H", "X-Pwnfox-Color: Red"]));
+    let held_list = env.ok(&["intercept", "list", "--wait", "10"]);
+    assert_eq!(held_list["count"], 1, "{held_list}");
+    assert_eq!(held_list["items"][0]["color"], "red", "{held_list}");
+    let id = held_list["items"][0]["id"].as_i64().unwrap().to_string();
+    let shown = env.ok(&["intercept", "show", &id]);
+    assert_eq!(shown["entry"]["color"], "red", "{shown}");
+    env.ok(&["intercept", "forward", &id]);
+    let (code, body) = client.join().unwrap();
+    assert_eq!(code, 200, "{body}");
+    assert!(!body.to_ascii_lowercase().contains("x-pwnfox-color"), "forwarded intercept should strip header: {body}");
+    env.ok(&["intercept", "disable"]);
+
+    // Turn off stripping without restarting the proxy: upstream sees X-Pwnfox-Color while tags still record.
+    let keep = env.ok(&["proxy", "pwnfox", "set", "--strip-header=false"]);
+    assert_eq!(keep, serde_json::json!({"enabled": true, "strip_header": false}));
+    wait_for_settings();
+
+    let (code, body) = curl(&proxy, &env.ca(), &format!("{url}/green"), &["-H", "X-Pwnfox-Color: Green"]);
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("X-Pwnfox-Color: Green"), "strip=false should preserve header: {body}");
+    let green = env.ok(&["history", "list", "--filter", "tag:pwnfox:green"]);
+    assert_eq!(green["count"], 1, "{green}");
+}

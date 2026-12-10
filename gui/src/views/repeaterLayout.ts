@@ -162,9 +162,33 @@ export function distinctGroups<T extends { group?: string }>(tabs: T[], emptyGro
   return out;
 }
 
+export const GROUP_PALETTE = [
+  { id: "purple", css: "oklch(0.65 0.20 290)", bg: "color-mix(in srgb, oklch(0.65 0.20 290) 24%, transparent)" },
+  { id: "pink",   css: "oklch(0.68 0.22 350)", bg: "color-mix(in srgb, oklch(0.68 0.22 350) 24%, transparent)" },
+  { id: "red",    css: "oklch(0.65 0.22 25)",  bg: "color-mix(in srgb, oklch(0.65 0.22 25) 24%, transparent)" },
+  { id: "teal",   css: "oklch(0.70 0.16 185)", bg: "color-mix(in srgb, oklch(0.70 0.16 185) 24%, transparent)" },
+  { id: "amber",  css: "oklch(0.76 0.18 75)",  bg: "color-mix(in srgb, oklch(0.76 0.18 75) 24%, transparent)" },
+  { id: "blue",   css: "oklch(0.68 0.18 245)", bg: "color-mix(in srgb, oklch(0.68 0.18 245) 24%, transparent)" },
+  { id: "cyan",   css: "oklch(0.72 0.15 210)", bg: "color-mix(in srgb, oklch(0.72 0.15 210) 24%, transparent)" },
+];
+
+export function groupColorPalette(groupName: string, explicitColor?: string): { css: string; bg: string } {
+  if (explicitColor) {
+    const css = tabColorCss(explicitColor) || explicitColor;
+    return { css, bg: `color-mix(in srgb, ${css} 24%, transparent)` };
+  }
+  let hash = 0;
+  for (let i = 0; i < groupName.length; i++) {
+    hash = (hash << 5) - hash + groupName.charCodeAt(i);
+    hash |= 0;
+  }
+  const idx = Math.abs(hash) % GROUP_PALETTE.length;
+  return GROUP_PALETTE[idx];
+}
+
 export type StripEntry<T> =
-  | { kind: "group"; name: string; colorCss: string; keys: number[]; collapsed: boolean }
-  | { kind: "tab"; tab: T; inGroup: boolean };
+  | { kind: "group"; name: string; colorCss: string; bgCss: string; keys: number[]; collapsed: boolean }
+  | { kind: "tab"; tab: T; inGroup: boolean; groupName?: string; groupColorCss?: string; groupBgCss?: string };
 
 /**
  * Organizes tabs so named groups appear together at their first tab's position under a
@@ -188,17 +212,28 @@ export function buildTabStrip<T extends { key: number; group?: string; color?: s
     emittedGroups.add(g);
     const members = tabs.filter((x) => x.group?.trim() === g);
     const collapsed = Boolean(collapsedGroups[g]);
-    const colorCss = members.map((m) => tabColorCss(m.color)).find(Boolean) || "";
+    const explicit = members.map((m) => m.color).find(Boolean);
+    const pal = groupColorPalette(g, explicit);
+    const colorCss = pal.css;
+    const bgCss = pal.bg;
     out.push({
       kind: "group",
       name: g,
       colorCss,
+      bgCss,
       keys: members.map((m) => m.key),
       collapsed,
     });
     if (!collapsed) {
       for (const m of members) {
-        out.push({ kind: "tab", tab: m, inGroup: true });
+        out.push({
+          kind: "tab",
+          tab: m,
+          inGroup: true,
+          groupName: g,
+          groupColorCss: colorCss,
+          groupBgCss: bgCss,
+        });
       }
     }
   }
@@ -207,10 +242,12 @@ export function buildTabStrip<T extends { key: number; group?: string; color?: s
     const g = rawName.trim();
     if (!g || emittedGroups.has(g)) continue;
     emittedGroups.add(g);
+    const pal = groupColorPalette(g);
     out.push({
       kind: "group",
       name: g,
-      colorCss: "",
+      colorCss: pal.css,
+      bgCss: pal.bg,
       keys: [],
       collapsed: Boolean(collapsedGroups[g]),
     });

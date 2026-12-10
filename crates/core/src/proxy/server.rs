@@ -46,8 +46,8 @@ use crate::http::{parse_response_head, Client, RawRequest, SendOptions, Target, 
 use crate::provenance::Edit;
 use crate::proxy::ca::CertAuthority;
 use crate::proxy::config::{
-    filter_matches, CompiledIntercept, CompiledScope, InterceptSettings, Rule, Scope, TimeoutAction, INTERCEPT_KEY,
-    RULES_KEY, SCOPE_KEY,
+    filter_matches, pwnfox_color, pwnfox_tag, CompiledIntercept, CompiledScope, InterceptSettings, PwnFoxSettings,
+    Rule, Scope, TimeoutAction, INTERCEPT_KEY, PWNFOX_HEADER, PWNFOX_KEY, RULES_KEY, SCOPE_KEY,
 };
 use crate::proxy::h2 as h2p;
 use crate::rules::{Engine, RuleSet, Stopped};
@@ -134,6 +134,7 @@ struct Live {
     /// the rules, so a rule switched off and on is noted afresh.
     rule_failures: crate::rules::FailureLog,
     intercept: CompiledIntercept,
+    pwnfox: PwnFoxSettings,
 }
 
 struct Ctx {
@@ -552,6 +553,7 @@ async fn reload(ctx: &Arc<Ctx>) {
         let scope: Scope = store.setting(SCOPE_KEY)?;
         let mut rules: Vec<Rule> = store.setting(RULES_KEY)?;
         let intercept: InterceptSettings = store.setting(INTERCEPT_KEY)?;
+        let pwnfox: PwnFoxSettings = store.setting(PWNFOX_KEY)?;
         // Live access-control testing skips the paths saved now.
         // A bad value keeps the previous skip paths; the other settings still reload.
         if let Some(authz) = &c.authz {
@@ -584,6 +586,7 @@ async fn reload(ctx: &Arc<Ctx>) {
             rules: RuleSet::compile_with(&rules, environment.as_ref())?,
             rule_failures: crate::rules::FailureLog::of(&store),
             intercept: intercept.compile()?,
+            pwnfox,
         }))
     })
     .await;
@@ -1020,6 +1023,8 @@ struct Upgrade {
     url: String,
     /// The upgrade request as sent, which the intercept's filter is asked about.
     handshake: (Target, Vec<u8>),
+    /// PwnFox container color from the upgrade request, if enabled.
+    pwnfox_color: Option<String>,
 }
 
 /// An event stream on its way to the client.
@@ -1280,14 +1285,21 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
     let path = req_head.target.split('?').next().unwrap_or("/").to_string();
 
     let live = live(ctx);
+    let pwnfox = live.pwnfox.enabled.then(|| pwnfox_color(&req_head.headers)).flatten();
+    let pwnfox_tag = pwnfox.map(pwnfox_tag);
     // Outside the recording scope the row keeps the request line only (unless out-of-scope
     // traffic is recorded too): every request that goes out leaves a row.
     let omit = (!live.scope.allows(&target.host) && !live.scope.record_out_of_scope).then_some(OUT_OF_SCOPE);
-    let row =
-        |target: &Target, request: &[u8], response: Option<&[u8]>, ms: Option<i64>, error: Option<&str>| match omit {
+    let row = |target: &Target, request: &[u8], response: Option<&[u8]>, ms: Option<i64>, error: Option<&str>| {
+        let mut c = match omit {
             Some(reason) => crate::sent::content_omitted("proxy", target, request, response, ms, error, reason),
             None => Capture::new("proxy", target, request, response, ms, error),
         };
+        if let Some(tag) = &pwnfox_tag {
+            c.tags.push(tag.clone());
+        }
+        c
+    };
     // Intercept, rules, and the auth session apply only to requests that can go out: in the
     // proxy scope and allowed by the engagement. A request the guard will refuse anyway is
     // never held for a decision.
@@ -1308,6 +1320,14 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
         send_capture(ctx, row(target, &unsent, None, None, Some(msg)), None).await;
         return Ok(Reply::Error(error_response(502, "invalid_input", msg), false));
     }
+    // Strip X-Pwnfox-Color after reading its color and checking secrets, before rules, auth,
+    // intercept, and forwarding so it never leaks to targets or creates noisy rule-edit rows.
+    if live.pwnfox.enabled
+        && live.pwnfox.strip_header
+        && req_head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(PWNFOX_HEADER))
+    {
+        request = RawRequest::from_bytes(request).remove_header(PWNFOX_HEADER).into_bytes();
+    }
     if in_scope {
         let ruled = live.rules.request_to(Engine::Proxy, target, request);
         live.rule_failures.note(Engine::Proxy, &ruled.failed);
@@ -1325,6 +1345,7 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
                 original_request,
                 &url,
                 &path,
+                pwnfox,
             )
             .await;
         }
@@ -1350,9 +1371,15 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
             prepared = Some(p);
         }
         // The filter sees the request as it would go out, after rules and the session.
-        let exchange = || Cow::Owned(Capture::new("proxy", target, &request, None, None, None));
+        let exchange = || {
+            let mut c = Capture::new("proxy", target, &request, None, None, None);
+            if let Some(tag) = &pwnfox_tag {
+                c.tags.push(tag.clone());
+            }
+            Cow::Owned(c)
+        };
         if live.intercept.matches(false, &method, &target.host, &path, exchange) {
-            match hold(ctx, &live.intercept, "request", &method, &url, None, request.clone()).await? {
+            match hold(ctx, &live.intercept, "request", &method, &url, None, request.clone(), pwnfox).await? {
                 Some(released) => {
                     let edited = released.edit.is_some();
                     request = released.message;
@@ -1370,8 +1397,10 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
                         let original = original_request.clone().or_else(|| scripted.original.clone());
                         if let Some(stopped) = &scripted.stopped {
                             let sent = &scripted.bytes;
-                            return stopped_reply(ctx, &live, target, &row, stopped, sent, by, original, &url, &path)
-                                .await;
+                            return stopped_reply(
+                                ctx, &live, target, &row, stopped, sent, by, original, &url, &path, pwnfox,
+                            )
+                            .await;
                         }
                         if let Some(host) = scripted.agent_host(ctx.client.options(), target) {
                             let msg = format!("out of scope: {}", scripted.host_refusal(&host));
@@ -1479,8 +1508,18 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
         // In flight until its connection's opening is queued.
         let flight = Some(flight);
         let handshake = (target.clone(), sent);
-        let upgrade =
-            Upgrade { response, conn, capture, flight, in_scope, host: target.host.clone(), path, url, handshake };
+        let upgrade = Upgrade {
+            response,
+            conn,
+            capture,
+            flight,
+            in_scope,
+            host: target.host.clone(),
+            path,
+            url,
+            handshake,
+            pwnfox_color: pwnfox.map(str::to_string),
+        };
         return Ok(Reply::Upgrade(Box::new(upgrade)));
     }
     if let Some(body) = body {
@@ -1554,7 +1593,13 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
         && live.intercept.matches(true, &method, &target.host, &path, || {
             match capture.as_ref().filter(|_| !ruled.changed()) {
                 Some(c) => Cow::Borrowed(c),
-                None => Cow::Owned(Capture::new("proxy", target, &sent, Some(&ruled.bytes), Some(duration), None)),
+                None => {
+                    let mut c = Capture::new("proxy", target, &sent, Some(&ruled.bytes), Some(duration), None);
+                    if let Some(tag) = &pwnfox_tag {
+                        c.tags.push(tag.clone());
+                    }
+                    Cow::Owned(c)
+                }
             }
         });
     if let Some(mut c) = capture {
@@ -1575,7 +1620,7 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
 
     let mut response = ruled.bytes;
     if held {
-        match hold(ctx, &live.intercept, "response", &method, &url, status, response.clone()).await? {
+        match hold(ctx, &live.intercept, "response", &method, &url, status, response.clone(), pwnfox).await? {
             // The exchange is recorded as received; the intercept row says who edited the response.
             Some(released) => response = released.message,
             None => return Ok(Reply::Error(error_response(502, "dropped", "response dropped by brainproxy"), true)),
@@ -1592,7 +1637,7 @@ async fn relay_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>(
     from_client: Vec<u8>,
     upgrade: Upgrade,
 ) -> Result<()> {
-    let Upgrade { response, conn, capture, flight, in_scope, host, path, url, handshake } = upgrade;
+    let Upgrade { response, conn, capture, flight, in_scope, host, path, url, handshake, pwnfox_color } = upgrade;
     let Some(mut conn) = conn else {
         if let Some(c) = capture {
             send_capture(ctx, c, None).await;
@@ -1636,6 +1681,7 @@ async fn relay_upgrade<S: AsyncRead + AsyncWrite + Unpin + Send>(
         path,
         url,
         handshake,
+        pwnfox_color,
         filtered: Mutex::new(None),
         unrecorded: AtomicU64::new(0),
     };
@@ -1674,6 +1720,7 @@ struct WsHooks {
     url: String,
     /// The upgrade request as sent: the intercept's filter matches messages by it.
     handshake: (Target, Vec<u8>),
+    pwnfox_color: Option<String>,
     /// The filter last asked about the handshake and its answer, until the settings change.
     filtered: Mutex<Option<(Arc<Matcher>, bool)>>,
 }
@@ -1683,7 +1730,13 @@ impl WsHooks {
     /// filter rather than for every message.
     fn handshake_matches(&self, m: &Arc<Matcher>) -> bool {
         let (target, request) = &self.handshake;
-        let ask = || filter_matches(m, &Capture::new("proxy", target, request, None, None, None));
+        let ask = || {
+            let mut c = Capture::new("proxy", target, request, None, None, None);
+            if let Some(color) = &self.pwnfox_color {
+                c.tags.push(pwnfox_tag(color));
+            }
+            filter_matches(m, &c)
+        };
         // A query on `time` may answer differently from one message to the next.
         if !m.is_steady() {
             return ask();
@@ -1742,6 +1795,7 @@ impl Hooks for WsHooks {
             &self.url,
             None,
             message.payload.clone(),
+            self.pwnfox_color.as_deref(),
         )
         .await;
         match held.map(|r| r.map(|r| r.message)) {
@@ -1885,6 +1939,7 @@ async fn stopped_reply(
     original_request: Option<Vec<u8>>,
     url: &str,
     path: &str,
+    pwnfox: Option<&str>,
 ) -> Result<Reply> {
     let Some(answer) = stopped.answer() else {
         let msg = stopped.message();
@@ -1901,13 +1956,17 @@ async fn stopped_reply(
     }
     let method = RawRequest::from_bytes(sent.to_vec()).head().map(|h| h.method).unwrap_or_default();
     let held = live.intercept.matches(true, &method, &target.host, path, || {
-        Cow::Owned(Capture::new("proxy", target, sent, Some(&answered.bytes), Some(0), None))
+        let mut ex = Capture::new("proxy", target, sent, Some(&answered.bytes), Some(0), None);
+        if let Some(color) = pwnfox {
+            ex.tags.push(pwnfox_tag(color));
+        }
+        Cow::Owned(ex)
     });
     send_capture(ctx, c, None).await;
     let mut response = answered.bytes;
     if held {
         let status = parse_response_head(&response).ok().map(|h| h.status);
-        match hold(ctx, &live.intercept, "response", &method, url, status, response.clone()).await? {
+        match hold(ctx, &live.intercept, "response", &method, url, status, response.clone(), pwnfox).await? {
             Some(released) => response = released.message,
             None => return Ok(Reply::Error(error_response(502, "dropped", "response dropped by brainproxy"), true)),
         }
@@ -1945,6 +2004,7 @@ struct Released {
 
 /// Holds a message in the intercept queue until it is forwarded (possibly
 /// edited), dropped, or times out. Returns `None` when it should be dropped.
+#[allow(clippy::too_many_arguments)]
 async fn hold(
     ctx: &Arc<Ctx>,
     intercept: &CompiledIntercept,
@@ -1953,11 +2013,18 @@ async fn hold(
     url: &str,
     status: Option<u16>,
     message: Vec<u8>,
+    pwnfox_color: Option<&str>,
 ) -> Result<Option<Released>> {
     let id = {
-        let (c, method, url, msg) = (ctx.clone(), method.to_string(), url.to_string(), message.clone());
+        let (c, method, url, msg, color) = (
+            ctx.clone(),
+            method.to_string(),
+            url.to_string(),
+            message.clone(),
+            pwnfox_color.map(str::to_string),
+        );
         tokio::task::spawn_blocking(move || {
-            c.control.lock().unwrap().intercept_create(direction, &method, &url, status, &msg)
+            c.control.lock().unwrap().intercept_create(direction, &method, &url, status, &msg, color.as_deref())
         })
         .await
         .map_err(|e| Error::Protocol(e.to_string()))??

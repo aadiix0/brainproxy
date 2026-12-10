@@ -12,8 +12,8 @@ use brainproxy_core::http::{RawRequest, SendOptions, Target};
 use brainproxy_core::jobs::{is_finished, JobControl};
 use brainproxy_core::proxy::config::breaks_head;
 use brainproxy_core::proxy::config::{
-    InterceptSettings, LiveAuthz, Rule, RuleLocation, Scope, TimeoutAction, AUTHZ_KEY, INTERCEPT_KEY, RULES_KEY,
-    RULE_IDS, SCOPE_KEY,
+    InterceptSettings, LiveAuthz, PwnFoxSettings, Rule, RuleLocation, Scope, TimeoutAction, AUTHZ_KEY, INTERCEPT_KEY,
+    PWNFOX_KEY, RULES_KEY, RULE_IDS, SCOPE_KEY,
 };
 use brainproxy_core::proxy::{CertAuthority, ProxyOptions, ProxyState, STATE_KEY};
 use brainproxy_core::rule_presets;
@@ -150,6 +150,26 @@ pub enum ProxyCmd {
     /// and a redirect. Saved in the project file; `proxy start` doesn't read it.
     #[command(subcommand)]
     Setup(SetupCmd),
+    /// PwnFox browser container highlighting (`X-Pwnfox-Color`): color-code Traffic and Intercept
+    /// rows and optionally strip the header before forwarding. Applies immediately to a running
+    /// proxy.
+    #[command(subcommand)]
+    Pwnfox(PwnfoxCmd),
+}
+
+#[derive(Subcommand)]
+pub enum PwnfoxCmd {
+    /// Show the saved PwnFox settings.
+    Show,
+    /// Save PwnFox settings; applies immediately to a running proxy.
+    Set {
+        /// Enable or disable PwnFox container highlighting (`true` or `false`).
+        #[arg(long)]
+        enabled: Option<bool>,
+        /// Strip `X-Pwnfox-Color` before forwarding requests upstream (`true` or `false`).
+        #[arg(long)]
+        strip_header: Option<bool>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -268,6 +288,32 @@ fn setup(project: &Path, cmd: SetupCmd, out: &Out) -> Result<(), Error> {
         }
     };
     out.ok(saved.json(), || saved.text());
+    Ok(())
+}
+
+fn pwnfox(project: &Path, cmd: PwnfoxCmd, out: &Out) -> Result<(), Error> {
+    let store = Store::open(project)?;
+    let saved = match cmd {
+        PwnfoxCmd::Show => store.setting::<PwnFoxSettings>(PWNFOX_KEY)?,
+        PwnfoxCmd::Set { enabled, strip_header } => {
+            let mut settings: PwnFoxSettings = store.setting(PWNFOX_KEY)?;
+            if let Some(v) = enabled {
+                settings.enabled = v;
+            }
+            if let Some(v) = strip_header {
+                settings.strip_header = v;
+            }
+            store.set_setting(PWNFOX_KEY, &settings)?;
+            settings
+        }
+    };
+    out.ok(json!(saved), || {
+        format!(
+            "pwnfox: {}, strip X-Pwnfox-Color: {}",
+            if saved.enabled { "enabled" } else { "disabled" },
+            if saved.strip_header { "yes" } else { "no" }
+        )
+    });
     Ok(())
 }
 
@@ -1299,6 +1345,7 @@ pub fn proxy(project: &Path, home: &Path, cmd: ProxyCmd, out: &Out) -> Result<()
         }
         ProxyCmd::Restart(args) => restart(project, home, args, out),
         ProxyCmd::Setup(cmd) => setup(project, cmd, out),
+        ProxyCmd::Pwnfox(cmd) => pwnfox(project, cmd, out),
         ProxyCmd::Stop { forget: true, .. } => {
             let store = Store::open(project)?;
             let pid = forget(&store)?.ok_or_else(|| Error::NotFound("no proxy recorded for this project".into()))?;
@@ -1332,6 +1379,7 @@ pub fn proxy(project: &Path, home: &Path, cmd: ProxyCmd, out: &Out) -> Result<()
             let captures = store.list(&HistoryFilter { source: Some("proxy".into()), ..Default::default() })?.len();
             let pending = store.intercept_list(Some("pending"), u32::MAX)?.len();
             let intercept: InterceptSettings = store.setting(INTERCEPT_KEY)?;
+            let pwnfox: PwnFoxSettings = store.setting(PWNFOX_KEY)?;
             let rules: Vec<Rule> = store.setting(RULES_KEY)?;
             let scope: Scope = store.setting(SCOPE_KEY)?;
             // A log that doesn't parse is reported, not allowed to hide the rest.
@@ -1359,6 +1407,7 @@ pub fn proxy(project: &Path, home: &Path, cmd: ProxyCmd, out: &Out) -> Result<()
                 "proxy_captures": captures,
                 "pending_intercepts": pending,
                 "intercept_enabled": intercept.enabled,
+                "pwnfox": pwnfox,
                 "rules_enabled": rules.iter().filter(|r| r.enabled && !breaks_head(r)).count(),
                 // Saved before line breaks in a head replacement were refused, or they can't be
                 // applied now (a script that changed, a secret variable with no value): left out.
