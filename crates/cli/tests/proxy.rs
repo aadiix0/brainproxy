@@ -2484,7 +2484,7 @@ fn proxy_pwnfox_highlights_and_strips_header() {
     let (code, body) = curl(&proxy, &env.ca(), &format!("{url}/off"), &["-H", "X-Pwnfox-Color: Blue"]);
     assert_eq!(code, 200, "{body}");
     assert!(body.contains("X-Pwnfox-Color: Blue"), "disabled should leave header alone: {body}");
-    let tags = env.ok(&["query", "SELECT tags FROM history ORDER BY id DESC LIMIT 1"])["rows"][0][0].clone();
+    let tags = wait_rows(&env, 1, "SELECT tags FROM history ORDER BY id DESC LIMIT 1")[0][0].clone();
     assert_eq!(tags, "[]");
 
     // Enable PwnFox with stripping on (live reload, no restart): tags history and strips header.
@@ -2496,6 +2496,7 @@ fn proxy_pwnfox_highlights_and_strips_header() {
     let (code, body) = curl(&proxy, &env.ca(), &format!("{url}/blue"), &["-H", "X-Pwnfox-Color: Blue"]);
     assert_eq!(code, 200, "{body}");
     assert!(!body.to_ascii_lowercase().contains("x-pwnfox-color"), "header should be stripped: {body}");
+    wait_rows(&env, 2, "SELECT id FROM history");
     let listed = env.ok(&["history", "list", "--filter", "tag:pwnfox:blue"]);
     assert_eq!(listed["count"], 1, "{listed}");
 
@@ -2524,6 +2525,7 @@ fn proxy_pwnfox_highlights_and_strips_header() {
     let (code, body) = curl(&proxy, &env.ca(), &format!("{url}/green"), &["-H", "X-Pwnfox-Color: Green"]);
     assert_eq!(code, 200, "{body}");
     assert!(body.contains("X-Pwnfox-Color: Green"), "strip=false should preserve header: {body}");
+    wait_rows(&env, 4, "SELECT id FROM history");
     let green = env.ok(&["history", "list", "--filter", "tag:pwnfox:green"]);
     assert_eq!(green["count"], 1, "{green}");
 }

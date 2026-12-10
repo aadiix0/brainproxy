@@ -43,7 +43,7 @@ import {
   type SessionResponseResult,
   type TableFilterState,
   type TokenMode,
-} from "./authAnalyzer";
+} from "./authAnalyzer.ts";
 import {
   AutoSyncModal,
   ColumnSettingsModal,

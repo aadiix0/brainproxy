@@ -2498,7 +2498,7 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "ALTER TABLE intercepts DROP COLUMN color;
-             INSERT INTO intercepts (kind, method, url, request) VALUES ('request', 'GET', 'http://a.test/', x'');
+             INSERT INTO intercepts (direction, method, url, original) VALUES ('request', 'GET', 'http://a.test/', x'');
              PRAGMA user_version = 25;",
         )
         .unwrap();

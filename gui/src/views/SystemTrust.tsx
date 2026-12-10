@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { run } from "../api";
 import { useApp } from "../store";
 import { useDialogFocus } from "../ui/dialogFocus";
-import { changedSince, currentTrustOs, failed, installed, thumbprint, trustPlan, type InstallResult, type TrustOutcome } from "./systemTrust";
+import { changedSince, currentTrustOs, failed, installed, thumbprint, trustPlan, type InstallResult, type TrustOutcome } from "./systemTrust.ts";
 
 export function SystemTrustDialog({ certPath, pem, sha256, close }: { certPath: string; pem: string; sha256: string; close: () => void }) {
   const app = useApp();

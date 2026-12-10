@@ -18,7 +18,7 @@ import {
   type MatchAndReplaceRule,
   type TableFilterState,
   type TokenConfig,
-} from "./authAnalyzer";
+} from "./authAnalyzer.ts";
 
 function downloadFile(filename: string, content: string, mime: string) {
   const blob = new Blob([content], { type: mime });
