@@ -38,7 +38,6 @@ import { onCloseRequested } from "./quit";
 import { usePoll } from "./ui/usePoll";
 import { leaveProject, leaver } from "./views/leave";
 import { EngageHost, useEngage } from "./ui/Engage";
-import { version } from "../package.json";
 
 /** Mod is ⌘ here, Ctrl on Linux and Windows. */
 const MAC = isMac();
@@ -202,6 +201,7 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      inProject(["proxy", "pwnfox", "set", "--enabled=true"]).catch(() => {});
       if (!autoProxy()) return;
       const s = (await inProject(["proxy", "status"]).catch(() => null)) as ProxyStatus | null;
       if (cancelled || !s || s.running) return;
@@ -508,9 +508,6 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
               <Icon name={collapsed ? "expand" : "collapse"} />
               <span className="nav-label">Collapse</span>
             </button>
-            <div className="nav-version" title={`brainproxy ${version}`}>
-              v{version}
-            </div>
           </div>
         </aside>
       <main className="view">

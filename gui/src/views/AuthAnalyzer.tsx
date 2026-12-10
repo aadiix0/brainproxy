@@ -31,6 +31,8 @@ import {
   normalizeFilters,
   normalizeSession,
   parseFromToDisplay,
+  PWNFOX_COLORS,
+  SESSION_PALETTE,
   sessionScopeMatches,
   type AnalyzerSettings,
   type AnalyzerState,
@@ -49,6 +51,7 @@ import {
   ColumnSettingsModal,
   DataExportModal,
   MatchAndReplaceModal,
+  NewSessionModal,
   SessionHelpModal,
   SettingsModal,
   TableFilterModal,
@@ -61,6 +64,7 @@ const STORE_FILTERS = "auth-analyzer-filters";
 const STORE_SETTINGS = "auth-analyzer-settings";
 const STORE_COLUMNS = "auth-analyzer-columns";
 const STORE_CONFIG_OPEN = "auth-analyzer-config-open";
+const STORE_TABLE_OPEN = "auth-analyzer-table-open";
 
 function loadJson<T>(key: string, fallback: T, normalize?: (raw: unknown) => T): T {
   try {
@@ -124,6 +128,21 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
       return true;
     }
   });
+  const [tableOpen, setTableOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORE_TABLE_OPEN) !== "false";
+    } catch {
+      return true;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORE_TABLE_OPEN, String(tableOpen));
+    } catch {
+      /* ignore */
+    }
+  }, [tableOpen]);
 
   useEffect(() => {
     try {
@@ -208,6 +227,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
     initialValue: string;
     resolve: (v: string | null) => void;
   } | null>(null);
+  const [newSessionModal, setNewSessionModal] = useState<{ initialName: string; initialColor: string } | null>(null);
 
   const headerReplaceRef = useRef<HTMLTextAreaElement>(null);
   const { menu, open: openMenu, close: closeMenu } = useMenu();
@@ -586,21 +606,9 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
       {
         label: "New Session…",
         action: () =>
-          setPromptModal({
-            title: "Create New Session",
-            label: "Session Name",
-            initialValue: `session_${sessions.length + 1}`,
-            onSubmit: (val) => {
-              const name = val.trim();
-              if (!name) return;
-              if (sessions.some((s) => s.name === name)) {
-                app.toast("Session name already exists.", "error");
-                return;
-              }
-              const ns = createEmptySession(name, sessions.length);
-              setSessions((prev) => [...prev, ns]);
-              setActiveSessionId(ns.id);
-            },
+          setNewSessionModal({
+            initialName: `session_${sessions.length + 1}`,
+            initialColor: SESSION_PALETTE[sessions.length % SESSION_PALETTE.length],
           }),
       },
       {
@@ -839,9 +847,76 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
           )}
           {pendingCount > 0 && <span className="aa-pending-badge">Pending Queue: {pendingCount}</span>}
           {activeFilterNotice && <span className="aa-filter-badge">{activeFilterNotice}</span>}
-          <span className="muted small" style={{ marginLeft: "auto" }}>
+          <span className="muted small">
             {rows.length} captured{filteredRows.length !== rows.length ? ` (${filteredRows.length} shown)` : ""}
           </span>
+        </div>
+
+        <div className="aa-right-ctrls">
+          <form
+            className="row"
+            style={{ gap: 4 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              setTableFilter((t) => ({ ...t, searchPattern: searchDraft }));
+            }}
+          >
+            <input
+              className="input search aa-topbar-search"
+              placeholder="Search pattern..."
+              value={searchDraft}
+              onChange={(e) => {
+                setSearchDraft(e.target.value);
+                if (e.target.value === "") setTableFilter((t) => ({ ...t, searchPattern: "" }));
+              }}
+            />
+            <button type="submit" className="btn small">Search</button>
+          </form>
+          <button
+            type="button"
+            className={`btn small ${activeFilterNotice ? "primary" : ""}`}
+            onClick={() => setShowTableFilters(true)}
+            title="Table Filters & Search Options"
+          >
+            ⏚ Filters
+          </button>
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => setShowColumnsModal(true)}
+            title="Show / Hide Columns"
+          >
+            ⚙ Columns
+          </button>
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => {
+              setRows([]);
+              setSelectedRowId(null);
+            }}
+            title="Clear Table"
+          >
+            Clear
+          </button>
+          <button
+            type="button"
+            className="btn small"
+            disabled={filteredRows.length === 0}
+            onClick={() => setShowExportModal(true)}
+            title="Export Table Data"
+          >
+            Export
+          </button>
+          <button
+            type="button"
+            className={`btn small aa-collapse-btn ${!tableOpen ? "on" : ""}`}
+            onClick={() => setTableOpen((v) => !v)}
+            title={tableOpen ? "Hide session endpoint results table & view request/response whole" : "Show session endpoint results table"}
+            aria-expanded={tableOpen}
+          >
+            {tableOpen ? "▾" : "▸"}
+          </button>
         </div>
       </div>
 
@@ -927,6 +1002,28 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
 
             {activeSession && isStopped && (
               <div className="aa-session-body">
+                <div className="row gap" style={{ alignItems: "center", marginBottom: 6 }}>
+                  <span className="label" style={{ minWidth: 90 }}>Session Color</span>
+                  <input
+                    type="color"
+                    value={activeSession.color}
+                    onChange={(e) => updateActiveSession((s) => ({ ...s, color: e.target.value }))}
+                    style={{ width: 28, height: 24, padding: 0, border: "1px solid var(--border)", background: "transparent", cursor: "pointer" }}
+                    title="Choose session color for PwnFox matching"
+                  />
+                  <span className="mono small" style={{ color: activeSession.color }}>{activeSession.color}</span>
+                  <div className="row gap" style={{ gap: 3, marginLeft: "auto", flexWrap: "wrap" }}>
+                    {PWNFOX_COLORS.map((c) => (
+                      <button
+                        key={c.value}
+                        type="button"
+                        style={{ width: 16, height: 16, borderRadius: "50%", background: c.value, border: activeSession.color === c.value ? "2px solid white" : "1px solid rgba(0,0,0,0.3)", cursor: "pointer" }}
+                        title={`${c.name} (${c.value})`}
+                        onClick={() => updateActiveSession((s) => ({ ...s, color: c.value }))}
+                      />
+                    ))}
+                  </div>
+                </div>
                 <div className="aa-session-field">
                   <span className="label">Header(s) to Replace</span>
                   <textarea
@@ -1421,210 +1518,300 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         </div>
       )}
 
-      {/* Vertical Split (Table on Top, Tabbed Request/Response & Diff Viewer on Bottom) */}
+      {/* Vertical Split / Full Viewer */}
       <div className="col fill" style={{ overflow: "hidden" }}>
-        <Split id="auth-analyzer-main" dir="col" initial={0.5}>
-          {/* Top Pane: Request Table & Table Controls */}
-          <div className="col fill">
-            <div className="aa-table-toolbar">
-              <form
-                className="row"
-                style={{ gap: 4 }}
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  setTableFilter((t) => ({ ...t, searchPattern: searchDraft }));
-                }}
-              >
-                <input
-                  className="input search"
-                  placeholder="Enter Search Pattern..."
-                  value={searchDraft}
-                  onChange={(e) => {
-                    setSearchDraft(e.target.value);
-                    if (e.target.value === "") setTableFilter((t) => ({ ...t, searchPattern: "" }));
-                  }}
-                />
-                <button type="submit" className="btn small">Search</button>
-              </form>
-              <button
-                type="button"
-                className={`btn small ${activeFilterNotice ? "primary" : ""}`}
-                onClick={() => setShowTableFilters(true)}
-                title="Table Filters & Search Options"
-              >
-                ⏚ Filters
-              </button>
-              <button
-                type="button"
-                className="btn small"
-                onClick={() => setShowColumnsModal(true)}
-                title="Show / Hide Columns"
-              >
-                ⚙ Columns
-              </button>
-              <div className="toolbar-end">
-                <button
-                  type="button"
-                  className="btn small"
-                  onClick={() => {
-                    setRows([]);
-                    setSelectedRowId(null);
-                  }}
-                >
-                  Clear Table
-                </button>
-                <button
-                  type="button"
-                  className="btn small"
-                  disabled={filteredRows.length === 0}
-                  onClick={() => setShowExportModal(true)}
-                >
-                  Export Table Data
-                </button>
+        {tableOpen ? (
+          <Split id="auth-analyzer-main" dir="col" initial={0.5}>
+            {/* Top Pane: Request Table */}
+            <div className="col fill">
+              <div className="aa-table-wrap">
+                <table className="aa-table">
+                  <thead>
+                    <tr>
+                      {columns.id && <th>ID</th>}
+                      {columns.method && <th>Method</th>}
+                      {columns.host && <th>Host</th>}
+                      {columns.path && <th>Path</th>}
+                      {columns.origCode && <th className="right">Code</th>}
+                      {columns.sessionCode &&
+                        sessions.map((s) => (
+                          <th key={`hc-${s.id}`} className="right" style={{ color: s.color }}>
+                            {s.name} Code
+                          </th>
+                        ))}
+                      {columns.origLength && <th className="right">Length</th>}
+                      {columns.sessionLength &&
+                        sessions.map((s) => (
+                          <th key={`hl-${s.id}`} className="right" style={{ color: s.color }}>
+                            {s.name} Length
+                          </th>
+                        ))}
+                      {columns.sessionDiff &&
+                        sessions.map((s) => (
+                          <th key={`hd-${s.id}`} className="right" style={{ color: s.color }}>
+                            {s.name} Diff
+                          </th>
+                        ))}
+                      {columns.sessionStatus &&
+                        sessions.map((s) => (
+                          <th key={`hs-${s.id}`} className="center" style={{ color: s.color }}>
+                            {s.name} Status
+                          </th>
+                        ))}
+                      {columns.comment && <th>Comment</th>}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredRows.map((row) => {
+                      const sel = row.id === selectedRowId;
+                      return (
+                        <tr
+                          key={row.id}
+                          className={`${sel ? "selected" : ""} ${row.marked ? "aa-marked" : ""}`}
+                          onClick={() => setSelectedRowId(row.id)}
+                          onContextMenu={(e) => openRowMenu(e, row)}
+                        >
+                          {columns.id && (
+                            <td className="mono">
+                              {row.marked ? "★ " : ""}
+                              {row.id}
+                            </td>
+                          )}
+                          {columns.method && (
+                            <td>
+                              <span className="method">{row.method}</span>
+                            </td>
+                          )}
+                          {columns.host && (
+                            <td className="ellipsis" style={{ maxWidth: 160 }} title={row.host}>
+                              {row.host}
+                            </td>
+                          )}
+                          {columns.path && (
+                            <td className="ellipsis mono" style={{ maxWidth: 340 }} title={row.url}>
+                              {row.path}
+                            </td>
+                          )}
+                          {columns.origCode && (
+                            <td className={`right ${statusClass(row.originalStatus)}`}>
+                              {row.originalStatus ?? "—"}
+                            </td>
+                          )}
+                          {columns.sessionCode &&
+                            sessions.map((s) => {
+                              const r = row.responses[s.id];
+                              return (
+                                <td key={`rc-${s.id}`} className={`right ${statusClass(r?.status ?? null)}`}>
+                                  {r?.status ?? "—"}
+                                </td>
+                              );
+                            })}
+                          {columns.origLength && (
+                            <td className="right muted">{row.originalLength ?? "—"}</td>
+                          )}
+                          {columns.sessionLength &&
+                            sessions.map((s) => {
+                              const r = row.responses[s.id];
+                              return (
+                                <td key={`rl-${s.id}`} className="right muted">
+                                  {r?.length ?? "—"}
+                                </td>
+                              );
+                            })}
+                          {columns.sessionDiff &&
+                            sessions.map((s) => {
+                              const r = row.responses[s.id];
+                              const d =
+                                row.originalLength != null && r?.length != null
+                                  ? row.originalLength - r.length
+                                  : null;
+                              return (
+                                <td key={`rd-${s.id}`} className="right muted">
+                                  {d ?? "—"}
+                                </td>
+                              );
+                            })}
+                          {columns.sessionStatus &&
+                            sessions.map((s) => {
+                              const r = row.responses[s.id];
+                              const st = r?.bypassStatus ?? "NA";
+                              return (
+                                <td key={`rs-${s.id}`} className="center" title={r?.infoText || r?.error}>
+                                  <span className={bypassBadgeClass(st)}>{st === "NA" ? "N/A" : st}</span>
+                                </td>
+                              );
+                            })}
+                          {columns.comment && (
+                            <td className="ellipsis note" style={{ maxWidth: 160 }} title={row.comment}>
+                              {row.comment}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                    {filteredRows.length === 0 && (
+                      <tr>
+                        <td colSpan={32} className="muted center" style={{ padding: 36 }}>
+                          {isStopped
+                            ? 'Click "Analyzer Stopped" to start analyzing requests across your configured sessions.'
+                            : "Analyzer listening. Browse through the proxy (or Replay requests if Only Proxy Traffic is unchecked)."}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
 
-            <div className="aa-table-wrap">
-              <table className="aa-table">
-                <thead>
-                  <tr>
-                    {columns.id && <th>ID</th>}
-                    {columns.method && <th>Method</th>}
-                    {columns.host && <th>Host</th>}
-                    {columns.path && <th>Path</th>}
-                    {columns.origCode && <th className="right">Code</th>}
-                    {columns.sessionCode &&
-                      sessions.map((s) => (
-                        <th key={`hc-${s.id}`} className="right" style={{ color: s.color }}>
-                          {s.name} Code
-                        </th>
-                      ))}
-                    {columns.origLength && <th className="right">Length</th>}
-                    {columns.sessionLength &&
-                      sessions.map((s) => (
-                        <th key={`hl-${s.id}`} className="right" style={{ color: s.color }}>
-                          {s.name} Length
-                        </th>
-                      ))}
-                    {columns.sessionDiff &&
-                      sessions.map((s) => (
-                        <th key={`hd-${s.id}`} className="right" style={{ color: s.color }}>
-                          {s.name} Diff
-                        </th>
-                      ))}
-                    {columns.sessionStatus &&
-                      sessions.map((s) => (
-                        <th key={`hs-${s.id}`} className="center" style={{ color: s.color }}>
-                          {s.name} Status
-                        </th>
-                      ))}
-                    {columns.comment && <th>Comment</th>}
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredRows.map((row) => {
-                    const sel = row.id === selectedRowId;
-                    return (
-                      <tr
-                        key={row.id}
-                        className={`${sel ? "selected" : ""} ${row.marked ? "aa-marked" : ""}`}
-                        onClick={() => setSelectedRowId(row.id)}
-                        onContextMenu={(e) => openRowMenu(e, row)}
-                      >
-                        {columns.id && (
-                          <td className="mono">
-                            {row.marked ? "★ " : ""}
-                            {row.id}
-                          </td>
-                        )}
-                        {columns.method && (
-                          <td>
-                            <span className="method">{row.method}</span>
-                          </td>
-                        )}
-                        {columns.host && (
-                          <td className="ellipsis" style={{ maxWidth: 160 }} title={row.host}>
-                            {row.host}
-                          </td>
-                        )}
-                        {columns.path && (
-                          <td className="ellipsis mono" style={{ maxWidth: 340 }} title={row.url}>
-                            {row.path}
-                          </td>
-                        )}
-                        {columns.origCode && (
-                          <td className={`right ${statusClass(row.originalStatus)}`}>
-                            {row.originalStatus ?? "—"}
-                          </td>
-                        )}
-                        {columns.sessionCode &&
-                          sessions.map((s) => {
-                            const r = row.responses[s.id];
-                            return (
-                              <td key={`rc-${s.id}`} className={`right ${statusClass(r?.status ?? null)}`}>
-                                {r?.status ?? "—"}
-                              </td>
-                            );
-                          })}
-                        {columns.origLength && (
-                          <td className="right muted">{row.originalLength ?? "—"}</td>
-                        )}
-                        {columns.sessionLength &&
-                          sessions.map((s) => {
-                            const r = row.responses[s.id];
-                            return (
-                              <td key={`rl-${s.id}`} className="right muted">
-                                {r?.length ?? "—"}
-                              </td>
-                            );
-                          })}
-                        {columns.sessionDiff &&
-                          sessions.map((s) => {
-                            const r = row.responses[s.id];
-                            const d =
-                              row.originalLength != null && r?.length != null
-                                ? row.originalLength - r.length
-                                : null;
-                            return (
-                              <td key={`rd-${s.id}`} className="right muted">
-                                {d ?? "—"}
-                              </td>
-                            );
-                          })}
-                        {columns.sessionStatus &&
-                          sessions.map((s) => {
-                            const r = row.responses[s.id];
-                            const st = r?.bypassStatus ?? "NA";
-                            return (
-                              <td key={`rs-${s.id}`} className="center" title={r?.infoText || r?.error}>
-                                <span className={bypassBadgeClass(st)}>{st === "NA" ? "N/A" : st}</span>
-                              </td>
-                            );
-                          })}
-                        {columns.comment && (
-                          <td className="ellipsis note" style={{ maxWidth: 160 }} title={row.comment}>
-                            {row.comment}
-                          </td>
-                        )}
-                      </tr>
-                    );
-                  })}
-                  {filteredRows.length === 0 && (
-                    <tr>
-                      <td colSpan={32} className="muted center" style={{ padding: 36 }}>
-                        {isStopped
-                          ? 'Click "Analyzer Stopped" to start analyzing requests across your configured sessions.'
-                          : "Analyzer listening. Browse through the proxy (or Replay requests if Only Proxy Traffic is unchecked)."}
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
+            {/* Bottom Pane: Viewer */}
+            <div className="col fill aa-viewer-pane">
+              <div className="aa-viewer-bar">
+                <button
+                  type="button"
+                  className={`btn small ${compareView ? "primary" : ""}`}
+                  onClick={() => {
+                    const next = !compareView;
+                    setCompareView(next);
+                    if (!next) setExpandDiff(false);
+                  }}
+                >
+                  {compareView ? "Single View ▢" : "Compare View ⧉"}
+                </button>
+                <label className="check small">
+                  <input
+                    type="checkbox"
+                    disabled={!compareView}
+                    checked={syncTabs}
+                    onChange={(e) => setSyncTabs(e.target.checked)}
+                  />
+                  Sync Tabs
+                </label>
+                <label className="check small">
+                  <input
+                    type="checkbox"
+                    disabled={!compareView}
+                    checked={showDiff}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setShowDiff(checked);
+                      if (!checked) setExpandDiff(false);
+                    }}
+                  />
+                  Show Diff
+                </label>
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={!compareView || !showDiff}
+                  onClick={() => setExpandDiff((v) => !v)}
+                >
+                  {expandDiff ? "Collapse Diff View ▽" : "Expand Diff View ▷"}
+                </button>
 
-          {/* Bottom Pane: Tabbed Request/Response Viewer + Compare View + Diff View */}
-          <div className="col fill aa-viewer-pane">
+                {selectedRow && (
+                  <div className="toolbar-end">
+                    <span className="muted small mono ellipsis" style={{ maxWidth: 320 }}>
+                      #{selectedRow.id} {selectedRow.method} {selectedRow.path}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn small primary"
+                      onClick={() =>
+                        app.sendToRepeater({
+                          raw: selectedRow.rawRequest,
+                          target: originOf(selectedRow.url),
+                          title: `Auth #${selectedRow.id}`,
+                        })
+                      }
+                    >
+                      Send to Replay
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {selectedRow ? (
+                <div className="col fill" style={{ minHeight: 0 }}>
+                  {!(compareView && showDiff && expandDiff) && (
+                    <div className="col fill" style={{ minHeight: 0, flex: compareView && showDiff ? 1.3 : 1 }}>
+                      {compareView ? (
+                        <Split id="auth-analyzer-compare" dir="row" initial={0.5}>
+                          <MessageTabsPane
+                            row={selectedRow}
+                            sessions={sessions}
+                            activeSessionTab={pane1Session}
+                            activeSubTab={pane1Sub}
+                            onSelectSessionTab={setPane1Session}
+                            onSelectSubTab={(sub) => {
+                              setPane1Sub(sub);
+                              if (syncTabs) setPane2Sub(sub);
+                            }}
+                            onToast={app.toast}
+                            onSendToDecoder={app.sendToDecoder}
+                            onSendToComparer={app.sendToComparer}
+                          />
+                          <MessageTabsPane
+                            row={selectedRow}
+                            sessions={sessions}
+                            activeSessionTab={pane2Session}
+                            activeSubTab={pane2Sub}
+                            onSelectSessionTab={setPane2Session}
+                            onSelectSubTab={(sub) => {
+                              setPane2Sub(sub);
+                              if (syncTabs) setPane1Sub(sub);
+                            }}
+                            onToast={app.toast}
+                            onSendToDecoder={app.sendToDecoder}
+                            onSendToComparer={app.sendToComparer}
+                          />
+                        </Split>
+                      ) : (
+                        <MessageTabsPane
+                          row={selectedRow}
+                          sessions={sessions}
+                          activeSessionTab={pane1Session}
+                          activeSubTab={pane1Sub}
+                          onSelectSessionTab={setPane1Session}
+                          onSelectSubTab={setPane1Sub}
+                          onToast={app.toast}
+                          onSendToDecoder={app.sendToDecoder}
+                          onSendToComparer={app.sendToComparer}
+                        />
+                      )}
+                    </div>
+                  )}
+
+                  {compareView && showDiff && (
+                    <div className="aa-diff-panel">
+                      <div className="aa-diff-head">
+                        <strong>
+                          Diff: {pane1Label} ({pane1Sub === "request" ? "Request" : "Response"}) &rarr; {pane2Label} ({pane2Sub === "request" ? "Request" : "Response"})
+                        </strong>
+                        <span className="muted small">
+                          <span className="cmp-ins" style={{ padding: "0 4px" }}>+Inserts</span>{" "}
+                          <span className="cmp-del" style={{ padding: "0 4px" }}>-Deletes</span>
+                        </span>
+                      </div>
+                      <div className="aa-diff-body mono">
+                        {diffLines.map(([op, line], i) => (
+                          <div key={i} className={op === 1 ? "cmp-ins" : op === -1 ? "cmp-del" : undefined}>
+                            <span className="cmp-sign">{op === 1 ? "+" : op === -1 ? "-" : " "}</span>
+                            {line || " "}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="empty">
+                  Select any row above to inspect Original &amp; Session Requests/Responses or compare responses side-by-side.
+                </div>
+              )}
+            </div>
+          </Split>
+        ) : (
+          <div className="col fill aa-viewer-pane" style={{ height: "100%" }}>
             <div className="aa-viewer-bar">
               <button
                 type="button"
@@ -1769,7 +1956,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
               </div>
             )}
           </div>
-        </Split>
+        )}
       </div>
 
       {/* Context Menu */}
@@ -1850,6 +2037,25 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
       )}
 
       {showHelpModal && <SessionHelpModal onClose={() => setShowHelpModal(false)} />}
+
+      {newSessionModal && (
+        <NewSessionModal
+          initialName={newSessionModal.initialName}
+          initialColor={newSessionModal.initialColor}
+          onSubmit={(name, color) => {
+            const n = name.trim();
+            if (!n) return;
+            if (sessions.some((s) => s.name === n)) {
+              app.toast("Session name already exists.", "error");
+              return;
+            }
+            const ns = createEmptySession(n, sessions.length, color);
+            setSessions((prev) => [...prev, ns]);
+            setActiveSessionId(ns.id);
+          }}
+          onClose={() => setNewSessionModal(null)}
+        />
+      )}
 
       {promptModal && (
         <TextPromptModal

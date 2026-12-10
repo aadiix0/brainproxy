@@ -14,20 +14,29 @@ export async function openExternal(url: string) {
   }
 }
 
-/** The Assertive Infosec "A": letterform in the text colour, bar in the accent. */
+/** The "AH" monogram: letterform A in text colour, fused H in accent. */
 export function AssertiveMark({ size }: { size: number }) {
   return (
-    <svg width={size} height={size} viewBox="380 372 240 256" aria-label="Assertive Infosec" role="img">
+    <svg
+      width={Math.round(size * 1.25)}
+      height={size}
+      viewBox="312 372 320 256"
+      aria-label="AADIIHacks"
+      role="img"
+    >
       <path
-        d="M391.57,616.56l131.89-233.12h71.37v233.12h-40.65v-50.95h-81.44l-27.13,50.95h-54.03ZM495.89,523.49h58.29v-106.65l-58.29,106.65Z"
+        d="M320,616.56L442,383.44h64v233.12h-42v-50.95h-77.85l-26.65,50.95H320ZM408.19,523.49H464v-106.65l-55.81,106.65Z"
         fill="var(--text)"
       />
-      <path d="M554.17,616.56v-233.12h54.25v233.12h-54.25Z" fill="var(--accent)" />
+      <path
+        d="M464,383.44h42v95.56h76v-95.56h42v233.12h-42v-95.56h-76v95.56h-42V383.44Z"
+        fill="var(--accent)"
+      />
     </svg>
   );
 }
 
-/** The AssertiveInfosec logo, linking to the site. */
+/** The AADIIHacks logo, linking to the site. */
 function BrandLink({ className }: { className: string }) {
   return (
     <a
@@ -37,11 +46,11 @@ function BrandLink({ className }: { className: string }) {
         openExternal(SITE);
       }}
       className={className}
-      title="Assertive Infosec: makers of brainproxy"
+      title="AADIIHacks"
     >
       <AssertiveMark size={14} />
       <span className="madeby-word">
-        Assertive<span>Infosec</span>
+        AADII<span>Hacks</span>
       </span>
     </a>
   );
@@ -63,7 +72,7 @@ export function SideBrand({ collapsed }: { collapsed: boolean }) {
           openExternal(SITE);
         }}
         className="side-brand-mark"
-        title="Assertive Infosec: makers of brainproxy"
+        title="AADIIHacks"
       >
         <AssertiveMark size={18} />
       </a>

@@ -648,7 +648,6 @@ select {
   flex-direction: column;
   gap: 2px;
   padding-top: 10px;
-  border-top: 1px solid var(--border);
 }
 .nav-version {
   padding: 4px 10px 0;
@@ -893,8 +892,20 @@ select {
   background: var(--raised);
   color: var(--muted);
 }
+.pwnfox-blue, .tr.pwnfox-blue, .tag.pwnfox-blue { --pf: #3b82f6; }
+.pwnfox-turquoise, .tr.pwnfox-turquoise, .tag.pwnfox-turquoise,
+.pwnfox-cyan, .tr.pwnfox-cyan, .tag.pwnfox-cyan { --pf: #06b6d4; }
+.pwnfox-green, .tr.pwnfox-green, .tag.pwnfox-green { --pf: #22c55e; }
+.pwnfox-yellow, .tr.pwnfox-yellow, .tag.pwnfox-yellow { --pf: #eab308; }
+.pwnfox-orange, .tr.pwnfox-orange, .tag.pwnfox-orange { --pf: #f97316; }
+.pwnfox-red, .tr.pwnfox-red, .tag.pwnfox-red { --pf: #ef4444; }
+.pwnfox-pink, .tr.pwnfox-pink, .tag.pwnfox-pink { --pf: #ec4899; }
+.pwnfox-purple, .tr.pwnfox-purple, .tag.pwnfox-purple,
+.pwnfox-magenta, .tr.pwnfox-magenta, .tag.pwnfox-magenta { --pf: #a855f7; }
+.pwnfox-gray, .tr.pwnfox-gray, .tag.pwnfox-gray,
+.pwnfox-grey, .tr.pwnfox-grey, .tag.pwnfox-grey { --pf: #9ca3af; }
+
 .tr[class*="pwnfox-"] {
-  --pf: transparent;
   background: color-mix(in srgb, var(--pf) 16%, transparent);
   box-shadow: inset 3px 0 0 var(--pf);
 }
@@ -909,23 +920,10 @@ select {
   background: color-mix(in srgb, var(--pf) 26%, color-mix(in srgb, var(--accent) 26%, transparent));
 }
 .tag.pwnfox {
-  --pf: var(--muted);
-  background: color-mix(in srgb, var(--pf) 20%, transparent);
+  background: color-mix(in srgb, var(--pf, var(--muted)) 20%, transparent);
   color: var(--text);
-  border: 1px solid color-mix(in srgb, var(--pf) 45%, transparent);
+  border: 1px solid color-mix(in srgb, var(--pf, var(--muted)) 45%, transparent);
 }
-.pwnfox-blue { --pf: #3b82f6; }
-.pwnfox-turquoise,
-.pwnfox-cyan { --pf: #06b6d4; }
-.pwnfox-green { --pf: #22c55e; }
-.pwnfox-yellow { --pf: #eab308; }
-.pwnfox-orange { --pf: #f97316; }
-.pwnfox-red { --pf: #ef4444; }
-.pwnfox-pink { --pf: #ec4899; }
-.pwnfox-purple,
-.pwnfox-magenta { --pf: #a855f7; }
-.pwnfox-gray,
-.pwnfox-grey { --pf: #9ca3af; }
 .note {
   color: var(--low);
 }
@@ -4989,6 +4987,16 @@ button.chip {
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
   flex-wrap: wrap;
+}
+.aa-right-ctrls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+.aa-topbar-search {
+  width: 150px;
 }
 .aa-ctrl-group {
   display: inline-flex;

@@ -187,6 +187,17 @@ export const SESSION_PALETTE = [
   "#56b6c2",
 ];
 
+export const PWNFOX_COLORS = [
+  { name: "Red", value: "#e06c75" },
+  { name: "Orange", value: "#d19a66" },
+  { name: "Yellow", value: "#e5c07b" },
+  { name: "Green", value: "#98c379" },
+  { name: "Cyan", value: "#56b6c2" },
+  { name: "Blue", value: "#61afef" },
+  { name: "Purple", value: "#c678dd" },
+  { name: "Pink", value: "#ff79c6" },
+];
+
 export const DEFAULT_FILTERS: GlobalFilters = {
   onlyInScope: true,
   onlyProxy: true,
@@ -277,12 +288,12 @@ export function createEmptyToken(name = ""): TokenConfig {
   };
 }
 
-export function createEmptySession(name: string, idx = 0): AuthSession {
+export function createEmptySession(name: string, idx = 0, color?: string): AuthSession {
   return {
     id: `sess-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
     name,
     running: true,
-    color: SESSION_PALETTE[idx % SESSION_PALETTE.length],
+    color: color || SESSION_PALETTE[idx % SESSION_PALETTE.length],
     headersToReplace: "",
     removeHeaders: false,
     headersToRemove: "",

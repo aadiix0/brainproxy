@@ -155,6 +155,13 @@ function whereFor(n: Node): string {
 
 const COLUMNS: Column<HistoryItem>[] = [
   { key: "id", label: "#", width: 56, value: (r) => r.id, align: "right" },
+  {
+    key: "highlight",
+    label: "",
+    width: 24,
+    value: (r) => ((r.tags ?? []).includes("highlight") ? "★" : ""),
+    render: (r) => ((r.tags ?? []).includes("highlight") ? <span title="Highlighted" style={{ color: "var(--accent, #f59e0b)" }}>★</span> : null),
+  },
   { key: "method", label: "Method", width: 64, value: (r) => r.method, render: (r) => <span className="method">{r.method}</span> },
   { key: "path", label: "URL", width: 320, value: (r) => pathOf(r.url) },
   {
@@ -286,6 +293,24 @@ function SiteMap({ active }: { active: boolean }) {
     historyRequest(id)
       .then(({ raw, binary, entry: e }) => app.sendToRepeater({ raw, binary, target: originOf(e.url), title: pathOf(e.url).slice(0, 24), origin: { view: "target", label: `Site map #${e.id}` } }))
       .catch((e) => app.toast(e.message, "error"));
+
+  const toggleHighlight = async (id: number, on: boolean) => {
+    try {
+      await run(["history", "tag", String(id), on ? "--add" : "--remove", "highlight"]);
+      setRows((prev) =>
+        prev.map((r) =>
+          r.id === id
+            ? {
+                ...r,
+                tags: on ? [...new Set([...(r.tags ?? []), "highlight"])] : (r.tags ?? []).filter((t) => t !== "highlight"),
+              }
+            : r,
+        ),
+      );
+    } catch (e: any) {
+      app.toast(e.message, "error");
+    }
+  };
 
   const copyCurl = (id: number) =>
     historyRequest(id)
@@ -453,7 +478,18 @@ function SiteMap({ active }: { active: boolean }) {
                 selected={selected}
                 onSelect={(r) => setSelected(r.id)}
                 onActivate={(r) => toRepeater(r.id)}
-                onContextMenu={(r, e) => open(e, [...actions(r.url, r.id, () => scanRequest(r)), { label: "Copy as cURL", action: () => copyCurl(r.id) }])}
+                onContextMenu={(r, e) => {
+                  const highlighted = (r.tags ?? []).includes("highlight");
+                  open(e, [
+                    ...actions(r.url, r.id, () => scanRequest(r)),
+                    {
+                      label: highlighted ? "Remove highlight" : "Highlight",
+                      action: () => toggleHighlight(r.id, !highlighted),
+                    },
+                    { label: "Copy as cURL", action: () => copyCurl(r.id) },
+                  ]);
+                }}
+                rowClass={(r) => ((r.tags ?? []).includes("highlight") ? "hl" : undefined)}
                 initialSort={{ key: "id", desc: true }}
                 empty="No requests under this node."
               />
@@ -585,7 +621,8 @@ function Scope({ active }: { active: boolean }) {
     ]);
 
   const start = async () => {
-    const targets = lines(form.targets);
+    const rawTargets = lines(form.targets);
+    const targets = rawTargets.map((t) => (t === "*" ? "0.0.0.0/0" : t));
     if (!targets.length || !form.sure) return;
     try {
       await run([
@@ -648,11 +685,31 @@ function Scope({ active }: { active: boolean }) {
           <p className="error">No engagement yet: nothing can be sent until the targets are set.</p>
           <label className="label">Name (optional)</label>
           <input className="input" value={form.name} onChange={(ev) => setForm({ ...form, name: ev.target.value })} placeholder="ACME external test" />
-          <label className="label">Targets, one per line</label>
-          <textarea className="input code tg-area" value={form.targets} onChange={(ev) => setForm({ ...form, targets: ev.target.value })} placeholder={"app.example.com\n*.example.com\n10.0.0.0/24:8443"} />
+          <div className="row spread" style={{ alignItems: "center", marginBottom: 6 }}>
+            <label className="label" style={{ margin: 0 }}>Targets, one per line</label>
+            <div className="row gap">
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => setForm((f) => ({ ...f, targets: "0.0.0.0/0\nlocalhost" }))}
+                title="Allow all Internet and local web traffic (Burp Suite mode)"
+              >
+                Allow all (0.0.0.0/0)
+              </button>
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => setForm((f) => ({ ...f, targets: "" }))}
+                title="Clear targets"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+          <textarea className="input code tg-area" value={form.targets} onChange={(ev) => setForm({ ...form, targets: ev.target.value })} placeholder={"0.0.0.0/0 (allows all traffic, like Burp Suite)\nlocalhost\napp.example.com\n*.example.com"} />
           <label className="label">Never contact (optional)</label>
           <textarea className="input code tg-area" value={form.exclude} onChange={(ev) => setForm({ ...form, exclude: ev.target.value })} placeholder="admin.example.com" />
-          <p className="muted small">Forms: example.com, *.example.com, 10.0.0.5, 10.0.0.0/24, [2001:db8::1], each optionally with :port.</p>
+          <p className="muted small">Forms: 0.0.0.0/0 (all traffic), example.com, *.example.com, 10.0.0.5, 10.0.0.0/24, each optionally with :port.</p>
           <label className="check">
             <input type="checkbox" checked={form.sure} onChange={(ev) => setForm({ ...form, sure: ev.target.checked })} /> I understand the engagement can never be changed or removed afterwards
           </label>
@@ -697,7 +754,7 @@ function Scope({ active }: { active: boolean }) {
 
       <h3>Proxy recording scope</h3>
       <p className="muted small">
-        Which hosts the proxy intercepts, modifies, and records. Patterns are case-insensitive regexes on host names; empty means everything.
+        Which hosts the proxy intercepts, modifies, and records (Burp Suite-style target scope). Patterns are case-insensitive regexes on host names; empty means everything allowed by the engagement.
         Traffic outside it still leaves a row with only the request line (a tunnel's row for HTTPS), unless it is recorded too.
       </p>
       {narrowedNotice(scope?.narrowed_by_agent) && (

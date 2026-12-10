@@ -78,6 +78,7 @@ const TARGET = /^(\*\.)?([a-z0-9-]+\.)*[a-z0-9-]+(\/\d{1,3})?(:\d{1,5})?$|^\[[0-
 export function parseTarget(line: string): { value: string; ok: boolean } | null {
   let t = line.trim();
   if (!t || t.startsWith("#")) return null;
+  if (t === "*") return { value: "0.0.0.0/0", ok: true };
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) {
     try {
       const u = new URL(t);
@@ -340,22 +341,42 @@ function Leftovers({ open }: { open: Open }) {
 /** Where a temporary project will live; `ramBacked` is null until the shell has said. */
 type TempPlace = { ramBacked: boolean | null };
 
+const PLATFORMS = [
+  { id: "none", label: "None", slug: "" },
+  { id: "hackerone", label: "HackerOne", slug: "hackerone" },
+  { id: "bugcrowd", label: "Bugcrowd", slug: "bugcrowd" },
+  { id: "intigriti", label: "Intigriti", slug: "intigriti" },
+  { id: "yeswehack", label: "YesWeHack", slug: "yeswehack" },
+  { id: "custom", label: "Custom…", slug: "" },
+] as const;
+
 function NewEngagement({ open, cancel, temp }: { open: Open; cancel: () => void; temp: TempPlace | null }) {
   const [name, setName] = useState("My Engagement");
+  const [platform, setPlatform] = useState<string>("none");
+  const [customPlatform, setCustomPlatform] = useState<string>("");
   const [dir, setDir] = useState(() => dirOf(recent()[0] ?? "") || "/app/applet");
   const [file, setFile] = useState<string | null>(null); // set when the user picked a file explicitly
-  const [targets, setTargets] = useState("*");
+  const [targets, setTargets] = useState("0.0.0.0/0\nlocalhost");
   const [excludes, setExcludes] = useState("");
   const [showExcludes, setShowExcludes] = useState(false);
   const [authorized, setAuthorized] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const included = useMemo(() => (targets.trim() ? targets.split("\n").map(parseTarget).filter((t) => t != null) : [{ value: "*", ok: true }]), [targets]);
+  const effectivePlatform = platform === "custom"
+    ? customPlatform.trim()
+    : (PLATFORMS.find((p) => p.id === platform)?.slug || "");
+  const platformSlug = effectivePlatform ? effectivePlatform.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") : "";
+
+  const included = useMemo(() => (targets.trim() ? targets.split("\n").map(parseTarget).filter((t) => t != null) : [{ value: "0.0.0.0/0", ok: true }]), [targets]);
   const excluded = useMemo(() => excludes.split("\n").map(parseTarget).filter((t) => t != null), [excludes]);
   const bad = [...included, ...excluded].filter((t) => !t.ok);
   const valid = included.filter((t) => t.ok).length;
-  const projectPath = file ?? (dir ? `${dir.replace(/\/$/, "")}/${fileName(name || "engagement")}` : "/app/applet/engagement.bpdb");
+
+  const baseFile = fileName(name || "engagement");
+  const projectPath = file ?? (dir
+    ? (platformSlug ? `${dir.replace(/\/$/, "")}/${platformSlug}/${baseFile}` : `${dir.replace(/\/$/, "")}/${baseFile}`)
+    : (platformSlug ? `/app/applet/${platformSlug}/${baseFile}` : `/app/applet/${baseFile}`));
   const relative = !inTauri ? false : (!!projectPath && !isAbsolute(projectPath));
   const ready = bad.length === 0 && (temp ? true : !!projectPath) && authorized && !busy;
 
@@ -365,11 +386,15 @@ function NewEngagement({ open, cancel, temp }: { open: Open; cancel: () => void;
     if (typeof p === "string") setFile(p.endsWith(".bpdb") ? p : `${p}.bpdb`);
   };
 
+  const fullName = effectivePlatform && !name.toLowerCase().includes(effectivePlatform.toLowerCase())
+    ? `[${effectivePlatform}] ${name.trim()}`
+    : name.trim();
+
   const engagementStart = () =>
     run([
       "engagement",
       "start",
-      ...(name.trim() ? [`--name=${name.trim()}`] : []),
+      ...(fullName ? [`--name=${fullName}`] : []),
       ...included.map((t) => `--target=${t.value}`),
       ...excluded.map((t) => `--exclude=${t.value}`),
     ]);
@@ -420,6 +445,33 @@ function NewEngagement({ open, cancel, temp }: { open: Open; cancel: () => void;
         <div className="grow">
           <label className="label">Engagement name</label>
           <input className="input full" autoFocus placeholder="e.g. Acme customer portal, Q4 retest" value={name} onChange={(e) => setName(e.target.value)} />
+          <div style={{ marginTop: 10 }}>
+            <label className="label" style={{ marginBottom: 4 }}>Platform / Program Tag</label>
+            <div className="row gap" style={{ flexWrap: "wrap", alignItems: "center" }}>
+              {PLATFORMS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`btn small ${platform === p.id ? "primary" : ""}`}
+                  onClick={() => {
+                    setPlatform(p.id);
+                    if (p.id !== "custom") setCustomPlatform("");
+                  }}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            {platform === "custom" && (
+              <input
+                className="input full"
+                style={{ marginTop: 6 }}
+                placeholder="Custom platform or client name (e.g. Synack, Cobalt, Private Client)"
+                value={customPlatform}
+                onChange={(e) => setCustomPlatform(e.target.value)}
+              />
+            )}
+          </div>
         </div>
       </div>
 
@@ -465,12 +517,32 @@ function NewEngagement({ open, cancel, temp }: { open: Open; cancel: () => void;
       <div className="engage-step">
         <span className="step-n">3</span>
         <div className="grow">
-          <label className="label">Targets in scope</label>
+          <div className="row spread" style={{ alignItems: "center", marginBottom: 6 }}>
+            <label className="label" style={{ margin: 0 }}>Targets in scope</label>
+            <div className="row gap">
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => setTargets("0.0.0.0/0\nlocalhost")}
+                title="Allow all Internet and local web traffic (Burp Suite mode)"
+              >
+                Allow all (0.0.0.0/0)
+              </button>
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => setTargets("")}
+                title="Clear targets"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
           <textarea
             className="input full multiline mono"
             rows={4}
             spellCheck={false}
-            placeholder={"One per line, e.g.\napp.example.com\n*.api.example.com\n10.0.0.0/24:8443\nhttps://shop.example.com/login  (pasted URLs are fine)"}
+            placeholder={"0.0.0.0/0 (allows all web traffic, like Burp Suite)\nlocalhost\napp.example.com\n*.api.example.com\nhttps://shop.example.com/login"}
             value={targets}
             onChange={(e) => setTargets(e.target.value)}
           />
@@ -482,8 +554,7 @@ function NewEngagement({ open, cancel, temp }: { open: Open; cancel: () => void;
             ))}
           </div>
           <div className="hint">
-            Exact host, <span className="mono">*.domain</span> for subdomains, an IP or CIDR range, each with an optional{" "}
-            <span className="mono">:port</span>. Everything else is refused, including redirects to other hosts.
+            <strong>0.0.0.0/0</strong> allows all Internet traffic (Burp Suite mode). You can also use exact hosts, <span className="mono">*.domain</span> for subdomains, or IP ranges. Use exclusions below to prevent contacting sensitive hosts.
           </div>
           {showExcludes ? (
             <>

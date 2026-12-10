@@ -3,6 +3,7 @@ import {
   ALL_TOKEN_LOCATIONS,
   DEFAULT_AUTO_EXTRACT_LOCATIONS,
   DEFAULT_FROM_TO_LOCATIONS,
+  PWNFOX_COLORS,
   exportRowsAsCsv,
   exportRowsAsHtml,
   parseSetupJson,
@@ -811,6 +812,75 @@ export function SessionHelpModal({ onClose }: { onClose: () => void }) {
         <div className="modal-foot">
           <button type="button" className="btn primary" onClick={onClose}>Close</button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+export function NewSessionModal({
+  initialName,
+  initialColor,
+  onSubmit,
+  onClose,
+}: {
+  initialName: string;
+  initialColor: string;
+  onSubmit: (name: string, color: string) => void;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState(initialName);
+  const [color, setColor] = useState(initialColor);
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Create New Session" onMouseDown={onClose}>
+      <div className="modal-box" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <span>Create New Session</span>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
+        </div>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            onSubmit(name, color);
+            onClose();
+          }}
+        >
+          <div className="modal-body">
+            <label className="label">Session Name</label>
+            <input
+              autoFocus
+              className="input full"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+            <label className="label" style={{ marginTop: 10 }}>Session Color (PwnFox Match)</label>
+            <div className="row gap" style={{ alignItems: "center", marginBottom: 8 }}>
+              <input
+                type="color"
+                value={color}
+                onChange={(e) => setColor(e.target.value)}
+                style={{ width: 36, height: 28, padding: 0, border: "1px solid var(--border)", background: "transparent", cursor: "pointer" }}
+                title="Choose custom session color"
+              />
+              <span className="mono small" style={{ color }}>{color}</span>
+            </div>
+            <div className="row gap" style={{ gap: 6, flexWrap: "wrap" }}>
+              {PWNFOX_COLORS.map((c) => (
+                <button
+                  key={c.value}
+                  type="button"
+                  style={{ width: 24, height: 24, borderRadius: "50%", background: c.value, border: color === c.value ? "2px solid white" : "1px solid rgba(0,0,0,0.3)", cursor: "pointer" }}
+                  title={`${c.name} (${c.value})`}
+                  onClick={() => setColor(c.value)}
+                />
+              ))}
+            </div>
+          </div>
+          <div className="modal-foot">
+            <button type="button" className="btn" onClick={onClose}>Cancel</button>
+            <button type="submit" className="btn primary">OK</button>
+          </div>
+        </form>
       </div>
     </div>
   );
