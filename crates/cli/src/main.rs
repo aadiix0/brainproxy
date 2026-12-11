@@ -2,6 +2,7 @@
 //! `brainproxy capabilities` for the machine-readable command list.
 
 mod active_cmd;
+mod auth_analyzer_cmd;
 mod auth_cmd;
 mod authz_cmd;
 mod browser_cmd;
@@ -19,6 +20,7 @@ mod import_cmd;
 mod jobs_cmd;
 mod mcp;
 mod oob_cmd;
+mod organiser_cmd;
 mod output;
 mod poc_cmd;
 mod policy_cmd;
@@ -99,6 +101,14 @@ enum Cmd {
     /// a session, and compare with the owner's responses (IDOR, missing authorization).
     #[command(subcommand)]
     Authz(authz_cmd::AuthzCmd),
+
+    /// Per-project Auth Analyzer configuration and captured request rows saved in the project file.
+    #[command(subcommand, name = "auth-analyzer")]
+    AuthAnalyzer(auth_analyzer_cmd::AuthAnalyzerCmd),
+
+    /// Per-project Organiser collections, saved items, status/colors, and notes in the project file.
+    #[command(subcommand)]
+    Organiser(organiser_cmd::OrganiserCmd),
 
     /// Manage the project file.
     #[command(subcommand)]
@@ -703,6 +713,16 @@ fn command_name(cmd: &Cmd) -> String {
                 authz_cmd::SkipCmd::Set { .. } => "authz skip set",
             },
         },
+        Cmd::AuthAnalyzer(c) => match c {
+            auth_analyzer_cmd::AuthAnalyzerCmd::Show => "auth-analyzer show",
+            auth_analyzer_cmd::AuthAnalyzerCmd::Save => "auth-analyzer save",
+            auth_analyzer_cmd::AuthAnalyzerCmd::Rows => "auth-analyzer rows",
+            auth_analyzer_cmd::AuthAnalyzerCmd::SaveRows => "auth-analyzer save-rows",
+        },
+        Cmd::Organiser(c) => match c {
+            organiser_cmd::OrganiserCmd::Show => "organiser show",
+            organiser_cmd::OrganiserCmd::Save => "organiser save",
+        },
         Cmd::Job(_) => "job",
         Cmd::Oob(c) => match c {
             oob_cmd::OobCmd::Start(_) => "oob start",
@@ -808,6 +828,8 @@ fn run(cli: Cli, out: &Out) -> Result<(), Error> {
         Cmd::Engagement(cmd) => engagement_cmd::engagement(&cli.project, cmd, out)?,
         Cmd::Auth(cmd) => auth_cmd::auth(&cli.project, &proxy_cmd::resolve_home(cli.home), cmd, out)?,
         Cmd::Authz(cmd) => authz_cmd::authz(&cli.project, &proxy_cmd::resolve_home(cli.home), cmd, out)?,
+        Cmd::AuthAnalyzer(cmd) => auth_analyzer_cmd::auth_analyzer(&cli.project, cmd, out)?,
+        Cmd::Organiser(cmd) => organiser_cmd::organiser(&cli.project, cmd, out)?,
         Cmd::Findings(cmd) => scan_cmd::findings(&cli.project, cmd, out)?,
         Cmd::Report(args) => report_cmd::report(&cli.project, args, out)?,
         Cmd::ReportProfile(cmd) => report_cmd::profile(&cli.project, cmd, out)?,

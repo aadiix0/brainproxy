@@ -1,6 +1,8 @@
 // Core logic, state models, request modification, token extraction, Live Proxy Sync,
 // filtering, bypass classification, and export helpers for Auth Analyzer.
 
+import type { HistoryItem } from "../api.ts";
+
 export type AnalyzerState = "stopped" | "running-all" | "running-manual" | "paused";
 export type BypassStatus = "SAME" | "SIMILAR" | "DIFFERENT" | "NA";
 export type TokenMode = "autoExtract" | "staticValue" | "fromToString" | "promptForInput";
@@ -107,7 +109,6 @@ export interface AnalyzerSettings {
   statusSameResponseCode: boolean;
   statusSimilarResponseCode: boolean;
   statusSimilarResponseLengthPct: number;
-  liveProxySyncFromAllTools: boolean;
 }
 
 export interface TableFilterState {
@@ -140,6 +141,7 @@ export interface ColumnVisibility {
 
 export interface SessionResponseResult {
   status: number | null;
+  statusCode?: number | null;
   length: number | null;
   duration_ms: number | null;
   rawRequest: string;
@@ -233,7 +235,6 @@ export const DEFAULT_SETTINGS: AnalyzerSettings = {
   statusSameResponseCode: true,
   statusSimilarResponseCode: true,
   statusSimilarResponseLengthPct: 5,
-  liveProxySyncFromAllTools: false,
 };
 
 export const DEFAULT_TABLE_FILTER: TableFilterState = {
@@ -331,7 +332,7 @@ export const DEFAULT_SESSIONS: AuthSession[] = [
     name: "user",
     running: true,
     color: SESSION_PALETTE[1],
-    headersToReplace: "Cookie: session=user-token",
+    headersToReplace: "",
     removeHeaders: false,
     headersToRemove: "",
     filterRequestsWithSameHeader: false,
@@ -762,6 +763,8 @@ export function extractLiveProxySyncFromRequest(
       if (!isValueFilterMatch(sourceValue, rule.valueFilter)) return rule;
 
       let extractedValue: string | null = null;
+      const srcHeaderLower = rule.sourceHeaderName.trim().toLowerCase();
+      const targetTokenLower = rule.targetTokenName.trim().toLowerCase();
       if (rule.extractionRegex.trim()) {
         try {
           const m = new RegExp(rule.extractionRegex).exec(sourceValue);
@@ -771,20 +774,22 @@ export function extractLiveProxySyncFromRequest(
         } catch {
           /* ignore invalid regex */
         }
-      } else if (rule.sourceHeaderName.trim().toLowerCase() === "cookie") {
+      } else if (srcHeaderLower === "cookie" && targetTokenLower !== "cookie") {
+        // Smart Cookie Parser: extract a single named cookie (e.g. ring-session, ssid, org, xsrf_token)
         const cookies = sourceValue.split(";");
         for (const c of cookies) {
           const eq = c.indexOf("=");
           if (eq !== -1) {
             const cName = c.slice(0, eq).trim();
             const cVal = c.slice(eq + 1).trim();
-            if (cName.toLowerCase() === rule.targetTokenName.trim().toLowerCase()) {
+            if (cName.toLowerCase() === targetTokenLower) {
               extractedValue = cVal;
               break;
             }
           }
         }
       } else {
+        // Whole-header extraction (e.g. Authorization -> Authorization, Cookie -> Cookie, X-CSRF-Token -> X-CSRF-Token)
         extractedValue = sourceValue;
       }
 
@@ -986,7 +991,6 @@ export function modifyRequestForSession(
   for (const sync of session.autoSyncList) {
     if (!sync.currentValue?.trim() || !sync.targetTokenName.trim()) continue;
     if (!isHostMatch(reqHost, sync.targetHost)) continue;
-    if (!isValueFilterMatch(working, sync.valueFilter) && !isValueFilterMatch(requestUrl, sync.valueFilter)) continue;
     syncTokens.push({
       ...createEmptyToken(sync.targetTokenName.trim()),
       mode: "staticValue",
@@ -1103,16 +1107,17 @@ export function modifyRequestForSession(
     headers = headers.filter((h) => !removeKeys.has(h.split(":")[0].trim().toLowerCase()));
   }
 
-  // 5. Replace / Add Header(s) (resolving §tokenName§ insertion points)
+  // 5. Replace / Add Header(s) (resolving §tokenName§ or __tokenName__ insertion points)
   if (session.headersToReplace.trim()) {
     const lines = session.headersToReplace.replace(/\r/g, "").split("\n").filter((l) => l.trim().length > 0);
     for (let rl of lines) {
       for (const token of allTokens) {
         const marker = `${INSERTION_POINT}${token.name}${INSERTION_POINT}`;
-        if (rl.includes(marker)) {
+        const altMarker = `__${token.name}__`;
+        if (rl.includes(marker) || rl.includes(altMarker)) {
           const val = getEffectiveTokenValue(token, promptOverrides[token.id]);
           if (val !== null) {
-            rl = rl.split(marker).join(val);
+            rl = rl.split(marker).join(val).split(altMarker).join(val);
           }
         }
       }
@@ -1244,6 +1249,18 @@ export function classifyBypassStatus(
   return "DIFFERENT";
 }
 
+export function bypassBadgeClass(status: BypassStatus): string {
+  if (status === "SAME") return "aa-status aa-same";
+  if (status === "SIMILAR") return "aa-status aa-similar";
+  if (status === "DIFFERENT") return "aa-status aa-diff";
+  return "aa-status aa-na";
+}
+
+export function statusClass(s: number | null): string {
+  if (s == null) return "s0";
+  return s >= 500 ? "s5" : s >= 400 ? "s4" : s >= 300 ? "s3" : "s2";
+}
+
 export function filterRequestRows(
   rows: AuthRequestRow[],
   tf: TableFilterState,
@@ -1314,7 +1331,7 @@ export function parseSetupJson(
   const filters = parsed.filters && !Array.isArray(parsed.filters) ? normalizeFilters(parsed.filters) : undefined;
   const settings =
     parsed.settings && typeof parsed.settings === "object"
-      ? { ...DEFAULT_SETTINGS, ...parsed.settings }
+      ? normalizeSettings(parsed.settings)
       : undefined;
   return { sessions, filters, settings };
 }
@@ -1432,3 +1449,346 @@ export function exportRowsAsCsv(rows: AuthRequestRow[], sessions: AuthSession[])
   }
   return lines.join("\n");
 }
+
+export function pwnfoxColorName(hexColor: string): string | null {
+  const norm = hexColor.trim().toLowerCase();
+  const match = PWNFOX_COLORS.find((c) => c.value.toLowerCase() === norm);
+  return match ? match.name.toLowerCase() : null;
+}
+
+export function effectiveConcurrency(settings: AnalyzerSettings, sessions: AuthSession[]): number {
+  const hasPromptToken = sessions.some(
+    (s) => s.running && s.tokens.some((t) => t.mode === "promptForInput" && !t.remove),
+  );
+  if (settings.onlyOneThreadIfPrompt && hasPromptToken) return 1;
+  return Math.max(1, Math.min(50, Math.round(Number(settings.numberOfThreads) || 1)));
+}
+
+const IGNORED_AUTO_HEADERS = new Set([
+  "host",
+  "content-length",
+  "content-type",
+  "connection",
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "user-agent",
+  "referer",
+  "origin",
+  "cookie",
+  "cache-control",
+  "pragma",
+  "upgrade-insecure-requests",
+  "te",
+  "dnt",
+]);
+
+export function autoDetectParametersFromRequest(
+  rawRequest: string,
+  requestUrl: string,
+  existingTokens: TokenConfig[],
+  staticPatternsCsv: string,
+  dynamicPatternsCsv: string,
+): { added: TokenConfig[]; tokens: TokenConfig[] } {
+  const staticPats = parseCsvLiterals(staticPatternsCsv).map((p) => p.toLowerCase());
+  const dynamicPats = parseCsvLiterals(dynamicPatternsCsv).map((p) => p.toLowerCase());
+  if (staticPats.length === 0 && dynamicPats.length === 0) {
+    return { added: [], tokens: existingTokens };
+  }
+
+  const candidates: Array<{ name: string; value: string }> = [];
+  const pushCandidate = (name: string, value: string) => {
+    const clean = name.trim();
+    if (!clean) return;
+    candidates.push({ name: clean, value });
+  };
+
+  try {
+    const u = new URL(requestUrl);
+    u.searchParams.forEach((v, k) => pushCandidate(k, v));
+  } catch {
+    /* ignore invalid url */
+  }
+
+  const { headers, body } = splitRawHttp(rawRequest);
+  for (const h of headers) {
+    const colon = h.indexOf(":");
+    if (colon <= 0) continue;
+    const hName = h.slice(0, colon).trim();
+    const hVal = h.slice(colon + 1).trim();
+    const hLower = hName.toLowerCase();
+    if (hLower === "cookie") {
+      for (const pair of hVal.split(";")) {
+        const eq = pair.indexOf("=");
+        if (eq > 0) {
+          pushCandidate(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+        }
+      }
+    } else if (!IGNORED_AUTO_HEADERS.has(hLower) && !hLower.startsWith("sec-")) {
+      pushCandidate(hName, hVal);
+    }
+  }
+
+  const trimmedBody = body.trim();
+  if (trimmedBody.startsWith("{") || trimmedBody.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmedBody);
+      const walk = (node: unknown) => {
+        if (Array.isArray(node)) {
+          for (const item of node) walk(item);
+        } else if (node && typeof node === "object") {
+          for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+            if (v !== null && typeof v === "object") walk(v);
+            else if (v != null) pushCandidate(k, String(v));
+          }
+        }
+      };
+      walk(parsed);
+    } catch {
+      /* ignore invalid JSON */
+    }
+  } else if (trimmedBody && trimmedBody.includes("=")) {
+    for (const part of trimmedBody.split("&")) {
+      const eq = part.indexOf("=");
+      if (eq > 0) {
+        let k = part.slice(0, eq);
+        let v = part.slice(eq + 1);
+        try {
+          k = decodeURIComponent(k.replace(/\+/g, " "));
+          v = decodeURIComponent(v.replace(/\+/g, " "));
+        } catch {
+          /* keep raw */
+        }
+        pushCandidate(k, v);
+      }
+    }
+  }
+
+  const seen = new Set(existingTokens.map((t) => t.name.trim().toLowerCase()));
+  const added: TokenConfig[] = [];
+
+  for (const c of candidates) {
+    const lowerName = c.name.toLowerCase();
+    if (seen.has(lowerName)) continue;
+    const isDynamic = dynamicPats.some((pat) => lowerName.includes(pat));
+    const isStatic = !isDynamic && staticPats.some((pat) => lowerName.includes(pat));
+    if (!isDynamic && !isStatic) continue;
+
+    seen.add(lowerName);
+    const tok = createEmptyToken(c.name);
+    if (isDynamic) {
+      tok.mode = "autoExtract";
+    } else {
+      tok.mode = "staticValue";
+      tok.staticValue = c.value;
+      tok.currentValue = c.value;
+    }
+    added.push(tok);
+  }
+
+  return { added, tokens: added.length > 0 ? [...existingTokens, ...added] : existingTokens };
+}
+
+export type DuplicateHandlingMode = "queue" | "direct";
+
+export interface VaultSettings {
+  duplicateHandling: DuplicateHandlingMode;
+  autoReplaceOnRun: boolean;
+}
+
+export const DEFAULT_VAULT_SETTINGS: VaultSettings = {
+  duplicateHandling: "queue",
+  autoReplaceOnRun: false,
+};
+
+export interface StoredEndpointBaseline {
+  id: string;
+  endpointKey: string;
+  method: string;
+  url: string;
+  host: string;
+  path: string;
+  storedAt: string;
+  originalStatus: number | null;
+  originalLength: number | null;
+  rawRequest: string;
+  rawResponse: string;
+  responses: Record<string, SessionResponseResult>;
+  comment?: string;
+}
+
+export interface ConfirmQueueItem {
+  id: string;
+  candidate: HistoryItem;
+  matchedBaseline: StoredEndpointBaseline;
+  enqueuedAt: string;
+}
+
+export function getEndpointKey(method: string, rawUrl: string): string {
+  const m = (method || "GET").trim().toUpperCase();
+  let path = (rawUrl || "").trim();
+  try {
+    const u = new URL(path.startsWith("http://") || path.startsWith("https://") ? path : `http://placeholder${path.startsWith("/") ? "" : "/"}${path}`);
+    path = u.pathname || "/";
+  } catch {
+    path = path.split("?")[0]?.split("#")[0] || path;
+    if (!path.startsWith("/")) {
+      const slashIdx = path.indexOf("/");
+      path = slashIdx >= 0 ? path.slice(slashIdx) : "/";
+    }
+  }
+  if (path.length > 1 && path.endsWith("/")) {
+    path = path.slice(0, -1);
+  }
+  return `${m} ${path}`;
+}
+
+export function normalizeVault(raw: any): StoredEndpointBaseline[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item: any) => item && typeof item.id === "string" && typeof item.endpointKey === "string")
+    .map((item: any) => ({
+      id: item.id,
+      endpointKey: item.endpointKey,
+      method: typeof item.method === "string" ? item.method : "GET",
+      url: typeof item.url === "string" ? item.url : "",
+      host: typeof item.host === "string" ? item.host : "",
+      path: typeof item.path === "string" ? item.path : "",
+      storedAt: typeof item.storedAt === "string" ? item.storedAt : new Date().toISOString(),
+      originalStatus: typeof item.originalStatus === "number" ? item.originalStatus : null,
+      originalLength: typeof item.originalLength === "number" ? item.originalLength : null,
+      rawRequest: typeof item.rawRequest === "string" ? item.rawRequest : "",
+      rawResponse: typeof item.rawResponse === "string" ? item.rawResponse : "",
+      responses: item.responses && typeof item.responses === "object" ? item.responses : {},
+      comment: typeof item.comment === "string" ? item.comment : "",
+    }));
+}
+
+export function normalizeVaultSettings(raw: any): VaultSettings {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_VAULT_SETTINGS };
+  return {
+    duplicateHandling: raw.duplicateHandling === "direct" ? "direct" : "queue",
+    autoReplaceOnRun: Boolean(raw.autoReplaceOnRun),
+  };
+}
+
+export interface PersistedAuthAnalyzerConfig {
+  v: number;
+  sessions: AuthSession[];
+  filters: GlobalFilters;
+  settings: AnalyzerSettings;
+  columns: ColumnVisibility;
+  configOpen: boolean;
+  tableOpen: boolean;
+  viewerOpen: boolean;
+  activeSessionId: string;
+  vault?: StoredEndpointBaseline[];
+  vaultSettings?: VaultSettings;
+}
+
+export interface PersistedAuthAnalyzerRows {
+  v: number;
+  nextRowId: number;
+  processedHistoryIds: number[];
+  rows: AuthRequestRow[];
+}
+
+export function normalizeSettings(raw: any): AnalyzerSettings {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_SETTINGS };
+  return {
+    autoSetParamStaticPatterns:
+      typeof raw.autoSetParamStaticPatterns === "string"
+        ? raw.autoSetParamStaticPatterns
+        : DEFAULT_SETTINGS.autoSetParamStaticPatterns,
+    autoSetParamDynamicPatterns:
+      typeof raw.autoSetParamDynamicPatterns === "string"
+        ? raw.autoSetParamDynamicPatterns
+        : DEFAULT_SETTINGS.autoSetParamDynamicPatterns,
+    numberOfThreads:
+      typeof raw.numberOfThreads === "number" && Number.isFinite(raw.numberOfThreads)
+        ? Math.max(1, Math.min(50, Math.round(raw.numberOfThreads)))
+        : DEFAULT_SETTINGS.numberOfThreads,
+    delayBetweenRequestsMs:
+      typeof raw.delayBetweenRequestsMs === "number" && Number.isFinite(raw.delayBetweenRequestsMs)
+        ? Math.max(0, Math.round(raw.delayBetweenRequestsMs))
+        : DEFAULT_SETTINGS.delayBetweenRequestsMs,
+    onlyOneThreadIfPrompt:
+      typeof raw.onlyOneThreadIfPrompt === "boolean"
+        ? raw.onlyOneThreadIfPrompt
+        : DEFAULT_SETTINGS.onlyOneThreadIfPrompt,
+    applyFilterOnManualRepeat:
+      typeof raw.applyFilterOnManualRepeat === "boolean"
+        ? raw.applyFilterOnManualRepeat
+        : DEFAULT_SETTINGS.applyFilterOnManualRepeat,
+    statusSameResponseCode:
+      typeof raw.statusSameResponseCode === "boolean"
+        ? raw.statusSameResponseCode
+        : DEFAULT_SETTINGS.statusSameResponseCode,
+    statusSimilarResponseCode:
+      typeof raw.statusSimilarResponseCode === "boolean"
+        ? raw.statusSimilarResponseCode
+        : DEFAULT_SETTINGS.statusSimilarResponseCode,
+    statusSimilarResponseLengthPct:
+      typeof raw.statusSimilarResponseLengthPct === "number" && Number.isFinite(raw.statusSimilarResponseLengthPct)
+        ? Math.max(1, Math.min(100, Math.round(raw.statusSimilarResponseLengthPct)))
+        : DEFAULT_SETTINGS.statusSimilarResponseLengthPct,
+  };
+}
+
+export function normalizePersistedConfig(raw: any): PersistedAuthAnalyzerConfig {
+  const sessions =
+    Array.isArray(raw?.sessions) && raw.sessions.length > 0
+      ? raw.sessions.map(normalizeSession)
+      : structuredClone(DEFAULT_SESSIONS);
+  const filters = normalizeFilters(raw?.filters);
+  const settings = normalizeSettings(raw?.settings);
+  const columns: ColumnVisibility =
+    raw?.columns && typeof raw.columns === "object"
+      ? { ...DEFAULT_COLUMN_VISIBILITY, ...raw.columns }
+      : { ...DEFAULT_COLUMN_VISIBILITY };
+  const configOpen = typeof raw?.configOpen === "boolean" ? raw.configOpen : true;
+  const tableOpen = typeof raw?.tableOpen === "boolean" ? raw.tableOpen : true;
+  const viewerOpen = typeof raw?.viewerOpen === "boolean" ? raw.viewerOpen : true;
+  const activeSessionId =
+    typeof raw?.activeSessionId === "string" && sessions.some((s: AuthSession) => s.id === raw.activeSessionId)
+      ? raw.activeSessionId
+      : (sessions[0]?.id ?? "");
+  const vault = normalizeVault(raw?.vault);
+  const vaultSettings = normalizeVaultSettings(raw?.vaultSettings);
+  return { v: 1, sessions, filters, settings, columns, configOpen, tableOpen, viewerOpen, activeSessionId, vault, vaultSettings };
+}
+
+export function normalizePersistedRows(raw: any): PersistedAuthAnalyzerRows {
+  const rows: AuthRequestRow[] = Array.isArray(raw?.rows)
+    ? raw.rows.filter((r: any) => r && typeof r.id === "number" && typeof r.url === "string")
+    : [];
+  const maxRowId = rows.reduce((m, r) => Math.max(m, r.id), 0);
+  const nextRowId =
+    typeof raw?.nextRowId === "number" && raw.nextRowId > maxRowId ? raw.nextRowId : maxRowId + 1;
+  const processedHistoryIds = Array.isArray(raw?.processedHistoryIds)
+    ? raw.processedHistoryIds.filter((n: unknown): n is number => typeof n === "number" && Number.isFinite(n))
+    : [];
+  return { v: 1, nextRowId, processedHistoryIds, rows };
+}
+
+export function capRowsForStorage(
+  rows: AuthRequestRow[],
+  processedHistoryIds: number[],
+  nextRowId: number,
+  maxBytes = 12 * 1024 * 1024,
+): PersistedAuthAnalyzerRows {
+  let kept = rows.slice(0, 500);
+  const keptIds = processedHistoryIds.slice(-5000);
+  let payload: PersistedAuthAnalyzerRows = {
+    v: 1,
+    nextRowId,
+    processedHistoryIds: keptIds,
+    rows: kept,
+  };
+  while (kept.length > 0 && JSON.stringify(payload).length > maxBytes) {
+    kept = kept.slice(0, Math.max(0, Math.floor(kept.length * 0.75)));
+    payload = { v: 1, nextRowId, processedHistoryIds: keptIds, rows: kept };
+  }
+  return payload;
+}
+

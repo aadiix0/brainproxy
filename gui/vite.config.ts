@@ -159,6 +159,7 @@ function cliBridge(): Plugin {
 }
 
 const mockReplayTabs = new Map<string, { rev: number; tabs: any[]; active?: number }>();
+const mockOrganiser = new Map<string, any>();
 const mockHistoryFilters = new Map<string, { rev: number; filters: any[] }>();
 const mockHistory = new Map<string, { nextId: number; entries: any[] }>();
 const mockEnvironments = new Map<string, { in_use: string | null; envs: Map<string, { name: string; origin: string; updated: string; variables: any[] }> }>();
@@ -937,6 +938,22 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
   }
 
   if (sub === "diff") return { ok: true, command: cmd, data: { similarity: 1 } };
+
+  if (sub === "organiser") {
+    if (sub2 === "show") {
+      const saved = mockOrganiser.get(project) ?? null;
+      return { ok: true, command: cmd, data: { present: saved !== null, data: saved } };
+    }
+    if (sub2 === "save") {
+      try {
+        const parsed = stdinText ? JSON.parse(stdinText) : {};
+        mockOrganiser.set(project, parsed);
+        return { ok: true, command: cmd, data: { saved: true, bytes: Buffer.byteLength(stdinText, "utf8") } };
+      } catch (e) {
+        return { ok: false, command: cmd, error: { kind: "invalid_input", message: String(e) } };
+      }
+    }
+  }
 
   if (sub === "auth" && sub2 === "list") return { ok: true, command: cmd, data: { profiles: [] } };
   if (sub === "query") return { ok: true, command: cmd, data: { rows: [] } };

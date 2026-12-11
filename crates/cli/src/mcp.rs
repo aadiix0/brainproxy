@@ -573,6 +573,12 @@ const HINTS: &[(&str, Hints)] = &[
     ("authz skip add", SET),
     ("authz skip remove", REPLACE),
     ("authz skip set", REPLACE),
+    ("auth-analyzer show", READ),
+    ("auth-analyzer save", REPLACE),
+    ("auth-analyzer rows", READ),
+    ("auth-analyzer save-rows", REPLACE),
+    ("organiser show", READ),
+    ("organiser save", REPLACE),
     // Starts a browser on the machine running the server.
     ("auth record start", ADD),
     ("auth record finish", REPLACE),

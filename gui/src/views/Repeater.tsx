@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { bodyText, cancelCli, isBinary, MAX_BODY, run, textBytes, withScheme, type HistoryEntry } from "../api";
-import { useApp, type RepeaterTab } from "../store";
+import { organiserMenuItems, useApp, type RepeaterTab } from "../store";
 import { AnchoredPopover } from "../ui/AnchoredPopover";
 import { copyAsCurl, CurlDialog } from "../ui/CurlDialog";
 import { DataTable, type Column } from "../ui/DataTable";
@@ -218,6 +218,26 @@ export function RepeaterView() {
   const newTab = () => app.sendToRepeater({ raw: BLANK, target: "" });
   const newWsTab = () => app.sendToRepeater({ raw: BLANK_HANDSHAKE, target: "", ws: [], title: `WS ${tabs.length + 1}` });
 
+  const sendTabToOrganiser = (src: RepeaterTab, collectionId?: string) => {
+    if (active && src.key === active.key) commitActiveRef.current?.();
+    const latest = app.repeater.find((t) => t.key === src.key) ?? src;
+    const hist = sentByTab.get(latest.key);
+    const curSent = hist.at >= 0 && hist.at < hist.list.length ? hist.list[hist.at] : undefined;
+    const respText = responseText(curSent?.result ?? null);
+    app.sendToOrganiser({
+      rawRequest: latest.raw,
+      rawResponse: respText,
+      binary: latest.binary,
+      target: withScheme(guessTarget(latest.raw, latest.target)),
+      tool: "Replay",
+      statusCode: curSent?.result?.response?.status ?? null,
+      length: (curSent?.result?.response as any)?.raw_length ?? null,
+      notes: latest.notes ?? "",
+      historyId: curSent?.result?.id ?? null,
+      collectionId,
+    });
+  };
+
   const duplicateTab = (src: RepeaterTab, cleanClone: boolean) => {
     if (active && src.key === active.key) commitActiveRef.current?.();
     const latest = app.repeater.find((t) => t.key === src.key) ?? src;
@@ -314,6 +334,7 @@ export function RepeaterView() {
       { label: "Rename tab", action: () => startRename(t) },
       { label: "Duplicate tab", action: () => duplicateTab(t, false) },
       { label: "Clone to new tab (clean)", action: () => duplicateTab(t, true) },
+      ...organiserMenuItems(app.organiser.collections, (colId) => sendTabToOrganiser(t, colId)),
       {
         label: "Tab color",
         children: TAB_COLORS.map((c) => ({
@@ -1942,6 +1963,26 @@ function RepeaterTabView({
                   </button>
                   <button type="button" className="btn small" onClick={() => { setShowGroupMenu(false); openPoc("clickjacking"); }}>
                     Clickjacking PoC…
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => {
+                      setShowGroupMenu(false);
+                      app.sendToOrganiser({
+                        rawRequest: current?.sent ?? raw,
+                        rawResponse: respRawStr,
+                        binary: tab.binary,
+                        target: withScheme(guessTarget(raw, target)),
+                        tool: "Replay",
+                        statusCode: shownResult?.response?.status ?? null,
+                        length: (shownResult?.response as any)?.raw_length ?? null,
+                        notes,
+                        historyId: shownResult?.id ?? null,
+                      });
+                    }}
+                  >
+                    Send to Organiser
                   </button>
                   <button
                     type="button"

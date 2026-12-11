@@ -14,6 +14,7 @@ import { ENGAGEMENT_CHANGED, TargetView } from "./views/Target";
 import { ScannerView } from "./views/Scanner";
 import { AccessView } from "./views/Access";
 import { AuthAnalyzerView } from "./views/AuthAnalyzer.tsx";
+import { OrganiserView } from "./views/Organiser";
 import { SequencerView } from "./views/SequencerView";
 import { PROXY_PORTS, proxyListen, savedProxyPort, startPorts, startProxy, stopOwned, stopProxy } from "./views/proxyPort";
 import { hostOf, isWildcard } from "./views/proxyMode";
@@ -383,6 +384,7 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
       <Icon name={t.icon} />
       <span className="nav-label">{t.label}</span>
       {t.id === "repeater" && app.repeater.length > 0 && <span className="count">{app.repeater.length}</span>}
+      {t.id === "organiser" && app.organiser.items.length > 0 && <span className="count">{app.organiser.items.length}</span>}
     </button>
     );
   };
@@ -393,7 +395,6 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         <div className="top-left">
           <div className="brand" onClick={() => leave()} title="Switch project">
             <Logo size={20} />
-            <span className="brand-name">brainproxy</span>
           </div>
           <span className="project" title={app.project}>
             {app.temp ? engName || "Temporary engagement" : app.project.split("/").pop()}
@@ -475,6 +476,13 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
             <span className="dot" />
             {status?.running ? `Proxy ${listen}${exposed ? " · open to the network" : ""}` : "Proxy off"}
           </button>
+          <button
+            className={`icon-btn ${app.tab === "settings" ? "on" : ""}`}
+            onClick={() => app.setTab("settings")}
+            title="Settings (Mod+,)"
+          >
+            <Icon name="settings" />
+          </button>
           <button className="icon-btn" onClick={toggleTheme} title="Toggle light/dark">
             <Icon name="theme" />
           </button>
@@ -483,16 +491,20 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
       </header>
       <div className="body">
         <aside className="sidebar">
+          <button className="nav-item" onClick={toggleSidebar} title={collapsed ? "Expand" : "Collapse"}>
+            <Icon name={collapsed ? "expand" : "collapse"} />
+            <span className="nav-label">Collapse</span>
+          </button>
           <nav className="nav-groups">
             {NAV.map((g) => (
               <div key={g.group} className="nav-group">
-                <div className="nav-heading">{g.group}</div>
+                {g.group !== "Recon" && <div className="nav-heading">{g.group}</div>}
                 {g.items.map(navItem)}
               </div>
             ))}
           </nav>
           <div className="nav-foot">
-            {navItem(SETTINGS_NAV)}
+
             {app.temp && (
               <button className="nav-item" onClick={save} title={collapsed ? "Save as…" : tempTitle}>
                 <Icon name="save" />
@@ -504,10 +516,7 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
               <span className="nav-label">Switch project</span>
             </button>
             <SideBrand collapsed={collapsed} />
-            <button className="nav-item" onClick={toggleSidebar} title={collapsed ? "Expand" : "Collapse"}>
-              <Icon name={collapsed ? "expand" : "collapse"} />
-              <span className="nav-label">Collapse</span>
-            </button>
+
           </div>
         </aside>
       <main className="view">
@@ -526,6 +535,9 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         </div>
         <div hidden={app.tab !== "authAnalyzer"} className="view-slot">
           <Boundary><AuthAnalyzerView active={app.tab === "authAnalyzer"} /></Boundary>
+        </div>
+        <div hidden={app.tab !== "organiser"} className="view-slot">
+          <Boundary><OrganiserView /></Boundary>
         </div>
         <div hidden={app.tab !== "fuzzer"} className="view-slot">
           <Boundary><FuzzerView /></Boundary>

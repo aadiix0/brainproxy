@@ -4,13 +4,15 @@
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bodyText, hostOf, MAX_BODY, pathOf, rawResponse, run, type Body, type HistoryEntry, type HistoryItem } from "../api";
-import { originOf, useApp } from "../store";
+import { originOf, organiserMenuItems, useApp } from "../store";
 import { HttpView } from "../ui/HttpView";
 import { Menu, useMenu, type MenuItem } from "../ui/Menu";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
 import { diff } from "./Comparer";
 import {
+  autoDetectParametersFromRequest,
+  capRowsForStorage,
   classifyBypassStatus,
   createEmptySession,
   createEmptyToken,
@@ -19,17 +21,20 @@ import {
   DEFAULT_SESSIONS,
   DEFAULT_SETTINGS,
   DEFAULT_TABLE_FILTER,
+  DEFAULT_VAULT_SETTINGS,
+  effectiveConcurrency,
   EMPTY_FILTER_COUNTS,
   evaluateGlobalFilters,
   extractLiveProxySyncFromRequest,
   extractTokenValueFromResponse,
   filterRequestRows,
   formatFromToDisplay,
+  getEndpointKey,
   hasSameHeaderAsSession,
   INSERTION_POINT,
   modifyRequestForSession,
-  normalizeFilters,
-  normalizeSession,
+  normalizePersistedConfig,
+  normalizePersistedRows,
   parseFromToDisplay,
   PWNFOX_COLORS,
   SESSION_PALETTE,
@@ -40,16 +45,21 @@ import {
   type AuthSession,
   type BypassStatus,
   type ColumnVisibility,
+  type ConfirmQueueItem,
   type FilterCounts,
   type GlobalFilters,
   type SessionResponseResult,
+  type StoredEndpointBaseline,
   type TableFilterState,
+  type TokenConfig,
   type TokenMode,
+  type VaultSettings,
 } from "./authAnalyzer.ts";
 import {
   AutoSyncModal,
   ColumnSettingsModal,
-  DataExportModal,
+  ConfirmQueueModal,
+  EndpointVaultModal,
   MatchAndReplaceModal,
   NewSessionModal,
   SessionHelpModal,
@@ -59,22 +69,12 @@ import {
   TokenSettingsModal,
 } from "./AuthAnalyzerDialogs";
 
-const STORE_SESSIONS = "auth-analyzer-sessions";
-const STORE_FILTERS = "auth-analyzer-filters";
-const STORE_SETTINGS = "auth-analyzer-settings";
-const STORE_COLUMNS = "auth-analyzer-columns";
-const STORE_CONFIG_OPEN = "auth-analyzer-config-open";
-const STORE_TABLE_OPEN = "auth-analyzer-table-open";
-
-function loadJson<T>(key: string, fallback: T, normalize?: (raw: unknown) => T): T {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw);
-    return normalize ? normalize(parsed) : (parsed as T);
-  } catch {
-    return fallback;
-  }
+interface TokenPromptItem {
+  id: number;
+  title: string;
+  label: string;
+  initialValue: string;
+  resolve: (v: string | null) => void;
 }
 
 function bypassBadgeClass(status: BypassStatus): string {
@@ -104,96 +104,41 @@ function getPaneText(
 
 export function AuthAnalyzerView({ active }: { active: boolean }) {
   const app = useApp();
+  const { project } = app;
 
-  const [sessions, setSessions] = useState<AuthSession[]>(() =>
-    loadJson(STORE_SESSIONS, DEFAULT_SESSIONS, (raw) =>
-      Array.isArray(raw) && raw.length > 0 ? raw.map(normalizeSession) : DEFAULT_SESSIONS,
-    ),
-  );
-  const [filters, setFilters] = useState<GlobalFilters>(() => loadJson(STORE_FILTERS, DEFAULT_FILTERS, normalizeFilters));
-  const [settings, setSettings] = useState<AnalyzerSettings>(() =>
-    loadJson(STORE_SETTINGS, DEFAULT_SETTINGS, (raw) =>
-      raw && typeof raw === "object" ? { ...DEFAULT_SETTINGS, ...(raw as Partial<AnalyzerSettings>) } : DEFAULT_SETTINGS,
-    ),
-  );
-  const [columns, setColumns] = useState<ColumnVisibility>(() =>
-    loadJson(STORE_COLUMNS, DEFAULT_COLUMN_VISIBILITY, (raw) =>
-      raw && typeof raw === "object" ? { ...DEFAULT_COLUMN_VISIBILITY, ...(raw as Partial<ColumnVisibility>) } : DEFAULT_COLUMN_VISIBILITY,
-    ),
-  );
-  const [configOpen, setConfigOpen] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(STORE_CONFIG_OPEN) !== "false";
-    } catch {
-      return true;
-    }
-  });
-  const [tableOpen, setTableOpen] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(STORE_TABLE_OPEN) !== "false";
-    } catch {
-      return true;
-    }
-  });
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORE_TABLE_OPEN, String(tableOpen));
-    } catch {
-      /* ignore */
-    }
-  }, [tableOpen]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORE_SESSIONS, JSON.stringify(sessions));
-    } catch {
-      /* ignore */
-    }
-  }, [sessions]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORE_FILTERS, JSON.stringify(filters));
-    } catch {
-      /* ignore */
-    }
-  }, [filters]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORE_SETTINGS, JSON.stringify(settings));
-    } catch {
-      /* ignore */
-    }
-  }, [settings]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORE_COLUMNS, JSON.stringify(columns));
-    } catch {
-      /* ignore */
-    }
-  }, [columns]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORE_CONFIG_OPEN, String(configOpen));
-    } catch {
-      /* ignore */
-    }
-  }, [configOpen]);
+  const [sessions, setSessions] = useState<AuthSession[]>(() => structuredClone(DEFAULT_SESSIONS));
+  const [filters, setFilters] = useState<GlobalFilters>(() => ({ ...DEFAULT_FILTERS }));
+  const [settings, setSettings] = useState<AnalyzerSettings>(() => ({ ...DEFAULT_SETTINGS }));
+  const [columns, setColumns] = useState<ColumnVisibility>(() => ({ ...DEFAULT_COLUMN_VISIBILITY }));
+  const [sessionCodeExpanded, setSessionCodeExpanded] = useState<boolean>(false);
+  const [sessionLengthExpanded, setSessionLengthExpanded] = useState<boolean>(false);
+  const [configOpen, setConfigOpen] = useState<boolean>(true);
+  const [tableOpen, setTableOpen] = useState<boolean>(true);
+  const [viewerOpen, setViewerOpen] = useState<boolean>(true);
+  const [dbLoaded, setDbLoaded] = useState<boolean>(false);
 
   const [analyzerState, setAnalyzerState] = useState<AnalyzerState>("stopped");
   const [dropOriginal, setDropOriginal] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState<string>(() => sessions[0]?.id ?? "admin");
   const [rows, setRows] = useState<AuthRequestRow[]>([]);
   const [selectedRowId, setSelectedRowId] = useState<number | null>(null);
+  const [selectedRowIds, setSelectedRowIds] = useState<number[]>([]);
   const [filterCounts, setFilterCounts] = useState<FilterCounts>(EMPTY_FILTER_COUNTS);
   const [pendingCount, setPendingCount] = useState(0);
   const [tableFilter, setTableFilter] = useState<TableFilterState>(DEFAULT_TABLE_FILTER);
   const [searchDraft, setSearchDraft] = useState("");
   const [scopeHosts, setScopeHosts] = useState<string[]>([]);
+  const [vault, setVault] = useState<StoredEndpointBaseline[]>([]);
+  const [vaultSettings, setVaultSettings] = useState<VaultSettings>(() => ({ ...DEFAULT_VAULT_SETTINGS }));
+  const [confirmQueue, setConfirmQueue] = useState<ConfirmQueueItem[]>([]);
+  const [showVaultModal, setShowVaultModal] = useState<boolean>(false);
+  const [showConfirmModal, setShowConfirmModal] = useState<boolean>(false);
+  const [vaultModalTargetId, setVaultModalTargetId] = useState<string | undefined>(undefined);
+  const vaultRef = useRef<StoredEndpointBaseline[]>(vault);
+  vaultRef.current = vault;
+  const vaultSettingsRef = useRef<VaultSettings>(vaultSettings);
+  vaultSettingsRef.current = vaultSettings;
+  const pendingVaultUpdatesRef = useRef<Set<number>>(new Set());
 
   // Message Viewer state (Bottom Pane)
   const [compareView, setCompareView] = useState(false);
@@ -212,7 +157,6 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
   const [editingTokenId, setEditingTokenId] = useState<string | null>(null);
   const [showTableFilters, setShowTableFilters] = useState(false);
   const [showColumnsModal, setShowColumnsModal] = useState(false);
-  const [showExportModal, setShowExportModal] = useState(false);
   const [showHelpModal, setShowHelpModal] = useState(false);
   const [promptModal, setPromptModal] = useState<{
     title: string;
@@ -221,12 +165,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
     placeholder?: string;
     onSubmit: (val: string) => void;
   } | null>(null);
-  const [tokenPromptQueue, setTokenPromptQueue] = useState<{
-    title: string;
-    label: string;
-    initialValue: string;
-    resolve: (v: string | null) => void;
-  } | null>(null);
+  const [tokenPromptQueue, setTokenPromptQueue] = useState<TokenPromptItem[]>([]);
   const [newSessionModal, setNewSessionModal] = useState<{ initialName: string; initialColor: string } | null>(null);
 
   const headerReplaceRef = useRef<HTMLTextAreaElement>(null);
@@ -242,19 +181,146 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
   dropOriginalRef.current = dropOriginal;
   const analyzerStateRef = useRef(analyzerState);
   analyzerStateRef.current = analyzerState;
+  const scopeHostsRef = useRef(scopeHosts);
+  scopeHostsRef.current = scopeHosts;
   const nextRowIdRef = useRef(1);
   const processedHistoryIds = useRef(new Set<number>()).current;
+  const nextPromptIdRef = useRef(1);
+  const settledPromptIds = useRef(new Set<number>()).current;
+  const taskQueueRef = useRef<Array<{ item: HistoryItem; manualBypassFilter: boolean }>>([]);
+  const activeWorkersRef = useRef(0);
+  const dbLoadedRef = useRef(false);
+  const configDirtyRef = useRef(false);
+  const rowsDirtyRef = useRef(false);
+  const latestConfigJsonRef = useRef("");
+  const latestRowsJsonRef = useRef("");
+  const rowsSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Load persisted Auth Analyzer config and captured rows from this project's .bpdb database
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      run<{ present: boolean; config: unknown }>(["auth-analyzer", "show"], { project }),
+      run<{ present: boolean; data: unknown }>(["auth-analyzer", "rows"], { project }),
+    ])
+      .then(([cfgRes, rowsRes]) => {
+        if (cancelled) return;
+        if (cfgRes.present && cfgRes.config) {
+          const cfg = normalizePersistedConfig(cfgRes.config);
+          setSessions(cfg.sessions);
+          setFilters(cfg.filters);
+          setSettings(cfg.settings);
+          setColumns(cfg.columns);
+          setConfigOpen(cfg.configOpen);
+          setTableOpen(cfg.tableOpen);
+          setViewerOpen(cfg.viewerOpen);
+          setActiveSessionId(cfg.activeSessionId);
+          if (cfg.vault) setVault(cfg.vault);
+          if (cfg.vaultSettings) setVaultSettings(cfg.vaultSettings);
+          setPane2Session((cur) =>
+            cfg.sessions.some((s) => s.id === cur) ? cur : (cfg.sessions[0]?.id ?? "original"),
+          );
+          latestConfigJsonRef.current = JSON.stringify(cfg);
+        }
+        if (rowsRes.present && rowsRes.data) {
+          const savedRows = normalizePersistedRows(rowsRes.data);
+          nextRowIdRef.current = savedRows.nextRowId;
+          processedHistoryIds.clear();
+          for (const id of savedRows.processedHistoryIds) processedHistoryIds.add(id);
+          setRows(savedRows.rows);
+          setSelectedRowId((cur) => cur ?? savedRows.rows[0]?.id ?? null);
+          latestRowsJsonRef.current = JSON.stringify(savedRows);
+        }
+        dbLoadedRef.current = true;
+        setDbLoaded(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        dbLoadedRef.current = true;
+        setDbLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+      if (configDirtyRef.current && latestConfigJsonRef.current) {
+        void run(["auth-analyzer", "save"], { project, stdin: latestConfigJsonRef.current }).catch(() => {});
+      }
+      if (rowsDirtyRef.current && latestRowsJsonRef.current) {
+        void run(["auth-analyzer", "save-rows"], { project, stdin: latestRowsJsonRef.current }).catch(() => {});
+      }
+    };
+  }, [project, processedHistoryIds]);
+
+  // Save Auth Analyzer config permanently to this project's .bpdb whenever it changes
+  useEffect(() => {
+    if (!dbLoaded) return;
+    const payload = JSON.stringify({
+      v: 1,
+      sessions,
+      filters,
+      settings,
+      columns,
+      configOpen,
+      tableOpen,
+      viewerOpen,
+      activeSessionId,
+      vault,
+      vaultSettings,
+    });
+    if (payload === latestConfigJsonRef.current) return;
+    latestConfigJsonRef.current = payload;
+    configDirtyRef.current = true;
+    const t = setTimeout(() => {
+      configDirtyRef.current = false;
+      void run(["auth-analyzer", "save"], { project, stdin: payload }).catch(() => {});
+    }, 350);
+    return () => clearTimeout(t);
+  }, [dbLoaded, project, sessions, filters, settings, columns, configOpen, tableOpen, viewerOpen, activeSessionId, vault, vaultSettings]);
+
+  // Save captured endpoint rows to this project's .bpdb (debounced; Clear writes immediately)
+  useEffect(() => {
+    if (!dbLoaded) return;
+    const payload = JSON.stringify(
+      capRowsForStorage(rows, Array.from(processedHistoryIds), nextRowIdRef.current),
+    );
+    if (payload === latestRowsJsonRef.current) return;
+    latestRowsJsonRef.current = payload;
+    rowsDirtyRef.current = true;
+    if (rowsSaveTimerRef.current) clearTimeout(rowsSaveTimerRef.current);
+    rowsSaveTimerRef.current = setTimeout(() => {
+      rowsSaveTimerRef.current = null;
+      rowsDirtyRef.current = false;
+      void run(["auth-analyzer", "save-rows"], { project, stdin: payload }).catch(() => {});
+    }, 600);
+    return () => {
+      if (rowsSaveTimerRef.current) {
+        clearTimeout(rowsSaveTimerRef.current);
+        rowsSaveTimerRef.current = null;
+      }
+    };
+  }, [dbLoaded, project, rows, processedHistoryIds]);
 
   const askForTokenInput = useCallback((sessionName: string, tokenName: string): Promise<string | null> => {
     return new Promise((resolve) => {
-      setTokenPromptQueue({
+      const item: TokenPromptItem = {
+        id: nextPromptIdRef.current++,
         title: "Parameter Prompt for Input",
         label: `Session "${sessionName}" — Enter value for parameter "${tokenName}"`,
         initialValue: "",
         resolve,
-      });
+      };
+      setTokenPromptQueue((prev) => [...prev, item]);
     });
   }, []);
+
+  const settleTokenPrompt = useCallback(
+    (item: TokenPromptItem, value: string | null) => {
+      if (settledPromptIds.has(item.id)) return;
+      settledPromptIds.add(item.id);
+      item.resolve(value);
+      setTokenPromptQueue((prev) => prev.filter((x) => x.id !== item.id));
+    },
+    [settledPromptIds],
+  );
 
   // Load engagement scope whenever view becomes active or analyzer starts
   useEffect(() => {
@@ -273,13 +339,60 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
     shouldPollHistory,
   );
 
+  const saveRowsToVault = useCallback(
+    (targetRows: AuthRequestRow[]) => {
+      if (targetRows.length === 0) return;
+      const now = Date.now();
+      const baselines: StoredEndpointBaseline[] = targetRows.map((row, i) => ({
+        id: `vault-${now}-${i}-${Math.random().toString(36).slice(2, 7)}`,
+        endpointKey: getEndpointKey(row.method, row.url),
+        method: row.method,
+        url: row.url,
+        host: row.host,
+        path: row.path,
+        storedAt: new Date().toISOString(),
+        originalStatus: row.originalStatus,
+        originalLength: row.originalLength,
+        rawRequest: row.rawRequest,
+        rawResponse: row.rawResponse,
+        responses: structuredClone(row.responses),
+        comment: row.comment,
+      }));
+      setVault((prev) => {
+        const next = [...prev];
+        for (const b of baselines) {
+          const existingIdx = next.findIndex((v) => v.endpointKey === b.endpointKey);
+          if (existingIdx >= 0) {
+            next[existingIdx] = b;
+          } else {
+            next.unshift(b);
+          }
+        }
+        return next;
+      });
+      if (baselines.length === 1) {
+        app.toast(`Saved "${baselines[0].endpointKey}" to Baseline Vault`);
+      } else {
+        app.toast(`Saved ${baselines.length} endpoints to Baseline Vault`);
+      }
+    },
+    [app],
+  );
+
+  const saveRowToVault = useCallback(
+    (row: AuthRequestRow, customComment?: string) => {
+      saveRowsToVault([customComment !== undefined ? { ...row, comment: customComment } : row]);
+    },
+    [saveRowsToVault],
+  );
+
   const analyzeEntry = useCallback(
     async (candidate: HistoryItem, manualBypassFilter = false) => {
       const curState = analyzerStateRef.current;
       const curFilters = filtersRef.current;
       const curSettings = settingsRef.current;
 
-      // Always check Live Proxy Sync if proxy or liveProxySyncFromAllTools is enabled
+      // Always check Live Proxy Sync on incoming proxy traffic
       let rawEntry: HistoryEntry | null = null;
       const ensureDetail = async (): Promise<HistoryEntry> => {
         if (rawEntry) return rawEntry;
@@ -307,15 +420,12 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
       }
 
       if (!manualBypassFilter || curSettings.applyFilterOnManualRepeat) {
-        const failedFilter = evaluateGlobalFilters(candidate, curFilters, scopeHosts);
+        const failedFilter = evaluateGlobalFilters(candidate, curFilters, scopeHostsRef.current);
         if (failedFilter) {
           setFilterCounts((c) => ({ ...c, [failedFilter]: c[failedFilter] + 1 }));
           // Still evaluate Live Proxy Sync on filtered proxy traffic if it matches trigger rules
           const hasSyncRules = sessionsRef.current.some((s) => s.autoSyncList.length > 0);
-          if (
-            hasSyncRules &&
-            (candidate.source.toLowerCase() === "proxy" || curSettings.liveProxySyncFromAllTools)
-          ) {
+          if (hasSyncRules && candidate.source.toLowerCase() === "proxy") {
             try {
               const det = await ensureDetail();
               const syncRes = extractLiveProxySyncFromRequest(bodyText(det.request), candidate.url, sessionsRef.current);
@@ -338,9 +448,9 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         const origRawResp = dropOrig ? "" : rawResponse(detail);
         const origLen = dropOrig ? null : (detail.response ? origBody.length : candidate.resp_body_length);
 
-        // Trigger Live Proxy Sync on incoming request
+        // Trigger Live Proxy Sync on incoming proxy request
         let workingSessions = sessionsRef.current;
-        if (candidate.source.toLowerCase() === "proxy" || curSettings.liveProxySyncFromAllTools) {
+        if (candidate.source.toLowerCase() === "proxy") {
           const syncRes = extractLiveProxySyncFromRequest(rawReq, candidate.url, workingSessions);
           if (syncRes.updates.length > 0) {
             workingSessions = syncRes.sessions;
@@ -430,7 +540,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
               ? `${resp.http_version ?? "HTTP/1.1"} ${resp.status} ${resp.reason ?? ""}\r\n${sessHeaders.join("\r\n")}\r\n\r\n${sessBody}`
               : "";
             const sessStatus = resp?.status ?? null;
-            const sessLen = resp ? (resp.raw_length ?? sessBody.length) : null;
+            const sessLen = resp ? sessBody.length : null;
 
             // Extract tokens (Auto Extract / From To String) from session response
             for (const tok of sess.tokens) {
@@ -511,14 +621,95 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         };
         setRows((prev) => [newRow, ...prev]);
         setSelectedRowId((cur) => cur ?? rowId);
+        if (pendingVaultUpdatesRef.current.has(candidate.id)) {
+          pendingVaultUpdatesRef.current.delete(candidate.id);
+          saveRowToVault(newRow);
+        }
       } catch {
         /* ignore transient history fetch errors */
       } finally {
         setPendingCount((n) => Math.max(0, n - 1));
       }
     },
-    [askForTokenInput, scopeHosts],
+    [askForTokenInput, saveRowToVault],
   );
+
+  const pumpQueue = useCallback(() => {
+    const limit = effectiveConcurrency(settingsRef.current, sessionsRef.current);
+    while (activeWorkersRef.current < limit && taskQueueRef.current.length > 0) {
+      const next = taskQueueRef.current.shift()!;
+      activeWorkersRef.current += 1;
+      void analyzeEntry(next.item, next.manualBypassFilter).finally(() => {
+        activeWorkersRef.current = Math.max(0, activeWorkersRef.current - 1);
+        pumpQueue();
+      });
+    }
+  }, [analyzeEntry]);
+
+  const enqueueAnalysis = useCallback(
+    (item: HistoryItem, manualBypassFilter = false) => {
+      if (!manualBypassFilter && vaultRef.current.length > 0) {
+        const epKey = getEndpointKey(item.method, item.url);
+        const matched = vaultRef.current.find((v) => v.endpointKey === epKey);
+        if (matched) {
+          if (vaultSettingsRef.current.duplicateHandling === "queue") {
+            const queueItem: ConfirmQueueItem = {
+              id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              candidate: item,
+              matchedBaseline: matched,
+              enqueuedAt: new Date().toLocaleTimeString(),
+            };
+            setConfirmQueue((prev) => {
+              if (prev.some((p) => p.candidate.id === item.id)) return prev;
+              return [...prev, queueItem];
+            });
+            return;
+          } else if (vaultSettingsRef.current.autoReplaceOnRun) {
+            pendingVaultUpdatesRef.current.add(item.id);
+          }
+        }
+      }
+      taskQueueRef.current.push({ item, manualBypassFilter });
+      pumpQueue();
+    },
+    [pumpQueue],
+  );
+
+  const handleAcceptConfirmItem = useCallback(
+    (item: ConfirmQueueItem, replaceBaseline: boolean) => {
+      setConfirmQueue((prev) => prev.filter((q) => q.id !== item.id));
+      if (replaceBaseline) {
+        pendingVaultUpdatesRef.current.add(item.candidate.id);
+      }
+      taskQueueRef.current.push({ item: item.candidate, manualBypassFilter: true });
+      pumpQueue();
+    },
+    [pumpQueue],
+  );
+
+  const handleRejectConfirmItem = useCallback((item: ConfirmQueueItem) => {
+    setConfirmQueue((prev) => prev.filter((q) => q.id !== item.id));
+  }, []);
+
+  const handleAcceptAllConfirm = useCallback(
+    (replaceBaseline: boolean) => {
+      setConfirmQueue((prev) => {
+        for (const item of prev) {
+          if (replaceBaseline) {
+            pendingVaultUpdatesRef.current.add(item.candidate.id);
+          }
+          taskQueueRef.current.push({ item: item.candidate, manualBypassFilter: true });
+        }
+        pumpQueue();
+        return [];
+      });
+    },
+    [pumpQueue],
+  );
+
+  const handleRejectAllConfirm = useCallback(() => {
+    setConfirmQueue([]);
+  }, []);
 
   // Process newly arrived history entries while running
   useEffect(() => {
@@ -528,10 +719,10 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
     for (const h of ordered) {
       if (!processedHistoryIds.has(h.id)) {
         processedHistoryIds.add(h.id);
-        void analyzeEntry(h);
+        enqueueAnalysis(h);
       }
     }
-  }, [historyData, analyzerState, analyzeEntry, processedHistoryIds]);
+  }, [historyData, analyzerState, enqueueAnalysis, processedHistoryIds]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
   const updateActiveSession = (updater: (s: AuthSession) => AuthSession) => {
@@ -666,8 +857,52 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
     openMenu(e, items);
   };
 
+  const autoSetParametersForRow = (row: AuthRequestRow) => {
+    if (!activeSession) {
+      app.toast("Select a session first.", "error");
+      return;
+    }
+    const res = autoDetectParametersFromRequest(
+      row.rawRequest,
+      row.url,
+      activeSession.tokens,
+      settings.autoSetParamStaticPatterns,
+      settings.autoSetParamDynamicPatterns,
+    );
+    if (res.added.length === 0) {
+      app.toast(`No new parameters matched Static/Dynamic patterns for "${activeSession.name}".`);
+      return;
+    }
+    updateActiveSession((s) => ({ ...s, tokens: res.tokens }));
+    app.toast(
+      `Added ${res.added.length} parameter(s) to "${activeSession.name}": ${res.added.map((t) => t.name).join(", ")}`,
+    );
+  };
+
+  const resetTokenValue = (sessionId: string, tok: TokenConfig) => {
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId
+          ? {
+              ...s,
+              tokens: s.tokens.map((t) =>
+                t.id === tok.id ? { ...t, currentValue: null, lastExtractedAt: null, sourceHistoryId: null } : t,
+              ),
+            }
+          : s,
+      ),
+    );
+    app.toast(`Cleared cached value for "${tok.name}". Re-run traffic to capture a fresh value.`);
+  };
+
   const openRowMenu = (e: React.MouseEvent, row: AuthRequestRow) => {
     setSelectedRowId(row.id);
+    const effectiveSelectedIds = selectedRowIds.includes(row.id) ? selectedRowIds : [row.id];
+    if (!selectedRowIds.includes(row.id)) {
+      setSelectedRowIds([row.id]);
+    }
+    const targetRows = rows.filter((r) => effectiveSelectedIds.includes(r.id));
+    const markedRows = rows.filter((r) => r.marked);
     const items: (MenuItem | "-")[] = [
       {
         label: row.marked ? "Unmark Row" : "Mark Row",
@@ -684,11 +919,26 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
               setRows((prev) => prev.map((r) => (r.id === row.id ? { ...r, comment: val } : r))),
           }),
       },
+      {
+        label:
+          targetRows.length > 1
+            ? `📦 Save ${targetRows.length} Selected to Vault`
+            : "📦 Save to Vault (Store Baseline)",
+        action: () => saveRowsToVault(targetRows.length > 0 ? targetRows : [row]),
+      },
+      ...(markedRows.length > 0 && (markedRows.length > 1 || markedRows[0]?.id !== row.id)
+        ? [
+            {
+              label: `📦 Save Marked Rows to Vault (${markedRows.length})`,
+              action: () => saveRowsToVault(markedRows),
+            } satisfies MenuItem,
+          ]
+        : []),
       "-",
       {
         label: "Repeat Request",
         action: () => {
-          void analyzeEntry(
+          enqueueAnalysis(
             {
               id: row.historyId,
               time: "",
@@ -709,6 +959,11 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         },
       },
       {
+        label: `Auto Set Parameters (${activeSession?.name ?? "Session"})`,
+        disabled: !activeSession || !isStopped,
+        action: () => autoSetParametersForRow(row),
+      },
+      {
         label: "Send Original to Replay",
         action: () =>
           app.sendToRepeater({
@@ -717,6 +972,47 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
             title: `Auth #${row.id}`,
           }),
       },
+      ...organiserMenuItems(
+        app.organiser.collections,
+        (collectionId) =>
+          app.sendToOrganiser({
+            rawRequest: row.rawRequest,
+            rawResponse: row.rawResponse,
+            target: originOf(row.url),
+            url: row.url,
+            tool: "Auth Analyzer",
+            statusCode: row.originalStatus ?? null,
+            length: row.originalLength ?? null,
+            collectionId,
+          }),
+        "Send Original to Organiser",
+      ),
+      ...sessions
+        .filter((s) => Boolean(row.responses[s.id]?.rawRequest))
+        .flatMap((s) => [
+          {
+            label: `Send "${s.name}" Request to Replay`,
+            action: () =>
+              app.sendToRepeater({
+                raw: row.responses[s.id].rawRequest,
+                target: originOf(row.url),
+                title: `Auth #${row.id} (${s.name})`,
+              }),
+          },
+          {
+            label: `Send "${s.name}" Request to Organiser`,
+            action: () =>
+              app.sendToOrganiser({
+                rawRequest: row.responses[s.id].rawRequest,
+                rawResponse: row.responses[s.id].rawResponse ?? "",
+                target: originOf(row.url),
+                url: row.url,
+                tool: `Auth Analyzer (${s.name})`,
+                statusCode: row.responses[s.id].statusCode ?? null,
+                length: row.responses[s.id].length ?? null,
+              }),
+          },
+        ]),
       {
         label: "Send Original Response to Diff",
         disabled: !row.rawResponse,
@@ -798,11 +1094,254 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
           ? "Paused (⏸) — click for Manual Only"
           : "Play / Manual Only (▶) — click for All Traffic";
 
+  const renderRequestTable = () => (
+    <div className="aa-table-wrap">
+      <table className="aa-table">
+        <thead>
+          <tr>
+            {columns.id && <th>ID</th>}
+            {columns.method && <th>Method</th>}
+            {columns.host && <th>Host</th>}
+            {columns.path && <th>Path</th>}
+            {columns.origCode && (
+              <th className="right aa-expandable-hdr">
+                <span className="aa-hdr-content">
+                  <span>Code</span>
+                  {columns.sessionCode && sessions.length > 0 && (
+                    <button
+                      type="button"
+                      className={`aa-col-expand-btn ${sessionCodeExpanded ? "active" : ""}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSessionCodeExpanded((v) => !v);
+                      }}
+                      title={sessionCodeExpanded ? "Collapse session code columns" : "Expand all session code columns"}
+                      aria-label={sessionCodeExpanded ? "Collapse session code columns" : "Expand all session code columns"}
+                    >
+                      {sessionCodeExpanded ? "▾" : "▸"}
+                    </button>
+                  )}
+                </span>
+              </th>
+            )}
+            {columns.sessionCode &&
+              (sessionCodeExpanded || !columns.origCode) &&
+              sessions.map((s) => (
+                <th
+                  key={`hc-${s.id}`}
+                  className="right aa-session-col-hdr"
+                  style={{
+                    color: s.color,
+                    borderTop: `2px solid ${s.color}`,
+                    backgroundColor: `color-mix(in srgb, ${s.color} 12%, var(--panel-2))`,
+                  }}
+                  title={`Session ${s.name} HTTP Status Code`}
+                >
+                  {s.name} Code
+                </th>
+              ))}
+            {columns.origLength && (
+              <th className="right aa-expandable-hdr">
+                <span className="aa-hdr-content">
+                  <span>Length</span>
+                  {columns.sessionLength && sessions.length > 0 && (
+                    <button
+                      type="button"
+                      className={`aa-col-expand-btn ${sessionLengthExpanded ? "active" : ""}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSessionLengthExpanded((v) => !v);
+                      }}
+                      title={sessionLengthExpanded ? "Collapse session length columns" : "Expand all session length columns"}
+                      aria-label={sessionLengthExpanded ? "Collapse session length columns" : "Expand all session length columns"}
+                    >
+                      {sessionLengthExpanded ? "▾" : "▸"}
+                    </button>
+                  )}
+                </span>
+              </th>
+            )}
+            {columns.sessionLength &&
+              (sessionLengthExpanded || !columns.origLength) &&
+              sessions.map((s) => (
+                <th
+                  key={`hl-${s.id}`}
+                  className="right aa-session-col-hdr"
+                  style={{
+                    color: s.color,
+                    borderTop: `2px solid ${s.color}`,
+                    backgroundColor: `color-mix(in srgb, ${s.color} 12%, var(--panel-2))`,
+                  }}
+                  title={`Session ${s.name} Response Body Length`}
+                >
+                  {s.name} Length
+                </th>
+              ))}
+            {columns.sessionDiff &&
+              sessions.map((s) => (
+                <th key={`hd-${s.id}`} className="right" style={{ color: s.color }}>
+                  {s.name} Diff
+                </th>
+              ))}
+            {columns.sessionStatus &&
+              sessions.map((s) => (
+                <th key={`hs-${s.id}`} className="center" style={{ color: s.color }}>
+                  {s.name} Status
+                </th>
+              ))}
+            {columns.comment && <th>Comment</th>}
+          </tr>
+        </thead>
+        <tbody>
+          {filteredRows.map((row, rowIdx) => {
+            const sel = row.id === selectedRowId || selectedRowIds.includes(row.id);
+            return (
+              <tr
+                key={row.id}
+                className={`${sel ? "selected" : ""} ${row.marked ? "aa-marked" : ""}`}
+                onClick={(e) => {
+                  if (e.shiftKey && selectedRowId != null) {
+                    const anchorIdx = filteredRows.findIndex((r) => r.id === selectedRowId);
+                    if (anchorIdx >= 0) {
+                      const [lo, hi] = anchorIdx < rowIdx ? [anchorIdx, rowIdx] : [rowIdx, anchorIdx];
+                      setSelectedRowIds(filteredRows.slice(lo, hi + 1).map((r) => r.id));
+                      return;
+                    }
+                  }
+                  if (e.ctrlKey || e.metaKey) {
+                    setSelectedRowId(row.id);
+                    setSelectedRowIds((prev) =>
+                      prev.includes(row.id) ? prev.filter((id) => id !== row.id) : [...prev, row.id],
+                    );
+                    return;
+                  }
+                  setSelectedRowId(row.id);
+                  setSelectedRowIds([row.id]);
+                }}
+                onContextMenu={(e) => openRowMenu(e, row)}
+              >
+                {columns.id && (
+                  <td className="mono">
+                    {row.marked ? "★ " : ""}
+                    {row.id}
+                  </td>
+                )}
+                {columns.method && (
+                  <td>
+                    <span className="method">{row.method}</span>
+                  </td>
+                )}
+                {columns.host && (
+                  <td className="ellipsis" style={{ maxWidth: 160 }} title={row.host}>
+                    {row.host}
+                  </td>
+                )}
+                {columns.path && (
+                  <td className="ellipsis mono" style={{ maxWidth: 340 }} title={row.url}>
+                    {row.path}
+                  </td>
+                )}
+                {columns.origCode && (
+                  <td className={`right ${statusClass(row.originalStatus)}`}>
+                    {row.originalStatus ?? "—"}
+                  </td>
+                )}
+                {columns.sessionCode &&
+                  (sessionCodeExpanded || !columns.origCode) &&
+                  sessions.map((s) => {
+                    const r = row.responses[s.id];
+                    return (
+                      <td
+                        key={`rc-${s.id}`}
+                        className={`right ${statusClass(r?.status ?? null)} aa-session-col-cell`}
+                        style={{
+                          backgroundColor: `color-mix(in srgb, ${s.color} 4%, transparent)`,
+                        }}
+                      >
+                        {r?.status ?? "—"}
+                      </td>
+                    );
+                  })}
+                {columns.origLength && (
+                  <td className="right muted">{row.originalLength ?? "—"}</td>
+                )}
+                {columns.sessionLength &&
+                  (sessionLengthExpanded || !columns.origLength) &&
+                  sessions.map((s) => {
+                    const r = row.responses[s.id];
+                    return (
+                      <td
+                        key={`rl-${s.id}`}
+                        className="right muted aa-session-col-cell"
+                        style={{
+                          backgroundColor: `color-mix(in srgb, ${s.color} 4%, transparent)`,
+                        }}
+                      >
+                        {r?.length ?? "—"}
+                      </td>
+                    );
+                  })}
+                {columns.sessionDiff &&
+                  sessions.map((s) => {
+                    const r = row.responses[s.id];
+                    const d =
+                      row.originalLength != null && r?.length != null
+                        ? row.originalLength - r.length
+                        : null;
+                    return (
+                      <td key={`rd-${s.id}`} className="right muted">
+                        {d ?? "—"}
+                      </td>
+                    );
+                  })}
+                {columns.sessionStatus &&
+                  sessions.map((s) => {
+                    const r = row.responses[s.id];
+                    const st = r?.bypassStatus ?? "NA";
+                    return (
+                      <td key={`rs-${s.id}`} className="center" title={r?.infoText || r?.error}>
+                        <span className={bypassBadgeClass(st)}>{st === "NA" ? "N/A" : st}</span>
+                      </td>
+                    );
+                  })}
+                {columns.comment && (
+                  <td className="ellipsis note" style={{ maxWidth: 160 }} title={row.comment}>
+                    {row.comment}
+                  </td>
+                )}
+              </tr>
+            );
+          })}
+          {filteredRows.length === 0 && (
+            <tr>
+              <td colSpan={32} className="muted center" style={{ padding: 36 }}>
+                {isStopped
+                  ? 'Click "Analyzer Stopped" to start analyzing requests across your configured sessions.'
+                  : "Analyzer listening. Browse through the proxy (or Replay requests if Only Proxy Traffic is unchecked)."}
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+
   return (
     <div className="col fill aa-root">
       {/* Always-visible slim top bar */}
       <div className="aa-topbar">
         <div className="aa-ctrl-group">
+          <button
+            type="button"
+            className="btn small aa-vault-btn"
+            onClick={() => {
+              setVaultModalTargetId(undefined);
+              setShowVaultModal(true);
+            }}
+            title="Endpoint Baseline Vault — Stored results & reference benchmarks"
+          >
+            📦 Vault{vault.length > 0 ? ` (${vault.length})` : ""}
+          </button>
           <button
             type="button"
             className={`btn small aa-start-btn ${!isStopped ? "primary" : ""}`}
@@ -853,6 +1392,19 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         </div>
 
         <div className="aa-right-ctrls">
+          <button
+            type="button"
+            className={`btn small aa-confirm-btn ${confirmQueue.length > 0 ? "active" : ""}`}
+            onClick={() => setShowConfirmModal(true)}
+            title={
+              confirmQueue.length > 0
+                ? `${confirmQueue.length} duplicate requests waiting for confirmation`
+                : `Duplicate Review Queue & Settings (${vaultSettings.duplicateHandling === "direct" ? "Direct Mode" : "Queue Mode"})`
+            }
+            aria-label="Duplicate Endpoint Confirmation"
+          >
+            {confirmQueue.length > 0 ? `⚠️ Confirm (${confirmQueue.length})` : "Confirm"}
+          </button>
           <form
             className="row"
             style={{ gap: 4 }}
@@ -877,36 +1429,40 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
             className={`btn small ${activeFilterNotice ? "primary" : ""}`}
             onClick={() => setShowTableFilters(true)}
             title="Table Filters & Search Options"
+            aria-label="Table Filters & Search Options"
           >
-            ⏚ Filters
+            ⏚
           </button>
           <button
             type="button"
             className="btn small"
             onClick={() => setShowColumnsModal(true)}
             title="Show / Hide Columns"
+            aria-label="Show / Hide Columns"
           >
-            ⚙ Columns
+            ⚙
           </button>
           <button
             type="button"
             className="btn small"
             onClick={() => {
+              if (rowsSaveTimerRef.current) {
+                clearTimeout(rowsSaveTimerRef.current);
+                rowsSaveTimerRef.current = null;
+              }
               setRows([]);
               setSelectedRowId(null);
+              setSelectedRowIds([]);
+              const payload = JSON.stringify(
+                capRowsForStorage([], Array.from(processedHistoryIds), nextRowIdRef.current),
+              );
+              latestRowsJsonRef.current = payload;
+              rowsDirtyRef.current = false;
+              void run(["auth-analyzer", "save-rows"], { project, stdin: payload }).catch(() => {});
             }}
-            title="Clear Table"
+            title="Clear Table (also erases saved rows from project database)"
           >
             Clear
-          </button>
-          <button
-            type="button"
-            className="btn small"
-            disabled={filteredRows.length === 0}
-            onClick={() => setShowExportModal(true)}
-            title="Export Table Data"
-          >
-            Export
           </button>
           <button
             type="button"
@@ -922,7 +1478,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
 
       {/* Collapsible 3-Column Configuration Panel */}
       {configOpen && (
-        <div className="aa-config-panel">
+        <div className={`aa-config-panel ${!tableOpen && !viewerOpen ? "aa-config-expanded" : ""}`}>
           {/* Column 1: Left Action Stack */}
           <div className="aa-config-controls">
             <button
@@ -1227,6 +1783,21 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                   >
                     Add Parameter
                   </button>
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={!selectedRow}
+                    title={
+                      selectedRow
+                        ? "Auto-detect parameters from selected request using Static/Dynamic patterns in Settings"
+                        : "Select a row in the table first to auto-detect parameters"
+                    }
+                    onClick={() => {
+                      if (selectedRow) autoSetParametersForRow(selectedRow);
+                    }}
+                  >
+                    Auto Set Params
+                  </button>
                   <button type="button" className="btn small" onClick={() => setShowMatchReplace(true)}>
                     Match and Replace{activeSession.matchAndReplaceList.length > 0 ? ` (${activeSession.matchAndReplaceList.length})` : ""}
                   </button>
@@ -1296,18 +1867,10 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                         <button
                           type="button"
                           className="btn tiny"
-                          disabled={!tok.sourceHistoryId}
-                          title="Refresh token value from last source request"
+                          disabled={tok.currentValue === null && !tok.lastExtractedAt && !tok.sourceHistoryId}
+                          title="Clear cached value so next intercepted request catches a fresh one"
                           onClick={() => {
-                            if (!tok.sourceHistoryId) return;
-                            void analyzeEntry({
-                              id: tok.sourceHistoryId,
-                              source: "manual",
-                              method: "GET",
-                              url: "",
-                              status: 200,
-                              resp_body_length: 0,
-                            } as TrafficCandidateLike as HistoryItem, true);
+                            if (activeSession) resetTokenValue(activeSession.id, tok);
                           }}
                         >
                           ↻
@@ -1321,7 +1884,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                             updateActiveSession((s) => ({
                               ...s,
                               tokens: s.tokens.map((t) =>
-                                t.id === tok.id ? { ...t, currentValue: null, lastExtractedAt: null } : t,
+                                t.id === tok.id ? { ...t, currentValue: null, lastExtractedAt: null, sourceHistoryId: null } : t,
                               ),
                             }))
                           }
@@ -1518,149 +2081,13 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         </div>
       )}
 
-      {/* Vertical Split / Full Viewer */}
-      <div className="col fill" style={{ overflow: "hidden" }}>
-        {tableOpen ? (
+      {/* Vertical Split / Collapsible Table & Viewer */}
+      {tableOpen && viewerOpen ? (
+        <div className="col fill" style={{ overflow: "hidden" }}>
           <Split id="auth-analyzer-main" dir="col" initial={0.5}>
             {/* Top Pane: Request Table */}
             <div className="col fill">
-              <div className="aa-table-wrap">
-                <table className="aa-table">
-                  <thead>
-                    <tr>
-                      {columns.id && <th>ID</th>}
-                      {columns.method && <th>Method</th>}
-                      {columns.host && <th>Host</th>}
-                      {columns.path && <th>Path</th>}
-                      {columns.origCode && <th className="right">Code</th>}
-                      {columns.sessionCode &&
-                        sessions.map((s) => (
-                          <th key={`hc-${s.id}`} className="right" style={{ color: s.color }}>
-                            {s.name} Code
-                          </th>
-                        ))}
-                      {columns.origLength && <th className="right">Length</th>}
-                      {columns.sessionLength &&
-                        sessions.map((s) => (
-                          <th key={`hl-${s.id}`} className="right" style={{ color: s.color }}>
-                            {s.name} Length
-                          </th>
-                        ))}
-                      {columns.sessionDiff &&
-                        sessions.map((s) => (
-                          <th key={`hd-${s.id}`} className="right" style={{ color: s.color }}>
-                            {s.name} Diff
-                          </th>
-                        ))}
-                      {columns.sessionStatus &&
-                        sessions.map((s) => (
-                          <th key={`hs-${s.id}`} className="center" style={{ color: s.color }}>
-                            {s.name} Status
-                          </th>
-                        ))}
-                      {columns.comment && <th>Comment</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredRows.map((row) => {
-                      const sel = row.id === selectedRowId;
-                      return (
-                        <tr
-                          key={row.id}
-                          className={`${sel ? "selected" : ""} ${row.marked ? "aa-marked" : ""}`}
-                          onClick={() => setSelectedRowId(row.id)}
-                          onContextMenu={(e) => openRowMenu(e, row)}
-                        >
-                          {columns.id && (
-                            <td className="mono">
-                              {row.marked ? "★ " : ""}
-                              {row.id}
-                            </td>
-                          )}
-                          {columns.method && (
-                            <td>
-                              <span className="method">{row.method}</span>
-                            </td>
-                          )}
-                          {columns.host && (
-                            <td className="ellipsis" style={{ maxWidth: 160 }} title={row.host}>
-                              {row.host}
-                            </td>
-                          )}
-                          {columns.path && (
-                            <td className="ellipsis mono" style={{ maxWidth: 340 }} title={row.url}>
-                              {row.path}
-                            </td>
-                          )}
-                          {columns.origCode && (
-                            <td className={`right ${statusClass(row.originalStatus)}`}>
-                              {row.originalStatus ?? "—"}
-                            </td>
-                          )}
-                          {columns.sessionCode &&
-                            sessions.map((s) => {
-                              const r = row.responses[s.id];
-                              return (
-                                <td key={`rc-${s.id}`} className={`right ${statusClass(r?.status ?? null)}`}>
-                                  {r?.status ?? "—"}
-                                </td>
-                              );
-                            })}
-                          {columns.origLength && (
-                            <td className="right muted">{row.originalLength ?? "—"}</td>
-                          )}
-                          {columns.sessionLength &&
-                            sessions.map((s) => {
-                              const r = row.responses[s.id];
-                              return (
-                                <td key={`rl-${s.id}`} className="right muted">
-                                  {r?.length ?? "—"}
-                                </td>
-                              );
-                            })}
-                          {columns.sessionDiff &&
-                            sessions.map((s) => {
-                              const r = row.responses[s.id];
-                              const d =
-                                row.originalLength != null && r?.length != null
-                                  ? row.originalLength - r.length
-                                  : null;
-                              return (
-                                <td key={`rd-${s.id}`} className="right muted">
-                                  {d ?? "—"}
-                                </td>
-                              );
-                            })}
-                          {columns.sessionStatus &&
-                            sessions.map((s) => {
-                              const r = row.responses[s.id];
-                              const st = r?.bypassStatus ?? "NA";
-                              return (
-                                <td key={`rs-${s.id}`} className="center" title={r?.infoText || r?.error}>
-                                  <span className={bypassBadgeClass(st)}>{st === "NA" ? "N/A" : st}</span>
-                                </td>
-                              );
-                            })}
-                          {columns.comment && (
-                            <td className="ellipsis note" style={{ maxWidth: 160 }} title={row.comment}>
-                              {row.comment}
-                            </td>
-                          )}
-                        </tr>
-                      );
-                    })}
-                    {filteredRows.length === 0 && (
-                      <tr>
-                        <td colSpan={32} className="muted center" style={{ padding: 36 }}>
-                          {isStopped
-                            ? 'Click "Analyzer Stopped" to start analyzing requests across your configured sessions.'
-                            : "Analyzer listening. Browse through the proxy (or Replay requests if Only Proxy Traffic is unchecked)."}
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
+              {renderRequestTable()}
             </div>
 
             {/* Bottom Pane: Viewer */}
@@ -1707,6 +2134,15 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                 >
                   {expandDiff ? "Collapse Diff View ▽" : "Expand Diff View ▷"}
                 </button>
+                <button
+                  type="button"
+                  className="btn small aa-collapse-btn"
+                  onClick={() => setViewerOpen(false)}
+                  title="Collapse bottom viewer to see more of table and settings"
+                  aria-expanded={true}
+                >
+                  ▾
+                </button>
 
                 {selectedRow && (
                   <div className="toolbar-end">
@@ -1716,15 +2152,37 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                     <button
                       type="button"
                       className="btn small primary"
-                      onClick={() =>
+                      onClick={() => {
+                        const sessReq =
+                          pane1Session !== "original" ? selectedRow.responses[pane1Session]?.rawRequest : "";
                         app.sendToRepeater({
-                          raw: selectedRow.rawRequest,
+                          raw: sessReq || selectedRow.rawRequest,
                           target: originOf(selectedRow.url),
-                          title: `Auth #${selectedRow.id}`,
-                        })
-                      }
+                          title: sessReq ? `Auth #${selectedRow.id} (${pane1Label})` : `Auth #${selectedRow.id}`,
+                        });
+                      }}
                     >
-                      Send to Replay
+                      {pane1Session !== "original" && selectedRow.responses[pane1Session]?.rawRequest
+                        ? `Send ${pane1Label} to Replay`
+                        : "Send to Replay"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => {
+                        const sessRes = pane1Session !== "original" ? selectedRow.responses[pane1Session] : undefined;
+                        app.sendToOrganiser({
+                          rawRequest: sessRes?.rawRequest || selectedRow.rawRequest,
+                          rawResponse: sessRes ? (sessRes.rawResponse ?? "") : selectedRow.rawResponse,
+                          target: originOf(selectedRow.url),
+                          url: selectedRow.url,
+                          tool: sessRes ? `Auth Analyzer (${pane1Label})` : "Auth Analyzer",
+                          statusCode: sessRes ? (sessRes.statusCode ?? null) : (selectedRow.originalStatus ?? null),
+                          length: sessRes ? (sessRes.length ?? null) : (selectedRow.originalLength ?? null),
+                        });
+                      }}
+                    >
+                      Send to Organiser
                     </button>
                   </div>
                 )}
@@ -1810,8 +2268,22 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
               )}
             </div>
           </Split>
-        ) : (
-          <div className="col fill aa-viewer-pane" style={{ height: "100%" }}>
+        </div>
+      ) : (
+        <div className={tableOpen || viewerOpen || !configOpen ? "col fill" : "col"} style={{ overflow: "hidden", flexShrink: 0 }}>
+          {tableOpen && (
+            <div className="col fill" style={{ overflow: "hidden" }}>
+              {renderRequestTable()}
+            </div>
+          )}
+
+          {!tableOpen && !viewerOpen && !configOpen && (
+            <div className="empty">
+              All panels collapsed — click ▸ in the top bar or bottom viewer bar to expand.
+            </div>
+          )}
+
+          <div className={viewerOpen ? "col fill aa-viewer-pane" : "aa-viewer-collapsed"} style={viewerOpen ? { height: "100%" } : undefined}>
             <div className="aa-viewer-bar">
               <button
                 type="button"
@@ -1854,6 +2326,15 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
               >
                 {expandDiff ? "Collapse Diff View ▽" : "Expand Diff View ▷"}
               </button>
+              <button
+                type="button"
+                className={`btn small aa-collapse-btn ${!viewerOpen ? "on" : ""}`}
+                onClick={() => setViewerOpen((v) => !v)}
+                title={viewerOpen ? "Collapse bottom viewer to see more of table and settings" : "Expand bottom viewer"}
+                aria-expanded={viewerOpen}
+              >
+                {viewerOpen ? "▾" : "▸"}
+              </button>
 
               {selectedRow && (
                 <div className="toolbar-end">
@@ -1863,101 +2344,125 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                   <button
                     type="button"
                     className="btn small primary"
-                    onClick={() =>
+                    onClick={() => {
+                      const sessReq =
+                        pane1Session !== "original" ? selectedRow.responses[pane1Session]?.rawRequest : "";
                       app.sendToRepeater({
-                        raw: selectedRow.rawRequest,
+                        raw: sessReq || selectedRow.rawRequest,
                         target: originOf(selectedRow.url),
-                        title: `Auth #${selectedRow.id}`,
-                      })
-                    }
+                        title: sessReq ? `Auth #${selectedRow.id} (${pane1Label})` : `Auth #${selectedRow.id}`,
+                      });
+                    }}
                   >
-                    Send to Replay
+                    {pane1Session !== "original" && selectedRow.responses[pane1Session]?.rawRequest
+                      ? `Send ${pane1Label} to Replay`
+                      : "Send to Replay"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => {
+                      const sessRes = pane1Session !== "original" ? selectedRow.responses[pane1Session] : undefined;
+                      app.sendToOrganiser({
+                        rawRequest: sessRes?.rawRequest || selectedRow.rawRequest,
+                        rawResponse: sessRes ? (sessRes.rawResponse ?? "") : selectedRow.rawResponse,
+                        target: originOf(selectedRow.url),
+                        url: selectedRow.url,
+                        tool: sessRes ? `Auth Analyzer (${pane1Label})` : "Auth Analyzer",
+                        statusCode: sessRes ? (sessRes.statusCode ?? null) : (selectedRow.originalStatus ?? null),
+                        length: sessRes ? (sessRes.length ?? null) : (selectedRow.originalLength ?? null),
+                      });
+                    }}
+                  >
+                    Send to Organiser
                   </button>
                 </div>
               )}
             </div>
 
-            {selectedRow ? (
-              <div className="col fill" style={{ minHeight: 0 }}>
-                {!(compareView && showDiff && expandDiff) && (
-                  <div className="col fill" style={{ minHeight: 0, flex: compareView && showDiff ? 1.3 : 1 }}>
-                    {compareView ? (
-                      <Split id="auth-analyzer-compare" dir="row" initial={0.5}>
+            {viewerOpen && (
+              selectedRow ? (
+                <div className="col fill" style={{ minHeight: 0 }}>
+                  {!(compareView && showDiff && expandDiff) && (
+                    <div className="col fill" style={{ minHeight: 0, flex: compareView && showDiff ? 1.3 : 1 }}>
+                      {compareView ? (
+                        <Split id="auth-analyzer-compare" dir="row" initial={0.5}>
+                          <MessageTabsPane
+                            row={selectedRow}
+                            sessions={sessions}
+                            activeSessionTab={pane1Session}
+                            activeSubTab={pane1Sub}
+                            onSelectSessionTab={setPane1Session}
+                            onSelectSubTab={(sub) => {
+                              setPane1Sub(sub);
+                              if (syncTabs) setPane2Sub(sub);
+                            }}
+                            onToast={app.toast}
+                            onSendToDecoder={app.sendToDecoder}
+                            onSendToComparer={app.sendToComparer}
+                          />
+                          <MessageTabsPane
+                            row={selectedRow}
+                            sessions={sessions}
+                            activeSessionTab={pane2Session}
+                            activeSubTab={pane2Sub}
+                            onSelectSessionTab={setPane2Session}
+                            onSelectSubTab={(sub) => {
+                              setPane2Sub(sub);
+                              if (syncTabs) setPane1Sub(sub);
+                            }}
+                            onToast={app.toast}
+                            onSendToDecoder={app.sendToDecoder}
+                            onSendToComparer={app.sendToComparer}
+                          />
+                        </Split>
+                      ) : (
                         <MessageTabsPane
                           row={selectedRow}
                           sessions={sessions}
                           activeSessionTab={pane1Session}
                           activeSubTab={pane1Sub}
                           onSelectSessionTab={setPane1Session}
-                          onSelectSubTab={(sub) => {
-                            setPane1Sub(sub);
-                            if (syncTabs) setPane2Sub(sub);
-                          }}
+                          onSelectSubTab={setPane1Sub}
                           onToast={app.toast}
                           onSendToDecoder={app.sendToDecoder}
                           onSendToComparer={app.sendToComparer}
                         />
-                        <MessageTabsPane
-                          row={selectedRow}
-                          sessions={sessions}
-                          activeSessionTab={pane2Session}
-                          activeSubTab={pane2Sub}
-                          onSelectSessionTab={setPane2Session}
-                          onSelectSubTab={(sub) => {
-                            setPane2Sub(sub);
-                            if (syncTabs) setPane1Sub(sub);
-                          }}
-                          onToast={app.toast}
-                          onSendToDecoder={app.sendToDecoder}
-                          onSendToComparer={app.sendToComparer}
-                        />
-                      </Split>
-                    ) : (
-                      <MessageTabsPane
-                        row={selectedRow}
-                        sessions={sessions}
-                        activeSessionTab={pane1Session}
-                        activeSubTab={pane1Sub}
-                        onSelectSessionTab={setPane1Session}
-                        onSelectSubTab={setPane1Sub}
-                        onToast={app.toast}
-                        onSendToDecoder={app.sendToDecoder}
-                        onSendToComparer={app.sendToComparer}
-                      />
-                    )}
-                  </div>
-                )}
+                      )}
+                    </div>
+                  )}
 
-                {compareView && showDiff && (
-                  <div className="aa-diff-panel">
-                    <div className="aa-diff-head">
-                      <strong>
-                        Diff: {pane1Label} ({pane1Sub === "request" ? "Request" : "Response"}) &rarr; {pane2Label} ({pane2Sub === "request" ? "Request" : "Response"})
-                      </strong>
-                      <span className="muted small">
-                        <span className="cmp-ins" style={{ padding: "0 4px" }}>+Inserts</span>{" "}
-                        <span className="cmp-del" style={{ padding: "0 4px" }}>-Deletes</span>
-                      </span>
+                  {compareView && showDiff && (
+                    <div className="aa-diff-panel">
+                      <div className="aa-diff-head">
+                        <strong>
+                          Diff: {pane1Label} ({pane1Sub === "request" ? "Request" : "Response"}) &rarr; {pane2Label} ({pane2Sub === "request" ? "Request" : "Response"})
+                        </strong>
+                        <span className="muted small">
+                          <span className="cmp-ins" style={{ padding: "0 4px" }}>+Inserts</span>{" "}
+                          <span className="cmp-del" style={{ padding: "0 4px" }}>-Deletes</span>
+                        </span>
+                      </div>
+                      <div className="aa-diff-body mono">
+                        {diffLines.map(([op, line], i) => (
+                          <div key={i} className={op === 1 ? "cmp-ins" : op === -1 ? "cmp-del" : undefined}>
+                            <span className="cmp-sign">{op === 1 ? "+" : op === -1 ? "-" : " "}</span>
+                            {line || " "}
+                          </div>
+                        ))}
+                      </div>
                     </div>
-                    <div className="aa-diff-body mono">
-                      {diffLines.map(([op, line], i) => (
-                        <div key={i} className={op === 1 ? "cmp-ins" : op === -1 ? "cmp-del" : undefined}>
-                          <span className="cmp-sign">{op === 1 ? "+" : op === -1 ? "-" : " "}</span>
-                          {line || " "}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="empty">
-                Select any row above to inspect Original &amp; Session Requests/Responses or compare responses side-by-side.
-              </div>
+                  )}
+                </div>
+              ) : (
+                <div className="empty">
+                  Select any row above to inspect Original &amp; Session Requests/Responses or compare responses side-by-side.
+                </div>
+              )
             )}
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Context Menu */}
       <Menu menu={menu} close={closeMenu} />
@@ -1983,8 +2488,6 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
       {showAutoSync && activeSession && (
         <AutoSyncModal
           session={activeSession}
-          syncFromAllTools={settings.liveProxySyncFromAllTools}
-          onToggleSyncAllTools={(v) => setSettings({ ...settings, liveProxySyncFromAllTools: v })}
           onSaveRules={(rules) => updateActiveSession((s) => ({ ...s, autoSyncList: rules }))}
           onClose={() => setShowAutoSync(false)}
         />
@@ -2027,12 +2530,33 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         />
       )}
 
-      {showExportModal && (
-        <DataExportModal
-          rows={filteredRows}
+      {showVaultModal && (
+        <EndpointVaultModal
+          vault={vault}
           sessions={sessions}
-          onToast={app.toast}
-          onClose={() => setShowExportModal(false)}
+          initialSelectedId={vaultModalTargetId}
+          onDelete={(id) => setVault((prev) => prev.filter((v) => v.id !== id))}
+          onClearAll={() => setVault([])}
+          onSendToReplay={(msg) => app.sendToRepeater(msg)}
+          onClose={() => setShowVaultModal(false)}
+        />
+      )}
+
+      {showConfirmModal && (
+        <ConfirmQueueModal
+          queue={confirmQueue}
+          vaultSettings={vaultSettings}
+          onUpdateVaultSettings={setVaultSettings}
+          onAcceptItem={handleAcceptConfirmItem}
+          onRejectItem={handleRejectConfirmItem}
+          onAcceptAll={handleAcceptAllConfirm}
+          onRejectAll={handleRejectAllConfirm}
+          onViewBaseline={(baseline) => {
+            setVaultModalTargetId(baseline.id);
+            setShowConfirmModal(false);
+            setShowVaultModal(true);
+          }}
+          onClose={() => setShowConfirmModal(false)}
         />
       )}
 
@@ -2068,32 +2592,22 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         />
       )}
 
-      {tokenPromptQueue && (
+      {tokenPromptQueue.length > 0 && (
         <TextPromptModal
-          title={tokenPromptQueue.title}
-          label={tokenPromptQueue.label}
-          initialValue={tokenPromptQueue.initialValue}
-          onSubmit={(val) => {
-            tokenPromptQueue.resolve(val);
-            setTokenPromptQueue(null);
-          }}
-          onClose={() => {
-            tokenPromptQueue.resolve(null);
-            setTokenPromptQueue(null);
-          }}
+          key={tokenPromptQueue[0].id}
+          title={
+            tokenPromptQueue.length > 1
+              ? `${tokenPromptQueue[0].title} (1 of ${tokenPromptQueue.length})`
+              : tokenPromptQueue[0].title
+          }
+          label={tokenPromptQueue[0].label}
+          initialValue={tokenPromptQueue[0].initialValue}
+          onSubmit={(val) => settleTokenPrompt(tokenPromptQueue[0], val)}
+          onClose={() => settleTokenPrompt(tokenPromptQueue[0], null)}
         />
       )}
     </div>
   );
-}
-
-interface TrafficCandidateLike {
-  id: number;
-  source: string;
-  method: string;
-  url: string;
-  status: number | null;
-  resp_body_length: number | null;
 }
 
 function MessageTabsPane({

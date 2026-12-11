@@ -4,7 +4,7 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { bodyText, historyRequest, isBinary, MAX_BODY, rawResponse, run, withScheme, type HistoryEntry } from "../api";
-import { originOf, useApp } from "../store";
+import { originOf, organiserMenuItems, useApp } from "../store";
 import { DataTable, type Column } from "../ui/DataTable";
 import { HttpView } from "../ui/HttpView";
 import { fillHost, markable, normalizeHead, splitRaw, templateBytes, withBody } from "../ui/message";
@@ -785,6 +785,19 @@ function RunResults({ id, active }: { id: number; active: boolean }) {
   );
 
   const toRepeater = (h: HistoryEntry) => app.sendToRepeater({ raw: bodyText(h.request), binary: isBinary(h.request), target: originOf(h.url), title: `fuzz ${id}`, origin: { view: "fuzzer", label: `Fuzzer #${id}` } });
+  const toOrganiser = (h: HistoryEntry, collectionId?: string) =>
+    app.sendToOrganiser({
+      rawRequest: bodyText(h.request),
+      rawResponse: rawResponse(h),
+      binary: isBinary(h.request),
+      target: originOf(h.url),
+      url: h.url,
+      tool: "Fuzzer",
+      statusCode: h.response?.status ?? h.entry?.status ?? null,
+      notes: h.entry?.note ?? "",
+      historyId: h.entry?.id ?? null,
+      collectionId,
+    });
   const withEntry = (r: Result, f: (h: HistoryEntry) => void) =>
     r.history_id == null
       ? app.toast("This result is not in history (see the run's History setting)", "error")
@@ -793,6 +806,10 @@ function RunResults({ id, active }: { id: number; active: boolean }) {
   const rowMenu = (r: Result, ev: React.MouseEvent) =>
     open(ev, [
       { label: "Send to Replay", action: () => withEntry(r, toRepeater), disabled: r.history_id == null },
+      ...organiserMenuItems(app.organiser.collections, (colId) => withEntry(r, (h) => toOrganiser(h, colId))).map((it) => ({
+        ...it,
+        disabled: r.history_id == null,
+      })),
       { label: "Send response to Diff", action: () => withEntry(r, (h) => app.sendToComparer(rawResponse(h))), disabled: r.history_id == null },
       { label: "Copy payload", action: () => navigator.clipboard.writeText(r.payloads) },
     ]);

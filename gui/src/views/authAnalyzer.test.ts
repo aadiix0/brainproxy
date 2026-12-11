@@ -1,25 +1,34 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  autoDetectParametersFromRequest,
+  capRowsForStorage,
   classifyBypassStatus,
   createEmptySession,
   createEmptyToken,
   DEFAULT_FILTERS,
   DEFAULT_SETTINGS,
   DEFAULT_TABLE_FILTER,
+  effectiveConcurrency,
   evaluateGlobalFilters,
   exportRowsAsCsv,
   exportRowsAsHtml,
   extractLiveProxySyncFromRequest,
   extractTokenValueFromResponse,
   filterRequestRows,
+  getEndpointKey,
   hasSameHeaderAsSession,
   isHostMatch,
   isValueFilterMatch,
   modifyRequestForSession,
+  normalizePersistedConfig,
+  normalizePersistedRows,
   normalizeSession,
+  normalizeVault,
+  normalizeVaultSettings,
   parseFromToDisplay,
   parseSetupJson,
+  pwnfoxColorName,
   serializeSetupJson,
   sessionScopeMatches,
   type AuthRequestRow,
@@ -112,6 +121,58 @@ test("extractLiveProxySyncFromRequest matches trigger, host, valueFilter and ext
   assert.equal(res.updates.length, 1);
   assert.equal(res.updates[0].value, "xyz999");
   assert.equal(res.sessions[0].autoSyncList[0].currentValue, "xyz999");
+
+  // Whole Cookie header sync (Source Header: Cookie -> Target Token: Cookie, empty regex)
+  const wholeCookieSess = createEmptySession("blue", 1);
+  wholeCookieSess.autoSyncList = [
+    {
+      id: "r2",
+      triggerHeaderName: "X-PwnFox-Color",
+      triggerHeaderValue: "blue",
+      sourceHeaderName: "Cookie",
+      valueFilter: "ring-session",
+      extractionRegex: "",
+      targetTokenName: "Cookie",
+      targetHost: "",
+      currentValue: "",
+      lastSyncedAt: null,
+    },
+  ];
+  const cookieReq =
+    "GET /dash HTTP/1.1\r\nHost: app.example.com\r\nX-PwnFox-Color: blue\r\nCookie: ring-session=abc; ssid=123; org=corp\r\n\r\n";
+  const wholeRes = extractLiveProxySyncFromRequest(cookieReq, "https://app.example.com/dash", [wholeCookieSess], "12:01:00");
+  assert.equal(wholeRes.sessions[0].autoSyncList[0].currentValue, "ring-session=abc; ssid=123; org=corp");
+
+  // Outgoing request with a different Cookie still gets replaced even though outgoing lacks valueFilter "ring-session"
+  const origOutgoing = "GET /secret HTTP/1.1\r\nHost: app.example.com\r\nCookie: admin=1\r\n\r\n";
+  const modCookie = modifyRequestForSession(origOutgoing, "https://app.example.com/secret", wholeRes.sessions[0]);
+  assert.ok(modCookie.includes("Cookie: ring-session=abc; ssid=123; org=corp"));
+
+  // Cookie CSRF -> Header insertion point (both §name§ and __name__)
+  const xsrfSess = createEmptySession("xsrf", 2);
+  xsrfSess.headersToReplace = "X-XSRF-TOKEN: __xsrf_token__";
+  xsrfSess.autoSyncList = [
+    {
+      id: "r3",
+      triggerHeaderName: "X-PwnFox-Color",
+      triggerHeaderValue: "blue",
+      sourceHeaderName: "Cookie",
+      valueFilter: "",
+      extractionRegex: "",
+      targetTokenName: "xsrf_token",
+      targetHost: "",
+      currentValue: "",
+      lastSyncedAt: null,
+    },
+  ];
+  const xsrfIn = "GET /a HTTP/1.1\r\nHost: app.example.com\r\nX-PwnFox-Color: blue\r\nCookie: xsrf_token=tok-99\r\n\r\n";
+  const xsrfSynced = extractLiveProxySyncFromRequest(xsrfIn, "https://app.example.com/a", [xsrfSess], "12:02:00").sessions[0];
+  const xsrfOut = modifyRequestForSession(
+    "POST /save HTTP/1.1\r\nHost: app.example.com\r\nX-XSRF-TOKEN: old\r\n\r\n",
+    "https://app.example.com/save",
+    xsrfSynced,
+  );
+  assert.ok(xsrfOut.includes("X-XSRF-TOKEN: tok-99"));
 });
 
 test("modifyRequestForSession applies Match/Replace, tokens across URL/Cookie/JSON/Path/InsertionPoint, CORS, Remove/Replace headers", () => {
@@ -250,3 +311,137 @@ test("session helpers, setup round-trip, table filter, and HTML/CSV export", () 
   const csv = exportRowsAsCsv(rows, [sess]);
   assert.ok(csv.includes("viewer Status") && csv.includes("SAME"));
 });
+
+test("pwnfoxColorName maps preset PwnFox colors and returns null for custom hex", () => {
+  assert.equal(pwnfoxColorName("#e06c75"), "red");
+  assert.equal(pwnfoxColorName("#61AFEF"), "blue");
+  assert.equal(pwnfoxColorName("#123456"), null);
+});
+
+test("effectiveConcurrency respects numberOfThreads and onlyOneThreadIfPrompt", () => {
+  const sess = createEmptySession("s1", 0);
+  assert.equal(effectiveConcurrency({ ...DEFAULT_SETTINGS, numberOfThreads: 12 }, [sess]), 12);
+  const promptTok = createEmptyToken("otp");
+  promptTok.mode = "promptForInput";
+  sess.tokens = [promptTok];
+  assert.equal(effectiveConcurrency({ ...DEFAULT_SETTINGS, numberOfThreads: 12, onlyOneThreadIfPrompt: true }, [sess]), 1);
+  assert.equal(effectiveConcurrency({ ...DEFAULT_SETTINGS, numberOfThreads: 12, onlyOneThreadIfPrompt: false }, [sess]), 12);
+});
+
+test("autoDetectParametersFromRequest adds static and dynamic tokens from query, cookie, json, and headers", () => {
+  const rawReq = [
+    "POST /api/update?user=alice HTTP/1.1",
+    "Host: app.example.com",
+    "Cookie: csrf=abc123; theme=dark",
+    "X-API-Key: key-999",
+    "",
+    '{"__RequestVerificationToken":"dyn-1","token":"stat-2"}',
+  ].join("\r\n");
+  const res = autoDetectParametersFromRequest(
+    rawReq,
+    "https://app.example.com/api/update?user=alice",
+    [],
+    DEFAULT_SETTINGS.autoSetParamStaticPatterns,
+    DEFAULT_SETTINGS.autoSetParamDynamicPatterns,
+  );
+  const byName = new Map(res.added.map((t) => [t.name, t]));
+  assert.equal(byName.get("user")?.mode, "staticValue");
+  assert.equal(byName.get("user")?.staticValue, "alice");
+  assert.equal(byName.get("csrf")?.mode, "staticValue");
+  assert.equal(byName.get("X-API-Key")?.mode, "staticValue");
+  assert.equal(byName.get("token")?.mode, "staticValue");
+  assert.equal(byName.get("__RequestVerificationToken")?.mode, "autoExtract");
+});
+
+test("persisted config and rows normalization and capping", () => {
+  const cfg = normalizePersistedConfig({
+    sessions: [{ id: "s1", name: "custom", color: "#e06c75" }],
+    activeSessionId: "s1",
+    configOpen: false,
+  });
+  assert.equal(cfg.sessions[0].name, "custom");
+  assert.equal(cfg.sessions[0].color, "#e06c75");
+  assert.equal(cfg.configOpen, false);
+
+  const r = normalizePersistedRows({
+    nextRowId: 5,
+    processedHistoryIds: [10, 11],
+    rows: [{ id: 4, url: "https://a.test/x" }],
+  });
+  assert.equal(r.nextRowId, 5);
+  assert.deepEqual(r.processedHistoryIds, [10, 11]);
+  assert.equal(r.rows.length, 1);
+
+  const capped = capRowsForStorage(
+    [
+      {
+        id: 1,
+        historyId: 10,
+        method: "GET",
+        host: "a.test",
+        path: "/x",
+        url: "https://a.test/x",
+        endpoint: "GET a.test/x",
+        rawRequest: "A".repeat(200),
+        rawResponse: "",
+        originalBody: "",
+        originalStatus: 200,
+        originalLength: 0,
+        marked: false,
+        comment: "",
+        responses: {},
+      },
+    ],
+    [10],
+    2,
+    50,
+  );
+  assert.equal(capped.rows.length, 0);
+  assert.deepEqual(capped.processedHistoryIds, [10]);
+});
+
+test("getEndpointKey normalizes method and URL path without query or trailing slash", () => {
+  assert.equal(getEndpointKey("get", "https://api.example.com/v1/users/profile?ts=123&foo=bar"), "GET /v1/users/profile");
+  assert.equal(getEndpointKey("POST", "https://api.example.com/v1/users/"), "POST /v1/users");
+  assert.equal(getEndpointKey("DELETE", "/api/items/42?confirm=1"), "DELETE /api/items/42");
+  assert.equal(getEndpointKey("GET", "https://api.example.com/"), "GET /");
+});
+
+test("normalizeVault and normalizeVaultSettings handle persistence defaults and round-trip", () => {
+  const defSettings = normalizeVaultSettings(undefined);
+  assert.equal(defSettings.duplicateHandling, "queue");
+  assert.equal(defSettings.autoReplaceOnRun, false);
+
+  const directSettings = normalizeVaultSettings({ duplicateHandling: "direct", autoReplaceOnRun: true });
+  assert.equal(directSettings.duplicateHandling, "direct");
+  assert.equal(directSettings.autoReplaceOnRun, true);
+
+  const vault = normalizeVault([
+    {
+      id: "v-1",
+      endpointKey: "GET /api/me",
+      method: "GET",
+      url: "https://api.example.com/api/me",
+      host: "api.example.com",
+      path: "/api/me",
+      originalStatus: 200,
+      originalLength: 150,
+      rawRequest: "GET /api/me HTTP/1.1",
+      rawResponse: "HTTP/1.1 200 OK",
+      responses: {},
+    },
+    { bad: true },
+  ]);
+  assert.equal(vault.length, 1);
+  assert.equal(vault[0].endpointKey, "GET /api/me");
+  assert.equal(vault[0].originalStatus, 200);
+
+  const cfg = normalizePersistedConfig({
+    vault,
+    vaultSettings: { duplicateHandling: "direct", autoReplaceOnRun: true },
+  });
+  assert.equal(cfg.vault?.length, 1);
+  assert.equal(cfg.vaultSettings?.duplicateHandling, "direct");
+  assert.equal(cfg.vaultSettings?.autoReplaceOnRun, true);
+});
+

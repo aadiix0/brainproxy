@@ -7,18 +7,24 @@ import {
   exportRowsAsCsv,
   exportRowsAsHtml,
   parseSetupJson,
+  pwnfoxColorName,
   serializeSetupJson,
+  bypassBadgeClass,
+  statusClass,
   type AnalyzerSettings,
   type AuthRequestRow,
   type AuthSession,
   type AutoExtractLocation,
   type AutoSyncRule,
   type ColumnVisibility,
+  type ConfirmQueueItem,
   type FromToExtractLocation,
   type GlobalFilters,
   type MatchAndReplaceRule,
+  type StoredEndpointBaseline,
   type TableFilterState,
   type TokenConfig,
+  type VaultSettings,
 } from "./authAnalyzer.ts";
 
 function downloadFile(filename: string, content: string, mime: string) {
@@ -179,13 +185,6 @@ export function SettingsModal({
               value={draft.statusSimilarResponseLengthPct}
               onChange={(e) => setDraft({ ...draft, statusSimilarResponseLengthPct: Math.max(1, Math.min(100, Number(e.target.value) || 5)) })}
             />
-
-            <label className="small">Live Proxy Sync for All Tools (Repeater, Manual, etc.)</label>
-            <input
-              type="checkbox"
-              checked={draft.liveProxySyncFromAllTools}
-              onChange={(e) => setDraft({ ...draft, liveProxySyncFromAllTools: e.target.checked })}
-            />
           </div>
         </div>
         <div className="modal-foot">
@@ -208,20 +207,20 @@ export function SettingsModal({
 
 export function AutoSyncModal({
   session,
-  syncFromAllTools,
-  onToggleSyncAllTools,
   onSaveRules,
   onClose,
 }: {
   session: AuthSession;
-  syncFromAllTools: boolean;
-  onToggleSyncAllTools: (v: boolean) => void;
   onSaveRules: (rules: AutoSyncRule[]) => void;
   onClose: () => void;
 }) {
+  const pwnfoxColor = pwnfoxColorName(session.color);
+  const defaultTriggerName = pwnfoxColor ? "X-PwnFox-Color" : "";
+  const defaultTriggerValue = pwnfoxColor ?? "";
+
   const [rules, setRules] = useState<AutoSyncRule[]>(session.autoSyncList);
-  const [triggerHeaderName, setTriggerHeaderName] = useState("");
-  const [triggerHeaderValue, setTriggerHeaderValue] = useState("");
+  const [triggerHeaderName, setTriggerHeaderName] = useState(defaultTriggerName);
+  const [triggerHeaderValue, setTriggerHeaderValue] = useState(defaultTriggerValue);
   const [sourceHeaderName, setSourceHeaderName] = useState("");
   const [valueFilter, setValueFilter] = useState("");
   const [extractionRegex, setExtractionRegex] = useState("");
@@ -244,8 +243,8 @@ export function AutoSyncModal({
     };
     const updated = [...rules, next];
     setRules(updated);
-    setTriggerHeaderName("");
-    setTriggerHeaderValue("");
+    setTriggerHeaderName(defaultTriggerName);
+    setTriggerHeaderValue(defaultTriggerValue);
     setSourceHeaderName("");
     setValueFilter("");
     setExtractionRegex("");
@@ -263,15 +262,10 @@ export function AutoSyncModal({
         </div>
         <div className="modal-body">
           <div className="row gap" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-            <span className="small muted">Specify Live Proxy Sync rules (Trigger Header &rarr; Extract Token &rarr; Session Sync)</span>
-            <label className="check small">
-              <input
-                type="checkbox"
-                checked={syncFromAllTools}
-                onChange={(e) => onToggleSyncAllTools(e.target.checked)}
-              />
-              Sync from All Tools (includes Repeater, Manual repeats, etc.)
-            </label>
+            <span className="small muted">
+              Specify Live Proxy Sync rules (Trigger Header &rarr; Extract Token &rarr; Session Sync)
+              {pwnfoxColor ? ` · PwnFox color "${pwnfoxColor}" pre-filled` : ""}
+            </span>
           </div>
 
           <div className="aa-sync-grid">
@@ -369,7 +363,7 @@ export function MatchAndReplaceModal({
   const [replace, setReplace] = useState("");
 
   const addEntry = () => {
-    if (!match || replace === "") return list;
+    if (!match) return list;
     const filtered = list.filter((m) => m.match !== match);
     const updated = [...filtered, { id: `mr-${Date.now()}`, match, replace }];
     setList(updated);
@@ -794,6 +788,582 @@ export function TextPromptModal({
     </div>
   );
 }
+
+export function EndpointVaultModal({
+  vault,
+  sessions,
+  onDelete,
+  onClearAll,
+  onClose,
+  initialSelectedId,
+  onSendToReplay,
+}: {
+  vault: StoredEndpointBaseline[];
+  sessions: AuthSession[];
+  onDelete: (id: string) => void;
+  onClearAll: () => void;
+  onClose: () => void;
+  initialSelectedId?: string;
+  onSendToReplay?: (msg: { raw: string; target: string; title: string }) => void;
+}) {
+  const [filter, setFilter] = useState("");
+  const [selectedId, setSelectedId] = useState<string>(() => initialSelectedId ?? vault[0]?.id ?? "");
+  const [activeTab, setActiveTab] = useState<string>("original-req");
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  const filtered = vault.filter((item) => {
+    if (!filter.trim()) return true;
+    const f = filter.toLowerCase();
+    return (
+      item.endpointKey.toLowerCase().includes(f) ||
+      item.url.toLowerCase().includes(f) ||
+      (item.comment && item.comment.toLowerCase().includes(f))
+    );
+  });
+
+  const selectedItem = vault.find((v) => v.id === selectedId) ?? filtered[0] ?? null;
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Endpoint Baseline Vault" onMouseDown={onClose}>
+      <div
+        className="modal-box aa-vault-modal"
+        onMouseDown={(e) => e.stopPropagation()}
+        style={{ width: "92vw", maxWidth: 1100, height: "85vh", display: "flex", flexDirection: "column" }}
+      >
+        <div className="modal-head">
+          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <span>📦 Endpoint Baseline Vault</span>
+            <span className="tag">{vault.length} stored</span>
+          </span>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
+        </div>
+
+        {vault.length === 0 ? (
+          <div className="modal-body col fill center muted" style={{ padding: 48, textAlign: "center" }}>
+            <p style={{ fontSize: 14, marginBottom: 8 }}>No baseline endpoints stored yet.</p>
+            <p className="small">
+              In the requests table, right-click any request row and choose <strong>"Save to Vault (Store Baseline)"</strong> to establish benchmark results for duplicate gating.
+            </p>
+          </div>
+        ) : (
+          <div className="modal-body col fill" style={{ padding: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+            {/* Top Toolbar */}
+            <div className="row gap" style={{ padding: "8px 12px", borderBottom: "1px solid var(--border)", background: "var(--panel-2)", alignItems: "center" }}>
+              <input
+                className="input search small"
+                placeholder="Filter stored endpoints..."
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                style={{ width: 220 }}
+              />
+              <span className="small muted">
+                Showing {filtered.length} of {vault.length}
+              </span>
+              <div className="row gap" style={{ marginLeft: "auto", gap: 6 }}>
+                {confirmClear ? (
+                  <>
+                    <span className="small muted">Clear all stored baselines?</span>
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => setConfirmClear(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small primary"
+                      onClick={() => {
+                        setConfirmClear(false);
+                        onClearAll();
+                      }}
+                    >
+                      Confirm Clear
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => setConfirmClear(true)}
+                    title="Remove all stored endpoints"
+                  >
+                    Clear Vault
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Split layout: List on left, Inspector on right */}
+            <div className="row fill" style={{ minHeight: 0, overflow: "hidden" }}>
+              {/* Left pane: list */}
+              <div className="col" style={{ width: 340, borderRight: "1px solid var(--border)", overflowY: "auto", background: "var(--panel)" }}>
+                {filtered.map((item) => {
+                  const isSel = item.id === selectedItem?.id;
+                  return (
+                    <div
+                      key={item.id}
+                      className={`aa-vault-list-item ${isSel ? "selected" : ""}`}
+                      onClick={() => setSelectedId(item.id)}
+                      style={{
+                        padding: "8px 10px",
+                        borderBottom: "1px solid var(--border)",
+                        cursor: "pointer",
+                        background: isSel ? "var(--sel)" : "transparent",
+                      }}
+                    >
+                      <div className="row" style={{ alignItems: "center", justifyContent: "space-between", marginBottom: 3 }}>
+                        <span style={{ fontWeight: 600, fontSize: 12 }}>
+                          <span className="method">{item.method}</span>{" "}
+                          <span className="mono" style={{ fontSize: 11.5 }}>{item.path}</span>
+                        </span>
+                        <button
+                          type="button"
+                          className="icon-btn small muted"
+                          title="Delete from vault"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDelete(item.id);
+                          }}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                      <div className="row gap small muted" style={{ fontSize: 10.5, flexWrap: "wrap", alignItems: "center" }}>
+                        <span>{item.host}</span>
+                        <span>•</span>
+                        <span className={statusClass(item.originalStatus)}>{item.originalStatus ?? "—"}</span>
+                        <span>({item.originalLength ?? 0}b)</span>
+                        <span>•</span>
+                        <span>{new Date(item.storedAt).toLocaleTimeString()}</span>
+                      </div>
+                      {/* Mini session badges */}
+                      <div className="row gap" style={{ gap: 4, marginTop: 4, flexWrap: "wrap" }}>
+                        {sessions.map((s) => {
+                          const r = item.responses[s.id];
+                          const st = r?.bypassStatus ?? "NA";
+                          return (
+                            <span
+                              key={s.id}
+                              style={{
+                                fontSize: 9.5,
+                                padding: "1px 4px",
+                                borderRadius: 3,
+                                border: `1px solid ${s.color}`,
+                                color: s.color,
+                              }}
+                              title={`${s.name}: ${r?.status ?? "—"} (${st})`}
+                            >
+                              {s.name}: {r?.status ?? "—"}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Right pane: detail inspector */}
+              {selectedItem ? (
+                <div className="col fill" style={{ minWidth: 0, overflow: "hidden" }}>
+                  {/* Detail header */}
+                  <div style={{ padding: "8px 12px", borderBottom: "1px solid var(--border)", background: "var(--panel-2)" }}>
+                    <div className="row" style={{ alignItems: "center", justifyContent: "space-between" }}>
+                      <span className="mono" style={{ fontSize: 13, fontWeight: 600 }}>
+                        <span className="method">{selectedItem.method}</span> {selectedItem.url}
+                      </span>
+                      {onSendToReplay && (
+                        <button
+                          type="button"
+                          className="btn small"
+                          onClick={() => {
+                            try {
+                              const u = new URL(selectedItem.url);
+                              onSendToReplay({
+                                raw: selectedItem.rawRequest,
+                                target: u.origin,
+                                title: `Vault: ${selectedItem.endpointKey}`,
+                              });
+                            } catch {
+                              onSendToReplay({
+                                raw: selectedItem.rawRequest,
+                                target: selectedItem.host,
+                                title: `Vault: ${selectedItem.endpointKey}`,
+                              });
+                            }
+                          }}
+                        >
+                          Send to Replay
+                        </button>
+                      )}
+                    </div>
+                    <div className="row gap small muted" style={{ marginTop: 4 }}>
+                      <span>Saved: {new Date(selectedItem.storedAt).toLocaleString()}</span>
+                      {selectedItem.comment && <span>• Note: {selectedItem.comment}</span>}
+                    </div>
+                  </div>
+
+                  {/* Top-Table Summary Grid */}
+                  <div style={{ overflowX: "auto", borderBottom: "1px solid var(--border)", background: "var(--panel)" }}>
+                    <table className="aa-table" style={{ fontSize: 11.5 }}>
+                      <thead>
+                        <tr>
+                          <th>Target</th>
+                          <th className="right">Code</th>
+                          <th className="right">Length</th>
+                          <th className="right">Diff</th>
+                          <th className="center">Verdict</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td className="mono" style={{ fontWeight: 600 }}>Original</td>
+                          <td className={`right ${statusClass(selectedItem.originalStatus)}`}>{selectedItem.originalStatus ?? "—"}</td>
+                          <td className="right muted">{selectedItem.originalLength ?? "—"}</td>
+                          <td className="right muted">0</td>
+                          <td className="center muted">Baseline</td>
+                        </tr>
+                        {sessions.map((s) => {
+                          const r = selectedItem.responses[s.id];
+                          const d =
+                            selectedItem.originalLength != null && r?.length != null
+                              ? selectedItem.originalLength - r.length
+                              : null;
+                          const st = r?.bypassStatus ?? "NA";
+                          return (
+                            <tr key={s.id} onClick={() => setActiveTab(`sess-${s.id}-resp`)}>
+                              <td style={{ color: s.color, fontWeight: 600 }}>{s.name}</td>
+                              <td className={`right ${statusClass(r?.status ?? null)}`}>{r?.status ?? "—"}</td>
+                              <td className="right muted">{r?.length ?? "—"}</td>
+                              <td className="right muted">{d ?? "—"}</td>
+                              <td className="center">
+                                <span className={bypassBadgeClass(st)}>{st === "NA" ? "N/A" : st}</span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Inspector Tabs */}
+                  <div className="tabs" style={{ background: "var(--panel)", borderBottom: "1px solid var(--border)", padding: "0 8px" }}>
+                    <button
+                      type="button"
+                      className={`tab ${activeTab === "original-req" ? "active" : ""}`}
+                      onClick={() => setActiveTab("original-req")}
+                    >
+                      Original Request
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab ${activeTab === "original-resp" ? "active" : ""}`}
+                      onClick={() => setActiveTab("original-resp")}
+                    >
+                      Original Response ({selectedItem.originalStatus ?? "—"})
+                    </button>
+                    {sessions.map((s) => {
+                      const r = selectedItem.responses[s.id];
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          className={`tab ${activeTab === `sess-${s.id}-req` || activeTab === `sess-${s.id}-resp` ? "active" : ""}`}
+                          onClick={() => setActiveTab(`sess-${s.id}-resp`)}
+                          style={{ borderBottomColor: activeTab === `sess-${s.id}-req` || activeTab === `sess-${s.id}-resp` ? s.color : undefined }}
+                        >
+                          <span style={{ color: s.color }}>● {s.name}</span> ({r?.status ?? "—"})
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Inspector Sub-tabs if session selected */}
+                  {activeTab.startsWith("sess-") && (
+                    <div className="row gap" style={{ padding: "4px 8px", background: "var(--panel-2)", borderBottom: "1px solid var(--border)" }}>
+                      {(() => {
+                        const isReq = activeTab.endsWith("-req");
+                        const sessId = activeTab.slice("sess-".length, isReq ? -"-req".length : -"-resp".length);
+                        return (
+                          <>
+                            <button
+                              type="button"
+                              className={`btn small ${isReq ? "primary" : ""}`}
+                              onClick={() => setActiveTab(`sess-${sessId}-req`)}
+                            >
+                              Session Request
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn small ${!isReq ? "primary" : ""}`}
+                              onClick={() => setActiveTab(`sess-${sessId}-resp`)}
+                            >
+                              Session Response
+                            </button>
+                          </>
+                        );
+                      })()}
+                    </div>
+                  )}
+
+                  {/* Content viewer */}
+                  <div className="fill col" style={{ overflow: "auto", padding: 8 }}>
+                    <pre className="mono small" style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+                      {(() => {
+                        if (activeTab === "original-req") return selectedItem.rawRequest || "(Empty request)";
+                        if (activeTab === "original-resp") return selectedItem.rawResponse || "(Empty response)";
+                        const isReq = activeTab.endsWith("-req");
+                        const sessId = activeTab.slice("sess-".length, isReq ? -"-req".length : -"-resp".length);
+                        const r = selectedItem.responses[sessId];
+                        if (isReq) return r?.rawRequest || "(No session request recorded)";
+                        return r?.rawResponse || (r?.error ? `Error: ${r.error}` : "(No session response recorded)");
+                      })()}
+                    </pre>
+                  </div>
+                </div>
+              ) : (
+                <div className="fill center muted">Select an endpoint to inspect</div>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="modal-foot">
+          <button type="button" className="btn primary" onClick={onClose}>Close</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function ConfirmQueueModal({
+  queue,
+  vaultSettings,
+  onUpdateVaultSettings,
+  onAcceptItem,
+  onRejectItem,
+  onAcceptAll,
+  onRejectAll,
+  onViewBaseline,
+  onClose,
+}: {
+  queue: ConfirmQueueItem[];
+  vaultSettings: VaultSettings;
+  onUpdateVaultSettings: (next: VaultSettings) => void;
+  onAcceptItem: (item: ConfirmQueueItem, replaceBaseline: boolean) => void;
+  onRejectItem: (item: ConfirmQueueItem) => void;
+  onAcceptAll: (replaceBaseline: boolean) => void;
+  onRejectAll: () => void;
+  onViewBaseline: (baseline: StoredEndpointBaseline) => void;
+  onClose: () => void;
+}) {
+  const [replaceOnRun, setReplaceOnRun] = useState<boolean>(vaultSettings.autoReplaceOnRun);
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Duplicate Request Review Queue" onMouseDown={onClose}>
+      <div
+        className="modal-box aa-confirm-modal"
+        onMouseDown={(e) => e.stopPropagation()}
+        style={{ width: "90vw", maxWidth: 840, maxHeight: "85vh", display: "flex", flexDirection: "column" }}
+      >
+        <div className="modal-head">
+          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <span>⚠️ Duplicate Endpoint Review Queue</span>
+            <span
+              className="tag"
+              style={{
+                background: queue.length > 0 ? "var(--medium)" : undefined,
+                color: queue.length > 0 ? "#000" : undefined,
+                fontWeight: 600,
+              }}
+            >
+              {queue.length} pending
+            </span>
+          </span>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
+        </div>
+
+        {/* Setting Bar */}
+        <div
+          style={{
+            padding: "8px 12px",
+            background: "var(--panel-2)",
+            borderBottom: "1px solid var(--border)",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <div className="row gap" style={{ alignItems: "center" }}>
+            <span className="small muted" style={{ fontWeight: 600 }}>Duplicate Action:</span>
+            <label className="radio small" style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+              <input
+                type="radio"
+                name="dupMode"
+                checked={vaultSettings.duplicateHandling === "queue"}
+                onChange={() => onUpdateVaultSettings({ ...vaultSettings, duplicateHandling: "queue" })}
+              />
+              Hold in Confirm Queue
+            </label>
+            <label className="radio small" style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+              <input
+                type="radio"
+                name="dupMode"
+                checked={vaultSettings.duplicateHandling === "direct"}
+                onChange={() => onUpdateVaultSettings({ ...vaultSettings, duplicateHandling: "direct" })}
+              />
+              Directly Perform Action (Auto-run)
+            </label>
+          </div>
+          <label
+            className="check small"
+            style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}
+            title="When running tests on a duplicate endpoint, update the stored vault baseline with fresh results"
+          >
+            <input
+              type="checkbox"
+              checked={replaceOnRun}
+              onChange={(e) => {
+                setReplaceOnRun(e.target.checked);
+                onUpdateVaultSettings({ ...vaultSettings, autoReplaceOnRun: e.target.checked });
+              }}
+            />
+            Replace stored baseline with new results
+          </label>
+        </div>
+
+        {/* Bulk Action Strip if queue has items */}
+        {queue.length > 0 && (
+          <div
+            className="row gap"
+            style={{
+              padding: "6px 12px",
+              background: "var(--panel)",
+              borderBottom: "1px solid var(--border)",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            <span className="small muted">These requests match endpoints previously stored in your Vault.</span>
+            <div className="row gap" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="btn small"
+                onClick={onRejectAll}
+                title="Discard all queued requests without running session tests"
+              >
+                Reject All
+              </button>
+              <button
+                type="button"
+                className="btn small primary"
+                onClick={() => onAcceptAll(replaceOnRun)}
+                title="Execute all queued duplicate requests across all sessions"
+              >
+                Accept &amp; Test All ({queue.length})
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Modal Body / Queue List */}
+        <div className="modal-body col fill" style={{ overflowY: "auto", padding: 12, gap: 10 }}>
+          {queue.length === 0 ? (
+            <div className="center muted" style={{ padding: 48, textAlign: "center" }}>
+              <p style={{ fontSize: 14, marginBottom: 6 }}>No duplicate endpoints currently in queue.</p>
+              <p className="small">
+                {vaultSettings.duplicateHandling === "direct"
+                  ? "Direct auto-run mode is currently enabled; duplicate requests are automatically tested without waiting in queue."
+                  : "When Auth Analyzer intercepts traffic for an endpoint already stored in your Vault, it will pause here for review."}
+              </p>
+            </div>
+          ) : (
+            queue.map((item) => {
+              const b = item.matchedBaseline;
+              return (
+                <div
+                  key={item.id}
+                  style={{
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    background: "var(--panel)",
+                    padding: 10,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div className="row" style={{ alignItems: "center", justifyContent: "space-between" }}>
+                    <div className="row gap" style={{ alignItems: "center" }}>
+                      <span className="method">{item.candidate.method}</span>
+                      <span className="mono" style={{ fontWeight: 600, fontSize: 13 }}>{b.path}</span>
+                    </div>
+                    <span className="tag small" style={{ fontSize: 10 }}>#{item.candidate.id} • {item.enqueuedAt}</span>
+                  </div>
+
+                  {/* Comparison summary */}
+                  <div className="row gap" style={{ background: "var(--panel-2)", padding: 8, borderRadius: 4, fontSize: 11.5 }}>
+                    <div style={{ flex: 1 }}>
+                      <div className="small muted" style={{ fontWeight: 600, marginBottom: 2 }}>Incoming Request</div>
+                      <div className="ellipsis" title={item.candidate.url}>Host: <span className="mono">{item.candidate.url}</span></div>
+                      <div>
+                        Orig Status: <span className={statusClass(item.candidate.status)}>{item.candidate.status ?? "—"}</span> ({item.candidate.resp_body_length ?? 0}b)
+                      </div>
+                    </div>
+                    <div style={{ width: 1, background: "var(--border)" }} />
+                    <div style={{ flex: 1 }}>
+                      <div className="small muted" style={{ fontWeight: 600, marginBottom: 2 }}>Stored Vault Baseline</div>
+                      <div>Saved: {new Date(b.storedAt).toLocaleDateString()} {new Date(b.storedAt).toLocaleTimeString()}</div>
+                      <div>
+                        Orig Status: <span className={statusClass(b.originalStatus)}>{b.originalStatus ?? "—"}</span> ({b.originalLength ?? 0}b)
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Actions for this item */}
+                  <div className="row gap" style={{ justifyContent: "flex-end", alignItems: "center" }}>
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => onViewBaseline(b)}
+                      title="Inspect full stored request and session results in Vault"
+                    >
+                      🔍 View in Vault
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => onRejectItem(item)}
+                      title="Skip this request without sending extra traffic"
+                    >
+                      ✕ Reject
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small primary"
+                      onClick={() => onAcceptItem(item, replaceOnRun)}
+                      title="Run session analysis on this endpoint"
+                    >
+                      ✓ Accept &amp; Test
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="modal-foot">
+          <button type="button" className="btn primary" onClick={onClose}>Close</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 
 export function SessionHelpModal({ onClose }: { onClose: () => void }) {
   return (

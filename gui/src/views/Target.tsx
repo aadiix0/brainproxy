@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { bodyText, historyRequest, isBinary, MAX_BODY, pathOf, rawResponse, run, type HistoryEntry, type HistoryItem, type Risk } from "../api";
-import { originOf, useApp } from "../store";
+import { originOf, organiserMenuItems, useApp } from "../store";
 import { copyAsCurl } from "../ui/CurlDialog";
 import { confirm } from "../ui/Confirm";
 import { DataTable, type Column } from "../ui/DataTable";
@@ -294,6 +294,24 @@ function SiteMap({ active }: { active: boolean }) {
       .then(({ raw, binary, entry: e }) => app.sendToRepeater({ raw, binary, target: originOf(e.url), title: pathOf(e.url).slice(0, 24), origin: { view: "target", label: `Site map #${e.id}` } }))
       .catch((e) => app.toast(e.message, "error"));
 
+  const toOrganiser = (id: number, collectionId?: string) =>
+    historyRequest(id)
+      .then(({ raw, binary, entry: e }) =>
+        app.sendToOrganiser({
+          rawRequest: raw,
+          rawResponse: rawResponse(e),
+          binary,
+          target: originOf(e.url),
+          url: e.url,
+          tool: "Site map",
+          statusCode: e.response?.status ?? e.entry?.status ?? null,
+          notes: e.entry?.note ?? "",
+          historyId: e.entry?.id ?? id,
+          collectionId,
+        }),
+      )
+      .catch((e) => app.toast(e.message, "error"));
+
   const toggleHighlight = async (id: number, on: boolean) => {
     try {
       await run(["history", "tag", String(id), on ? "--add" : "--remove", "highlight"]);
@@ -350,6 +368,7 @@ function SiteMap({ active }: { active: boolean }) {
 
   const actions = (url: string, lastId: number, scan: () => void, prefix?: string): MenuItem[] => [
     { label: "Send to Replay", action: () => toRepeater(lastId) },
+    ...organiserMenuItems(app.organiser.collections, (colId) => toOrganiser(lastId, colId)),
     { label: "Crawl from here", action: () => launch(["crawl", url, ...(prefix ? [`--path-prefix=${prefix}`] : []), "--background"], "Crawl") },
     { label: prefix != null ? "Active scan this branch" : "Active scan this request", action: scan },
     { label: "Copy URL", action: () => navigator.clipboard.writeText(url) },

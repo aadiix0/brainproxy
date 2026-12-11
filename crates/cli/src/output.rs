@@ -74,6 +74,9 @@ const LOCAL_ONLY: &[&str] = &[
     "auth list",
     "auth remove",
     "replay tabs save",
+    "auth-analyzer save",
+    "auth-analyzer save-rows",
+    "organiser save",
 ];
 
 /// Whether a command, named as its path (`proxy start`, `engagement start`), is one of

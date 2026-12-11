@@ -1411,7 +1411,7 @@ byte, side by side or unified.
 
 Every app action is a command; `--format json` (the default when output isn't a terminal)
 gives one JSON object per call, with `ok`, the command, and `data` or an `error` with a
-`kind`. `brainproxy capabilities` describes all 218 commands, their flags, and exit codes.
+`kind`. `brainproxy capabilities` describes all 222 commands, their flags, and exit codes.
 
 When a command's output can contain anything from the target (bodies, headers, page
 titles, out-of-band interactions, finding evidence), the object also has
@@ -1476,6 +1476,8 @@ brainproxy replay tabs list                               # the app's Replay tab
 brainproxy replay tabs list --summary                     # without the requests; --index N for one tab (from 0)
 echo '{"tabs":[{"title":"search","target":"https://app.acme.test","request":"GET /search?q=x HTTP/1.1\nHost: app.acme.test\n\n"}]}' \
     | brainproxy replay tabs save --append                # adds a tab (replaces them without --append); sends nothing
+brainproxy auth-analyzer show                             # Auth Analyzer sessions/colors/sync/settings saved in the project
+brainproxy auth-analyzer rows                             # Auth Analyzer captured rows saved in the project (save/save-rows from stdin)
 
 brainproxy findings list                  # one group per alert type, riskiest first; --limit N keeps N (truncated: true when more)
 brainproxy findings list --all --issue 4 --limit 50 --offset 50   # one row per finding of issue 4, the second page

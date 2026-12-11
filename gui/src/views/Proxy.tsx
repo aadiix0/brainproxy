@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { bodyText, CliError, cancelCli, historyRequest, hostOf, isBinary, MAX_BODY, pathOf, rawResponse, run, textBytes, type Body, type HistoryEntry, type HistoryItem } from "../api";
-import { originOf, useApp, type Handoff } from "../store";
+import { originOf, organiserMenuItems, useApp, type Handoff } from "../store";
 import { ask, confirm } from "../ui/Confirm";
 import { copyAsCurl } from "../ui/CurlDialog";
 import { DataTable, type Column } from "../ui/DataTable";
@@ -467,6 +467,24 @@ function History({ active }: { active: boolean }) {
     { id: "proxy.traffic.export", title: "Export Traffic as HAR…", group: "Proxy", where: "proxy", hidden: !active, keywords: "save har file", run: () => setExporting(true) },
     ...[
       { id: "proxy.traffic.replay", title: "Send the selected request to Replay", run: (r: HistoryItem) => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } })) },
+      {
+        id: "proxy.traffic.organiser",
+        title: "Send the selected request to Organiser",
+        run: (r: HistoryItem) =>
+          handoff(r.id, (h) =>
+            app.sendToOrganiser({
+              rawRequest: h.raw,
+              rawResponse: rawResponse(h.entry),
+              binary: h.binary,
+              target: h.target,
+              url: r.url,
+              tool: r.source ? r.source.charAt(0).toUpperCase() + r.source.slice(1) : "Proxy",
+              statusCode: r.status ?? h.entry.response?.status ?? null,
+              notes: r.note ?? "",
+              historyId: r.id,
+            }),
+          ),
+      },
       { id: "proxy.traffic.fuzzer", title: "Send the selected request to Fuzzer", run: (r: HistoryItem) => handoff(r.id, app.sendToFuzzer) },
       { id: "proxy.traffic.finding", title: "Create a finding from the selected request…", run: (r: HistoryItem) => app.newFinding({ url: r.url, method: r.method, history: [r.id] }) },
       { id: "proxy.traffic.csrfPoc", title: "CSRF proof of concept of the selected request…", keywords: "poc page form", run: (r: HistoryItem) => setPoc({ kind: "csrf", source: { historyId: r.id } }) },
@@ -488,8 +506,24 @@ function History({ active }: { active: boolean }) {
     const refused = isRefused(r);
     const noScan = scanBlocker(r);
     const highlighted = (r.tags ?? []).includes("highlight");
+    const sendOrg = (collectionId?: string) =>
+      handoff(r.id, (h) =>
+        app.sendToOrganiser({
+          rawRequest: h.raw,
+          rawResponse: rawResponse(h.entry),
+          binary: h.binary,
+          target: h.target,
+          url: r.url,
+          tool: r.source ? r.source.charAt(0).toUpperCase() + r.source.slice(1) : "Proxy",
+          statusCode: r.status ?? h.entry.response?.status ?? null,
+          notes: r.note ?? "",
+          historyId: r.id,
+          collectionId,
+        }),
+      );
     open(ev, [
       { label: "Send to Replay", action: () => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } })) },
+      ...organiserMenuItems(app.organiser.collections, sendOrg),
       { label: "Send to Fuzzer", action: () => handoff(r.id, app.sendToFuzzer) },
       { label: "Send request to Diff", action: () => handoff(r.id, (h) => app.sendToComparer(h.raw)) },
       { label: "Send response to Diff", action: () => handoff(r.id, (h) => app.sendToComparer(rawResponse(h.entry))) },
@@ -920,6 +954,18 @@ function Intercept({ active }: { active: boolean }) {
 
   const item = items.find((i) => i.id === current);
   const toReplay = () => item && message && app.sendToRepeater({ raw: message.text, binary: message.binary, target: originOf(item.url), origin: { view: "proxy", label: `Intercept #${item.id}` } });
+  const toOrganiser = () =>
+    item &&
+    message &&
+    app.sendToOrganiser({
+      rawRequest: item.direction === "request" ? message.text : `${item.method} ${item.url} HTTP/1.1\n\n`,
+      rawResponse: item.direction === "response" ? message.text : "",
+      binary: message.binary,
+      target: originOf(item.url),
+      url: item.url,
+      tool: "Intercept",
+      statusCode: item.status ?? null,
+    });
   const nothingHeld: string | false = message ? false : "Nothing is held";
   useActions([
     {
@@ -941,6 +987,15 @@ function Intercept({ active }: { active: boolean }) {
       hidden: !active,
       disabled: nothingHeld || (message?.truncated ? "Over 2 MB: read-only" : item?.direction !== "request" ? "Only a held request can go to Replay" : false),
       run: toReplay,
+    },
+    {
+      id: "proxy.intercept.organiser",
+      title: "Send the held request to Organiser",
+      group: "Proxy",
+      where: "proxy",
+      hidden: !active,
+      disabled: nothingHeld || (message?.truncated ? "Over 2 MB: read-only" : item?.direction !== "request" ? "Only a held request can go to Organiser" : false),
+      run: toOrganiser,
     },
   ]);
   return (
@@ -1000,6 +1055,13 @@ function Intercept({ active }: { active: boolean }) {
           onClick={toReplay}
         >
           Send to Replay
+        </button>
+        <button
+          className="btn"
+          disabled={!message || message.truncated || item?.direction !== "request"}
+          onClick={toOrganiser}
+        >
+          Send to Organiser
         </button>
         {message?.truncated && (
           <span className="tag" title="Only the first 2 MB is shown. Forward or drop it as is, or use the CLI to edit it.">

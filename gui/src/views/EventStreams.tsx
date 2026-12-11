@@ -2,8 +2,8 @@
 // relayed or Replay read, and their events, which keep arriving while a stream is open.
 
 import { useEffect, useRef, useState } from "react";
-import { bodyText, historyRequest, hostOf, pathOf, requireWhole, run } from "../api";
-import { originOf, useApp } from "../store";
+import { bodyText, historyRequest, hostOf, pathOf, rawResponse, requireWhole, run } from "../api";
+import { originOf, organiserMenuItems, useApp } from "../store";
 import { DataTable, type Column } from "../ui/DataTable";
 import { HttpView } from "../ui/HttpView";
 import { Menu, useMenu } from "../ui/Menu";
@@ -104,6 +104,24 @@ export function EventStreams({ active }: { active: boolean }) {
             .catch((e) => app.toast(e.message, "error"));
         },
       },
+      ...organiserMenuItems(app.organiser.collections, (collectionId) => {
+        if (s.history_id == null) return app.toast(`Stream #${s.id} has no recorded request`, "error");
+        historyRequest(s.history_id)
+          .then((h) =>
+            app.sendToOrganiser({
+              rawRequest: h.raw,
+              rawResponse: rawResponse(h.entry),
+              binary: h.binary,
+              target: originOf(s.url),
+              url: s.url,
+              tool: "SSE",
+              statusCode: h.entry.response?.status ?? null,
+              historyId: s.history_id,
+              collectionId,
+            }),
+          )
+          .catch((e) => app.toast(e.message, "error"));
+      }),
       { label: "Copy URL", action: () => navigator.clipboard.writeText(s.url) },
     ]);
 

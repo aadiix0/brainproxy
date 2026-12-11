@@ -343,6 +343,27 @@ export function FindingsView({ active }: { active: boolean }) {
     }
   };
 
+  const sendToOrganiser = async () => {
+    if (!finding || !entry) return;
+    const f = finding;
+    try {
+      const { raw, binary, entry: e } = await historyRequest(entry.id);
+      app.sendToOrganiser({
+        rawRequest: raw,
+        rawResponse: rawResponse(e),
+        binary,
+        target: originOf(entry.url),
+        url: entry.url,
+        tool: f.source === "manual" ? "Manual" : "Scanner",
+        statusCode: e.response?.status ?? e.entry?.status ?? null,
+        notes: `${f.name}${f.param ? ` (${f.param})` : ""}`,
+        historyId: entry.id,
+      });
+    } catch (e: any) {
+      app.toast(e.message, "error");
+    }
+  };
+
   // An issue's write-up and rating, unless another finding (or another issue of this one) was opened meanwhile.
   const loadNarrative = (issue: number, live: () => boolean = () => true) => {
     narrativeFor.current = issue;
@@ -1062,9 +1083,14 @@ export function FindingsView({ active }: { active: boolean }) {
                   </button>
                 )}
                 {entry && (
-                  <button className="btn small" onClick={sendToReplay} title={finding.attack ? "Open the attack in Replay, its payload highlighted" : undefined}>
-                    Send to Replay
-                  </button>
+                  <>
+                    <button className="btn small" onClick={sendToReplay} title={finding.attack ? "Open the attack in Replay, its payload highlighted" : undefined}>
+                      Send to Replay
+                    </button>
+                    <button className="btn small" onClick={sendToOrganiser} title="Save this request and response to Organiser">
+                      Send to Organiser
+                    </button>
+                  </>
                 )}
                 {ratable(finding) && (
                   <button className="btn small" onClick={rateOpen} title="Rate this finding's risk and confidence yourself, with a reason, or give it the scanner's rating back (Shift+R)">

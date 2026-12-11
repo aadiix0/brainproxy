@@ -2,8 +2,8 @@
 // and Replay's WebSocket mode (`ws send`).
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { bodyText, cancelCli, historyRequest, hostOf, isBinary, pathOf, requireWhole, run, textBytes } from "../api";
-import { useApp, type RepeaterTab } from "../store";
+import { bodyText, cancelCli, historyRequest, hostOf, isBinary, pathOf, rawResponse, requireWhole, run, textBytes } from "../api";
+import { originOf, organiserMenuItems, useApp, type RepeaterTab } from "../store";
 import { AnchoredPopover } from "../ui/AnchoredPopover";
 import { DataTable, type Column } from "../ui/DataTable";
 import { HttpView } from "../ui/HttpView";
@@ -215,6 +215,24 @@ export function WebSockets({ active }: { active: boolean }) {
             .then(([text, binary]) => toReplay(c, connectionMessages(text.items ?? [], binary.items ?? [])))
             .catch((e) => app.toast(e.message, "error")),
       },
+      ...organiserMenuItems(app.organiser.collections, (collectionId) => {
+        if (c.history_id == null) return app.toast(`Connection #${c.id} has no recorded handshake`, "error");
+        historyRequest(c.history_id)
+          .then((h) =>
+            app.sendToOrganiser({
+              rawRequest: h.raw,
+              rawResponse: rawResponse(h.entry),
+              binary: h.binary,
+              target: originOf(c.url.replace(/^ws/, "http")),
+              url: c.url,
+              tool: "WebSockets",
+              statusCode: h.entry.response?.status ?? null,
+              historyId: c.history_id,
+              collectionId,
+            }),
+          )
+          .catch((e) => app.toast(e.message, "error"));
+      }),
       { label: "Copy URL", action: () => navigator.clipboard.writeText(c.url) },
     ]);
 

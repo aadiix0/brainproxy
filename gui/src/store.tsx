@@ -11,6 +11,16 @@ import type { ReplayOptions } from "./views/replayOptions";
 import type { WsOut } from "./views/ws";
 import { LIST_ARGS, NEWER, closingSaves, fromSaved, mergeNote, newerFormat, revisions, saver, toSaved, withIds } from "./views/replayTabs";
 import type { HistoryPick } from "./views/trafficActions";
+import type { MenuItem } from "./ui/Menu";
+import {
+  INBOX_COLLECTION_ID,
+  addOrganiserItem,
+  defaultOrganiserState,
+  normalizeOrganiserState,
+  type OrganiserCollection,
+  type OrganiserItemInput,
+  type OrganiserState,
+} from "./views/organiser.ts";
 
 export type Tab =
   | "dashboard"
@@ -18,6 +28,7 @@ export type Tab =
   | "proxy"
   | "repeater"
   | "authAnalyzer"
+  | "organiser"
   | "fuzzer"
   | "scanner"
   | "access"
@@ -104,6 +115,9 @@ interface State {
   repeaterActive: number;
   setRepeaterActive: (key: number) => void;
   sendToRepeater: (h: Handoff) => void;
+  organiser: OrganiserState;
+  setOrganiser: (f: (cur: OrganiserState) => OrganiserState) => void;
+  sendToOrganiser: (h: OrganiserItemInput) => void;
   fuzzerInput: Handoff | null;
   sendToFuzzer: (h: Handoff) => void;
   /** Requests handed to Access to test as other users; a new array each time. */
@@ -169,6 +183,7 @@ export function AppProvider({
   const [tab, setTab] = useState<Tab>("dashboard");
   const [repeater, setRepeaterState] = useState<RepeaterTab[]>([]);
   const [repeaterActive, setRepeaterActiveState] = useState(0);
+  const [organiser, setOrganiserState] = useState<OrganiserState>(() => defaultOrganiserState());
   const [fuzzerInput, setFuzzerInput] = useState<Handoff | null>(null);
   const [accessInput, setAccessInput] = useState<HistoryPick[] | null>(null);
   const [jobFocus, setJobFocus] = useState<{ id: number } | null>(null);
@@ -321,12 +336,141 @@ export function AppProvider({
     await saveAs();
   }, [flushReplayTabs, saveAs]);
 
+  // Organiser state: persisted in project (`organiser show/save`) with a localStorage backup
+  // keyed by project so dev-server restarts or quick navigation never drop saved collections/items.
+  const organiserRef = useRef<OrganiserState>(organiser);
+  const organiserLoadedRef = useRef(false);
+  const organiserSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const organiserStorageKey = `brainproxy.organiser.v1:${project || "_default"}`;
+
+  const persistOrganiserNow = useCallback(
+    (snapshot: OrganiserState) => {
+      try {
+        localStorage.setItem(organiserStorageKey, JSON.stringify(snapshot));
+      } catch {}
+      return run(["organiser", "save"], { stdin: JSON.stringify(snapshot), project }).catch(() => {});
+    },
+    [organiserStorageKey, project],
+  );
+
+  const scheduleOrganiserSave = useCallback(
+    (snapshot: OrganiserState) => {
+      try {
+        localStorage.setItem(organiserStorageKey, JSON.stringify(snapshot));
+      } catch {}
+      if (!organiserLoadedRef.current) return;
+      if (organiserSaveTimer.current) clearTimeout(organiserSaveTimer.current);
+      organiserSaveTimer.current = setTimeout(() => {
+        organiserSaveTimer.current = null;
+        void run(["organiser", "save"], { stdin: JSON.stringify(organiserRef.current), project }).catch(() => {});
+      }, 450);
+    },
+    [organiserStorageKey, project],
+  );
+
+  const setOrganiser = useCallback(
+    (f: (cur: OrganiserState) => OrganiserState) => {
+      const next = f(organiserRef.current);
+      organiserRef.current = next;
+      setOrganiserState(next);
+      scheduleOrganiserSave(next);
+    },
+    [scheduleOrganiserSave],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    organiserLoadedRef.current = false;
+    run<{ present?: boolean; data?: unknown }>(["organiser", "show"], { project })
+      .then((res) => {
+        if (cancelled) return;
+        let restored: OrganiserState | null = null;
+        if (res?.present && res.data) {
+          restored = normalizeOrganiserState(res.data);
+        } else {
+          try {
+            const raw = localStorage.getItem(organiserStorageKey);
+            if (raw) restored = normalizeOrganiserState(JSON.parse(raw));
+          } catch {}
+        }
+        if (restored) {
+          // Keep any items queued before initial load completed.
+          const pending = organiserRef.current.items;
+          let merged = restored;
+          if (pending.length > 0) {
+            for (const p of [...pending].reverse()) {
+              merged = addOrganiserItem(merged, {
+                rawRequest: p.rawRequest,
+                rawResponse: p.rawResponse,
+                target: p.target,
+                binary: p.binary,
+                tool: p.tool,
+                status: p.status,
+                color: p.color,
+                statusCode: p.statusCode,
+                length: p.length,
+                url: p.url,
+                notes: p.notes,
+                collectionId: p.collectionId,
+                historyId: p.historyId,
+                inScope: p.inScope,
+                createdAt: p.createdAt,
+              }).state;
+            }
+          }
+          organiserRef.current = merged;
+          setOrganiserState(merged);
+        }
+        organiserLoadedRef.current = true;
+        if (organiserRef.current.items.length > 0 && !(res?.present && res.data)) {
+          void persistOrganiserNow(organiserRef.current);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        try {
+          const raw = localStorage.getItem(organiserStorageKey);
+          if (raw) {
+            const restored = normalizeOrganiserState(JSON.parse(raw));
+            organiserRef.current = restored;
+            setOrganiserState(restored);
+          }
+        } catch {}
+        organiserLoadedRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+      if (organiserSaveTimer.current) {
+        clearTimeout(organiserSaveTimer.current);
+        organiserSaveTimer.current = null;
+      }
+      if (organiserLoadedRef.current && !tempRef.current) {
+        void persistOrganiserNow(organiserRef.current);
+      }
+    };
+  }, [project, organiserStorageKey, persistOrganiserNow]);
+
   const sendToRepeater = useCallback((h: Handoff) => {
     const key = newKey();
     setRepeater((tabs) => [...tabs, { ...h, key, title: h.title ?? String(tabs.length + 1) }]);
     setRepeaterActive(key);
     setTab("repeater");
   }, [setRepeater, setRepeaterActive]);
+
+  const sendToOrganiser = useCallback(
+    (h: OrganiserItemInput) => {
+      let addedId = 0;
+      let colName = "Inbox";
+      setOrganiser((cur) => {
+        const res = addOrganiserItem(cur, h);
+        addedId = res.item.id;
+        colName = res.state.collections.find((c) => c.id === res.item.collectionId)?.name ?? "Inbox";
+        return res.state;
+      });
+      toast(`Sent #${addedId} to Organiser (${colName})`, "info", () => setTab("organiser"));
+    },
+    [setOrganiser, toast],
+  );
 
   const sendToFuzzer = useCallback((h: Handoff) => {
     setFuzzerInput({ ...h });
@@ -390,6 +534,9 @@ export function AppProvider({
       repeaterActive,
       setRepeaterActive,
       sendToRepeater,
+      organiser,
+      setOrganiser,
+      sendToOrganiser,
       fuzzerInput,
       sendToFuzzer,
       accessInput,
@@ -413,9 +560,31 @@ export function AppProvider({
       openTraffic,
       proxy,
     }),
-    [project, temp, saveAsWithTabs, flushReplayTabs, tab, repeater, setRepeater, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, decoderInput, sendToDecoder, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, proxy],
+    [project, temp, saveAsWithTabs, flushReplayTabs, tab, repeater, setRepeater, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, decoderInput, sendToDecoder, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, proxy],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+}
+
+/** Builds "Send to Organiser" context menu item(s) including collection submenu when multiple collections exist. */
+export function organiserMenuItems(
+  collections: readonly OrganiserCollection[],
+  send: (collectionId?: string) => void,
+  label = "Send to Organiser",
+): MenuItem[] {
+  const custom = collections.filter((c) => c.id !== INBOX_COLLECTION_ID);
+  if (custom.length === 0) {
+    return [{ label, action: () => send(INBOX_COLLECTION_ID) }];
+  }
+  return [
+    { label, action: () => send(INBOX_COLLECTION_ID) },
+    {
+      label: `${label} ›`,
+      children: collections.map((c) => ({
+        label: c.name,
+        action: () => send(c.id),
+      })),
+    },
+  ];
 }
 
 /** scheme://host[:port] of a URL, used as a Repeater/Fuzzer target. */

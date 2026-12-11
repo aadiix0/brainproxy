@@ -18,14 +18,15 @@ export const NAV: { group: string; items: NavItem[] }[] = [
     items: [
       { id: "dashboard", label: "Overview", icon: "overview", keys: "Mod+1" },
       { id: "target", label: "Site map", icon: "sitemap", keys: "Mod+2" },
+      { id: "proxy", label: "Proxy", icon: "proxy", keys: "Mod+3" },
     ],
   },
-  { group: "Capture", items: [{ id: "proxy", label: "Proxy", icon: "proxy", keys: "Mod+3" }] },
   {
-    group: "Attack",
+    group: "Arsenal",
     items: [
       { id: "repeater", label: "Replay", icon: "replay", keys: "Mod+4" },
       { id: "authAnalyzer", label: "Auth Analyzer", icon: "shield" },
+      { id: "organiser", label: "Organiser", icon: "organiser" },
       { id: "fuzzer", label: "Fuzzer", icon: "fuzzer", keys: "Mod+5" },
       { id: "scanner", label: "Scans", icon: "scans", keys: "Mod+6" },
       { id: "access", label: "Access", icon: "access", keys: "Mod+7" },
