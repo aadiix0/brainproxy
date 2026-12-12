@@ -60,7 +60,7 @@ import {
   type HistoryPick,
   type TrafficHighlightColor,
 } from "./trafficActions";
-import { ORGANISER_COLORS, type OrganiserColor } from "./organiser";
+import { ORGANISER_COLORS, type OrganiserColor } from "./organiser.ts";
 import { EventStreams } from "./EventStreams";
 import { ruleEditNote, scriptStop } from "./matchReplace.ts";
 import { WebSockets } from "./WebSockets";

@@ -26,10 +26,7 @@ fn read_json_object(limit: usize, label: &str) -> Result<String, Error> {
     let mut input = Vec::new();
     std::io::stdin().take(limit as u64 + 1).read_to_end(&mut input)?;
     if input.len() > limit {
-        return Err(Error::InvalidInput(format!(
-            "{label} exceeds {} MiB limit",
-            limit / (1024 * 1024)
-        )));
+        return Err(Error::InvalidInput(format!("{label} exceeds {} MiB limit", limit / (1024 * 1024))));
     }
     let parsed: Value =
         serde_json::from_slice(&input).map_err(|e| Error::InvalidInput(format!("{label}: invalid JSON ({e})")))?;
@@ -62,9 +59,7 @@ pub fn organiser(project: &Path, cmd: OrganiserCmd, out: &Out) -> Result<(), Err
             let bytes = json_str.len();
             let store = Store::open(project)?;
             store.meta_set(DATA_KEY, Some(&json_str))?;
-            out.ok(json!({ "saved": true, "bytes": bytes }), || {
-                format!("saved Organiser state ({bytes} bytes)")
-            });
+            out.ok(json!({ "saved": true, "bytes": bytes }), || format!("saved Organiser state ({bytes} bytes)"));
         }
     }
     Ok(())

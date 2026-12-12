@@ -14,7 +14,7 @@ import { ENGAGEMENT_CHANGED, TargetView } from "./views/Target";
 import { ScannerView } from "./views/Scanner";
 import { AccessView } from "./views/Access";
 import { AuthAnalyzerView } from "./views/AuthAnalyzer.tsx";
-import { OrganiserView } from "./views/Organiser";
+import { OrganiserView } from "./views/Organiser.tsx";
 import { SequencerView } from "./views/SequencerView";
 import { PROXY_PORTS, proxyListen, savedProxyPort, startPorts, startProxy, stopOwned, stopProxy } from "./views/proxyPort";
 import { hostOf, isWildcard } from "./views/proxyMode";
