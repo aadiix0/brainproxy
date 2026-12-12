@@ -25,6 +25,7 @@ import { chordOf, isMac } from "./chords.ts";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { Menu, useMenu, type MenuItem } from "./Menu";
 import { detectBodyLanguage, findFoldableBlocks, tokenizeBodyLine, type BodyLang } from "./prettyBlocks.ts";
+import { extractMessageParts, formatPrettyBody, replaceMessageBody } from "./prettyBody.ts";
 import {
   convertBodyFormat,
   decodeCodec,
@@ -50,7 +51,7 @@ define([
 ]);
 const MAC = isMac();
 
-type Mode = "raw" | "pretty" | "hex" | "render";
+type Mode = "raw" | "pretty" | "pretty-body" | "hex" | "render";
 
 /** Most body characters a read-only view shows before "Show all". */
 const VIEW_CAP = 100_000;
@@ -308,6 +309,85 @@ function highlight(
   ];
 }
 
+/** Syntax-colored Pretty backdrop aligned character-for-character with the live <textarea> editor. */
+function highlightPrettyEditable(
+  text: string,
+  hits: Range[],
+  activeRange: Range | null,
+  ranges: Range[] = [],
+  showWs = false,
+  editable = true,
+  bodyStartOffset = 0,
+): ReactNode[] {
+  const [head, sep, body] = splitMessage(text);
+  const headNodes = highlightHead(head, hits, activeRange, ranges, showWs, editable);
+  const lang: BodyLang = detectBodyLanguage(head, body);
+  const bodyLines = body ? body.split("\n") : [];
+  const bodyNodes: ReactNode[] = [];
+  let bodyAt = head.length + sep.length + bodyStartOffset;
+  bodyLines.forEach((line, i) => {
+    if (i > 0) bodyNodes.push(...renderWithWs("\n", showWs, `pbnl_${i}`, editable));
+    const tokens = tokenizeBodyLine(line, lang);
+    let tokAt = bodyAt;
+    tokens.forEach((tok, ti) => {
+      const chunk = marks(tok.text, hits, activeRange, `pb_${i}_${ti}`, tokAt, ranges, showWs, editable);
+      tokAt += tok.text.length;
+      bodyNodes.push(
+        tok.cls ? (
+          <span key={`pb_${i}_${ti}`} className={tok.cls}>
+            {chunk}
+          </span>
+        ) : (
+          <span key={`pb_${i}_${ti}`}>{chunk}</span>
+        ),
+      );
+    });
+    bodyAt += line.length + 1;
+  });
+  return [
+    ...headNodes,
+    ...renderWithWs(sep, showWs, "sep", editable),
+    <span key="body" className="h-body">{bodyNodes}</span>,
+  ];
+}
+
+/** Syntax-colored Pretty Body backdrop aligned character-for-character with the live body-only <textarea>. */
+function highlightPrettyBodyEditable(
+  body: string,
+  head: string,
+  hits: Range[],
+  activeRange: Range | null,
+  ranges: Range[] = [],
+  showWs = false,
+  editable = true,
+  bodyStartOffset = 0,
+): ReactNode[] {
+  const lang: BodyLang = detectBodyLanguage(head, body);
+  const bodyLines = body ? body.split("\n") : [];
+  const bodyNodes: ReactNode[] = [];
+  let bodyAt = bodyStartOffset;
+  bodyLines.forEach((line, i) => {
+    if (i > 0) bodyNodes.push(...renderWithWs("\n", showWs, `pbonly_nl_${i}`, editable));
+    const tokens = tokenizeBodyLine(line, lang);
+    let tokAt = bodyAt;
+    tokens.forEach((tok, ti) => {
+      const chunk = marks(tok.text, hits, activeRange, `pbonly_${i}_${ti}`, tokAt, ranges, showWs, editable);
+      tokAt += tok.text.length;
+      bodyNodes.push(
+        tok.cls ? (
+          <span key={`pbonly_${i}_${ti}`} className={tok.cls}>
+            {chunk}
+          </span>
+        ) : (
+          <span key={`pbonly_${i}_${ti}`}>{chunk}</span>
+        ),
+      );
+    });
+    bodyAt += line.length + 1;
+  });
+  return [<span key="body" className="h-body">{bodyNodes}</span>];
+}
+
 function hexdump(all: Uint8Array): string {
   const bytes = all.subarray(0, 65536);
   const rows: string[] = [];
@@ -337,7 +417,7 @@ export function HttpView(p: {
   highlight?: string;
   binary?: boolean;
   ranges?: Range[];
-  opensIn?: "raw" | "pretty" | "hex";
+  opensIn?: "raw" | "pretty" | "pretty-body" | "hex";
   editorRef?: RefObject<HTMLTextAreaElement | null>;
   target?: string;
   onTargetFromUrl?: (target: string) => void;
@@ -346,6 +426,8 @@ export function HttpView(p: {
   onSelectionChange?: (info: SelectionInfo) => void;
   applySelectionRef?: MutableRefObject<((replacement: string) => void) | null>;
   allowRequestTools?: boolean;
+  /** Marks this pane as a Response box so the Render tab always appears beside Hex. */
+  isResponse?: boolean;
   onToast?: (msg: string, kind?: "info" | "error") => void;
 }) {
   const [mode, setMode] = useState<Mode>(p.opensIn ?? "pretty");
@@ -391,18 +473,38 @@ export function HttpView(p: {
   const searchHelpBtnRef = useRef<HTMLButtonElement>(null);
   const { menu, open: openMenu, close: closeMenu } = useMenu();
 
+  const text = useMemo(() => normalize(p.value), [p.value]);
+  const parts = useMemo(() => extractMessageParts(text), [text]);
+  const isResponse = p.isResponse ?? text.startsWith("HTTP/");
+  const view: Mode = mode === "render" && !isResponse ? "pretty" : mode;
+  const isPrettyBody = view === "pretty-body";
+  const [big, setBig] = useState(false);
+  useEffect(() => {
+    setBig(false);
+    setCollapsedLines({});
+  }, [text]);
+
+  const commitEditorValue = useCallback(
+    (nextVal: string) => {
+      if (!p.onChange) return;
+      const fullNext = isPrettyBody ? replaceMessageBody(text, nextVal) : nextVal;
+      p.onChange(withBody(fullNext, p.value));
+    },
+    [p, isPrettyBody, text],
+  );
+
   // Replaces the editor's selection with f(selection) and keeps the result selected.
   const transformSelection = useCallback((f: (s: string) => string) => {
     const el = editor.current;
     if (!el || !p.onChange || el.selectionStart === el.selectionEnd) return;
     const { selectionStart: a, selectionEnd: b, value } = el;
     const next = f(value.slice(a, b));
-    p.onChange(withBody(value.slice(0, a) + next + value.slice(b), p.value));
+    commitEditorValue(value.slice(0, a) + next + value.slice(b));
     requestAnimationFrame(() => {
       el.focus();
       el.setSelectionRange(a, a + next.length);
     });
-  }, [p]);
+  }, [p.onChange, commitEditorValue]);
 
   const transformSelectionAsync = useCallback(async (f: (s: string) => Promise<string>) => {
     const el = editor.current;
@@ -410,7 +512,7 @@ export function HttpView(p: {
     const { selectionStart: a, selectionEnd: b, value } = el;
     try {
       const next = await f(value.slice(a, b));
-      p.onChange(withBody(value.slice(0, a) + next + value.slice(b), p.value));
+      commitEditorValue(value.slice(0, a) + next + value.slice(b));
       requestAnimationFrame(() => {
         el.focus();
         el.setSelectionRange(a, a + next.length);
@@ -418,28 +520,32 @@ export function HttpView(p: {
     } catch (err: any) {
       p.onToast?.(err?.message ?? "Transform failed", "error");
     }
-  }, [p]);
-
-  const text = useMemo(() => normalize(p.value), [p.value]);
-  const isResponse = text.startsWith("HTTP/");
-  const view: Mode = mode === "render" && !isResponse ? "raw" : mode;
-  const [big, setBig] = useState(false);
-  useEffect(() => {
-    setBig(false);
-    setCollapsedLines({});
-  }, [text]);
+  }, [p.onChange, p.onToast, commitEditorValue]);
 
   const tooBig = text.length > RENDER_CAP && !big;
-  const rendered = useMemo(() => (view === "render" && !tooBig ? renderable(normalizeHead(p.value)) : null), [view, tooBig, p.value]);
-  const editable = !!p.onChange && view === "raw";
-  const shown = useMemo(() => (view === "pretty" ? prettyFormatMessage(text) : text), [view, text]);
+  const rendered = useMemo(
+    () => (view === "render" && !tooBig && text.trim() ? renderable(normalizeHead(p.value)) : null),
+    [view, tooBig, text, p.value],
+  );
+  const editable = !!p.onChange && (view === "raw" || view === "pretty" || isPrettyBody);
+  const shown = useMemo(
+    () =>
+      isPrettyBody
+        ? editable
+          ? parts.body
+          : formatPrettyBody(text)
+        : view === "pretty" && !editable
+          ? prettyFormatMessage(text)
+          : text,
+    [isPrettyBody, view, editable, parts.body, text],
+  );
   const bytes = useMemo(() => textBytes(p.value, p.binary), [p.value, p.binary]);
 
   useEffect(() => {
     if (!p.applySelectionRef) return;
     p.applySelectionRef.current = (replacement: string) => {
       if (!editable) {
-        p.onToast?.("Switch to Raw mode to apply selection edits", "info");
+        p.onToast?.("Switch to Pretty or Raw mode to apply selection edits", "info");
         return;
       }
       transformSelection(() => replacement);
@@ -466,6 +572,23 @@ export function HttpView(p: {
   const activeRange: Range | null = safeActiveIdx >= 0 ? hitRanges[safeActiveIdx] : null;
 
   const slice = useMemo(() => {
+    if (isPrettyBody) {
+      if (editable || all || shown.length <= VIEW_CAP) {
+        return { text: shown, hidden: 0, startOffset: 0, bodyLineOffset: 0 };
+      }
+      const targetMatch = activeRange ?? hitRanges[0] ?? null;
+      const at = targetMatch ? targetMatch[0] : -1;
+      let from = at < VIEW_CAP / 2 ? 0 : shown.lastIndexOf("\n", at - VIEW_CAP / 2) + 1;
+      if (from < 0) from = 0;
+      const bodyLineOffset = from > 0 ? shown.slice(0, from).split("\n").length - 1 : 0;
+      const end = Math.min(shown.length, from + VIEW_CAP);
+      return {
+        text: shown.slice(from, end),
+        hidden: shown.length - (end - from),
+        startOffset: from,
+        bodyLineOffset,
+      };
+    }
     const [head, sep, body] = splitMessage(shown);
     if (editable || all || body.length <= VIEW_CAP) {
       return { text: shown, hidden: 0, startOffset: 0, bodyLineOffset: 0 };
@@ -485,11 +608,24 @@ export function HttpView(p: {
       startOffset: from,
       bodyLineOffset,
     };
-  }, [shown, editable, all, hitRanges, activeRange]);
+  }, [isPrettyBody, shown, editable, all, hitRanges, activeRange]);
 
   // Expand any collapsed Pretty block that contains a search hit before scrolling to it.
   const prettyBlocksMeta = useMemo(() => {
-    if (view !== "pretty") return null;
+    if ((view !== "pretty" && !isPrettyBody) || editable) return null;
+    if (isPrettyBody) {
+      const body = slice.text;
+      const bodyLines = body ? body.split("\n") : [];
+      const lang: BodyLang = detectBodyLanguage(parts.head, body);
+      const blocks = findFoldableBlocks(bodyLines, lang);
+      const lineStarts: number[] = [];
+      let cur = slice.startOffset;
+      for (const line of bodyLines) {
+        lineStarts.push(cur);
+        cur += line.length + 1;
+      }
+      return { head: "", sep: "", body, bodyLines, lang, blocks, lineStarts };
+    }
     const [head, sep, body] = splitMessage(slice.text);
     const bodyLines = body ? body.split("\n") : [];
     const lang: BodyLang = detectBodyLanguage(head, body);
@@ -502,7 +638,7 @@ export function HttpView(p: {
       cur += line.length + 1;
     }
     return { head, sep, body, bodyLines, lang, blocks, lineStarts };
-  }, [view, slice.text, slice.startOffset]);
+  }, [view, isPrettyBody, editable, parts.head, slice.text, slice.startOffset]);
 
   const revealPrettyOffset = useCallback(
     (charOffset: number) => {
@@ -563,33 +699,36 @@ export function HttpView(p: {
     requestAnimationFrame(() => scrollToOffset(nextOff));
   };
 
-  // Pretty mode collapsible + syntax-highlighted view
+  // Pretty & Pretty body collapsible + syntax-highlighted view (read-only panes)
   const prettyView = useMemo(() => {
-    if (view !== "pretty" || !prettyBlocksMeta) return null;
+    if ((view !== "pretty" && !isPrettyBody) || editable || !prettyBlocksMeta) return null;
     const { head, sep, bodyLines, lang, blocks } = prettyBlocksMeta;
-    const headLines = head.split("\n");
     const visibleLineNums: number[] = [];
     const headRows: ReactNode[] = [];
-    let at = 0;
-    headLines.forEach((line, n) => {
-      visibleLineNums.push(n + 1);
-      headRows.push(
-        <div key={`ph${n}`} className="pretty-head-line" data-gutter-row>
-          {highlightHeadLine(line, n, at, hitRanges, activeRange, [], prefs.showWs, false)}
-          {prefs.showWs && <span className="ws-eol" />}
-        </div>,
-      );
-      at += line.length + 1;
-    });
-    if (sep) {
-      visibleLineNums.push(headLines.length + 1);
-      headRows.push(
-        <div key="psep" className="pretty-head-line" data-gutter-row>
-          {prefs.showWs ? <span className="ws-eol" /> : "\u00a0"}
-        </div>,
-      );
+    let baseLineNum = slice.bodyLineOffset;
+    if (!isPrettyBody) {
+      const headLines = head.split("\n");
+      let at = 0;
+      headLines.forEach((line, n) => {
+        visibleLineNums.push(n + 1);
+        headRows.push(
+          <div key={`ph${n}`} className="pretty-head-line" data-gutter-row>
+            {highlightHeadLine(line, n, at, hitRanges, activeRange, [], prefs.showWs, false)}
+            {prefs.showWs && <span className="ws-eol" />}
+          </div>,
+        );
+        at += line.length + 1;
+      });
+      if (sep) {
+        visibleLineNums.push(headLines.length + 1);
+        headRows.push(
+          <div key="psep" className="pretty-head-line" data-gutter-row>
+            {prefs.showWs ? <span className="ws-eol" /> : "\u00a0"}
+          </div>,
+        );
+      }
+      baseLineNum = headLines.length + (sep ? 1 : 0) + slice.bodyLineOffset;
     }
-    const baseLineNum = headLines.length + (sep ? 1 : 0) + slice.bodyLineOffset;
 
     let bodyCharAt = head.length + sep.length + slice.startOffset;
     const renderedLines: ReactNode[] = [];
@@ -658,29 +797,67 @@ export function HttpView(p: {
     }
 
     return { headRows, renderedLines, visibleLineNums };
-  }, [view, prettyBlocksMeta, slice.bodyLineOffset, slice.startOffset, hitRanges, activeRange, prefs.showWs, collapsedLines]);
+  }, [view, isPrettyBody, editable, prettyBlocksMeta, slice.bodyLineOffset, slice.startOffset, hitRanges, activeRange, prefs.showWs, collapsedLines]);
 
-  const rawRanges = view === "raw" && slice.text === shown ? p.ranges : undefined;
+  const foldableCount = prettyBlocksMeta?.blocks.size ?? 0;
+  const allFolded = useMemo(() => {
+    if (!prettyBlocksMeta || prettyBlocksMeta.blocks.size === 0) return false;
+    for (const lineIdx of prettyBlocksMeta.blocks.keys()) {
+      if (!collapsedLines[lineIdx]) return false;
+    }
+    return true;
+  }, [prettyBlocksMeta, collapsedLines]);
+  const toggleFoldAll = () => {
+    if (!prettyBlocksMeta || prettyBlocksMeta.blocks.size === 0) return;
+    if (allFolded) {
+      setCollapsedLines({});
+    } else {
+      const next: Record<number, boolean> = {};
+      for (const lineIdx of prettyBlocksMeta.blocks.keys()) next[lineIdx] = true;
+      setCollapsedLines(next);
+    }
+  };
+
+  const bodyRanges = useMemo(() => {
+    if (!isPrettyBody || !p.ranges?.length) return undefined;
+    const shift = parts.head.length + parts.sep.length;
+    return p.ranges
+      .map(([s, e]): Range => [Math.max(0, s - shift), Math.max(0, e - shift)])
+      .filter(([s, e]) => s < e);
+  }, [isPrettyBody, p.ranges, parts.head.length, parts.sep.length]);
+
+  const rawRanges = (view === "raw" || (view === "pretty" && editable)) && slice.text === shown ? p.ranges : undefined;
   const rawNodes = useMemo(
-    () => (view === "hex" ? [hexdump(bytes)] : view === "raw" ? highlight(slice.text, hitRanges, activeRange, rawRanges, prefs.showWs, editable, slice.startOffset) : []),
-    [view, slice.text, slice.startOffset, bytes, hitRanges, activeRange, rawRanges, prefs.showWs, editable],
+    () =>
+      view === "hex"
+        ? [hexdump(bytes)]
+        : view === "raw"
+          ? highlight(slice.text, hitRanges, activeRange, rawRanges, prefs.showWs, editable, slice.startOffset)
+          : view === "pretty" && editable
+            ? highlightPrettyEditable(slice.text, hitRanges, activeRange, rawRanges, prefs.showWs, true, slice.startOffset)
+            : isPrettyBody && editable
+              ? highlightPrettyBodyEditable(slice.text, parts.head, hitRanges, activeRange, bodyRanges, prefs.showWs, true, slice.startOffset)
+              : [],
+    [view, isPrettyBody, slice.text, slice.startOffset, parts.head, bytes, hitRanges, activeRange, rawRanges, bodyRanges, prefs.showWs, editable],
   );
 
   const rawLines = useMemo(() => {
-    if (view !== "raw") return [];
+    if (view !== "raw" && !((view === "pretty" || isPrettyBody) && editable)) return [];
     return slice.text ? slice.text.split("\n") : [""];
-  }, [view, slice.text]);
+  }, [view, isPrettyBody, editable, slice.text]);
 
   const lineNumbers = useMemo(() => {
     if (view === "hex" || view === "render") return [];
-    if (view === "pretty" && prettyView) return prettyView.visibleLineNums;
+    if (isPrettyBody && !editable && !parts.body) return [];
+    if ((view === "pretty" || isPrettyBody) && !editable && prettyView) return prettyView.visibleLineNums;
+    if (isPrettyBody && editable) return Array.from({ length: rawLines.length }, (_, i) => i + 1);
     if (slice.bodyLineOffset <= 0) {
       return Array.from({ length: rawLines.length }, (_, i) => i + 1);
     }
     const [head, sep] = splitMessage(slice.text);
     const headCount = head.split("\n").length + (sep ? 1 : 0);
     return rawLines.map((_, i) => (i < headCount ? i + 1 : i + 1 + slice.bodyLineOffset));
-  }, [view, prettyView, rawLines, slice.bodyLineOffset, slice.text]);
+  }, [view, isPrettyBody, editable, parts.body, prettyView, rawLines, slice.bodyLineOffset, slice.text]);
 
   // Synchronize backdrop scrollbar padding & wrapped visual line heights with the gutter.
   const syncEditorGeometry = useCallback(() => {
@@ -697,16 +874,16 @@ export function HttpView(p: {
       gutter.current.scrollTop = scroller.scrollTop;
     }
 
-    if (!prefs.wrap || (view !== "raw" && view !== "pretty")) {
+    if (!prefs.wrap || (view !== "raw" && view !== "pretty" && !isPrettyBody)) {
       setGutterHeights((prev) => (prev === null ? null : null));
       return;
     }
 
     let nextHeights: number[] | null = null;
-    if (view === "pretty" && readonlyPre.current) {
+    if ((view === "pretty" || isPrettyBody) && !editable && readonlyPre.current) {
       const rows = readonlyPre.current.querySelectorAll("[data-gutter-row]");
       nextHeights = Array.from(rows, (el) => el.getBoundingClientRect().height);
-    } else if (view === "raw" && scroller && measureRef.current && rawLines.length <= WRAP_MEASURE_LINE_CAP) {
+    } else if ((view === "raw" || ((view === "pretty" || isPrettyBody) && editable)) && scroller && measureRef.current && rawLines.length <= WRAP_MEASURE_LINE_CAP) {
       const mEl = measureRef.current;
       mEl.style.width = `${scroller.clientWidth}px`;
       nextHeights = Array.from(mEl.children, (el) => el.getBoundingClientRect().height);
@@ -719,7 +896,7 @@ export function HttpView(p: {
       }
       return nextHeights;
     });
-  }, [editable, prefs.wrap, view, rawLines.length]);
+  }, [editable, prefs.wrap, view, isPrettyBody, rawLines.length]);
 
   useLayoutEffect(() => {
     syncEditorGeometry();
@@ -795,6 +972,9 @@ export function HttpView(p: {
     if (sel) {
       items.push({ label: "Copy selection", action: () => copyText(sel, p.onToast, "Selection copied") });
     }
+    if (parts.body) {
+      items.push({ label: "Copy body", action: () => copyText(isPrettyBody && !editable ? shown : parts.body, p.onToast, "Body copied") });
+    }
     items.push({ label: "Copy entire message", action: () => copyText(text, p.onToast, "Message copied") });
     if (sel) {
       items.push({
@@ -821,9 +1001,9 @@ export function HttpView(p: {
     if (p.onChange && !editable) {
       items.push("-");
       items.push({
-        label: "Switch to Raw mode to edit",
-        hint: `${view === "pretty" ? "Pretty" : "Hex"} view is read-only`,
-        action: () => setMode("raw"),
+        label: "Switch to Pretty mode to edit",
+        hint: "Hex view is read-only",
+        action: () => setMode("pretty"),
       });
     } else if (editable && p.onChange) {
       const noSelHint = hasEdSel ? undefined : "Select text in the editor first";
@@ -934,12 +1114,33 @@ export function HttpView(p: {
       <div className="msg-bar">
         <span className="msg-title">{p.title}</span>
         <div className="seg">
-          {(isResponse ? ["pretty", "raw", "hex", "render"] : ["pretty", "raw", "hex"]).map((m) => (
+          {(isResponse ? ["pretty", "pretty-body", "raw", "hex", "render"] : ["pretty", "pretty-body", "raw", "hex"]).map((m) => (
             <button key={m} className={view === m ? "on" : ""} onClick={() => setMode(m as Mode)}>
-              {m === "raw" ? "Raw" : m === "pretty" ? "Pretty" : m === "hex" ? "Hex" : "Render"}
+              {m === "raw" ? "Raw" : m === "pretty" ? "Pretty" : m === "pretty-body" ? "Pretty body" : m === "hex" ? "Hex" : "Render"}
             </button>
           ))}
         </div>
+        {isPrettyBody && (
+          <div className="seg" aria-label="Pretty body quick actions">
+            <button
+              type="button"
+              disabled={!shown}
+              onClick={() => copyText(shown, p.onToast, "Body copied")}
+              title="Copy formatted body to clipboard"
+            >
+              Copy body
+            </button>
+            {!editable && foldableCount > 0 && (
+              <button
+                type="button"
+                onClick={toggleFoldAll}
+                title={allFolded ? "Expand all folded blocks" : "Collapse all foldable blocks"}
+              >
+                {allFolded ? "Unfold all" : "Fold all"}
+              </button>
+            )}
+          </div>
+        )}
 
         {view !== "hex" && view !== "render" && (
           <div className="seg" aria-label="Editor display toggles">
@@ -1015,7 +1216,7 @@ export function HttpView(p: {
                       type="button"
                       className="btn small"
                       onClick={() => {
-                        p.onChange!(withBody(prettyFormatMessage(text), p.value));
+                        p.onChange!(withBody(prettyFormatMessage(text, true), p.value));
                         setShowOptionsMenu(false);
                       }}
                     >
@@ -1086,13 +1287,11 @@ export function HttpView(p: {
         </div>
       </div>
 
-      {p.onChange && (view === "pretty" || view === "hex") && (
+      {p.onChange && view === "hex" && (
         <div className="readonly-mode-bar" role="status">
-          <span className="muted">
-            {view === "pretty" ? "Pretty view is read-only (formatted for inspection)." : "Hex view is read-only."}
-          </span>
-          <button type="button" className="btn tiny" onClick={() => setMode("raw")}>
-            Switch to Raw to edit
+          <span className="muted">Hex view is read-only.</span>
+          <button type="button" className="btn tiny" onClick={() => setMode("pretty")}>
+            Switch to Pretty to edit
           </button>
         </div>
       )}
@@ -1113,7 +1312,7 @@ export function HttpView(p: {
         )}
 
         <div className="code-wrap" ref={codeWrapRef}>
-          {prefs.wrap && view === "raw" && rawLines.length <= WRAP_MEASURE_LINE_CAP && (
+          {prefs.wrap && (view === "raw" || ((view === "pretty" || isPrettyBody) && editable)) && rawLines.length <= WRAP_MEASURE_LINE_CAP && (
             <div
               ref={measureRef}
               className="code wrap-measure mono"
@@ -1128,7 +1327,9 @@ export function HttpView(p: {
 
           {view === "render" ? (
             <div className="render">
-              {tooBig ? (
+              {!text.trim() ? (
+                <div className="blank">{p.placeholder || "No response yet."}</div>
+              ) : tooBig ? (
                 <div className="blank">
                   {(text.length / 1048576).toFixed(1)} MB response
                   <button className="btn small" onClick={() => setBig(true)}>
@@ -1186,9 +1387,9 @@ export function HttpView(p: {
                   transformSelection(encode ? encodeAll : (s) => decode(s, true));
                 }}
                 spellCheck={false}
-                value={text}
-                placeholder={p.placeholder}
-                onChange={(e) => p.onChange!(withBody(e.target.value, p.value))}
+                value={isPrettyBody ? parts.body : text}
+                placeholder={isPrettyBody && text.trim() && !parts.body ? "Empty body — type here to add a body (headers stay intact)" : p.placeholder}
+                onChange={(e) => commitEditorValue(e.target.value)}
                 onScroll={(e) => {
                   if (back.current) {
                     back.current.scrollTop = e.currentTarget.scrollTop;
@@ -1198,7 +1399,14 @@ export function HttpView(p: {
                 }}
               />
             </>
-          ) : view === "pretty" && prettyView ? (
+          ) : isPrettyBody && !editable && text.trim() && !parts.body ? (
+            <div className="pretty-empty-body">
+              <span className="muted">No body in this {isResponse ? "response" : "request"}.</span>
+              <button type="button" className="btn small" onClick={() => setMode("pretty")}>
+                Show headers (Pretty)
+              </button>
+            </div>
+          ) : (view === "pretty" || isPrettyBody) && prettyView ? (
             <pre
               ref={readonlyPre}
               className={`code pretty-code${prefs.wrap ? "" : " no-wrap"}`}

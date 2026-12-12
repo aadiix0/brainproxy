@@ -21,6 +21,7 @@ import {
   type OrganiserItemInput,
   type OrganiserState,
 } from "./views/organiser.ts";
+import { appendFeedEvent, inferEventSource, type FeedEvent } from "./views/feedEvents.ts";
 
 export type Tab =
   | "dashboard"
@@ -77,6 +78,7 @@ export interface RepeaterTab extends Handoff {
   /** A WebSocket tab's Listen seconds and Until regex. */
   wsWait?: number;
   wsUntil?: string;
+  historyId?: number | null;
 }
 
 interface Toast {
@@ -105,6 +107,8 @@ interface State {
   flushReplayTabs: () => Promise<void>;
   tab: Tab;
   setTab: (t: Tab) => void;
+  dashboardSub: "dash" | "scan" | "findings";
+  setDashboardSub: (sub: "dash" | "scan" | "findings") => void;
   repeater: RepeaterTab[];
   setRepeater: (f: (tabs: RepeaterTab[]) => RepeaterTab[]) => void;
   /**
@@ -131,6 +135,8 @@ interface State {
   setComparer: (items: string[]) => void;
   decoderInput: { text: string; key: number } | null;
   sendToDecoder: (text: string) => void;
+  authAnalyzerInput: { historyId: number; key: number } | null;
+  sendToAuthAnalyzer: (historyId: number) => void;
   /** A finding being written up by hand; Findings shows its form while one is set. */
   findingDraft: FindingDraft | null;
   /** Opens Findings with the "New finding" form, prefilled from `d` (null closes it). */
@@ -146,6 +152,18 @@ interface State {
   /** Proxy › Traffic, opened from elsewhere showing one source's requests (an import's). */
   traffic: { source: string; key: number } | null;
   openTraffic: (source: string) => void;
+  /** Finding ID to focus when jumping into Findings from the Feed overlay. */
+  focusFinding: { id: number; key: number } | null;
+  openFinding: (id: number) => void;
+  /** Feed overlay (All Issues & Event Log) state and recorded app events. */
+  feedOpen: boolean;
+  setFeedOpen: (open: boolean) => void;
+  feedTab: "issues" | "events";
+  setFeedTab: (tab: "issues" | "events") => void;
+  openFeed: (tab?: "issues" | "events") => void;
+  feedEvents: FeedEvent[];
+  recordFeedEvent: (event: Omit<FeedEvent, "id" | "time"> & { id?: string; time?: string }) => void;
+  clearFeedEvents: () => void;
   /** The proxy the app started in this project (stopped when it closes); pass it to proxyPort.ts's helpers. */
   proxy: ProxyControl;
 }
@@ -180,7 +198,20 @@ export function AppProvider({
   notice?: string;
   children: ReactNode;
 }) {
-  const [tab, setTab] = useState<Tab>("dashboard");
+  const [tabState, setTabState] = useState<Tab>("dashboard");
+  const [dashboardSub, setDashboardSub] = useState<"dash" | "scan" | "findings">("dash");
+  const setTab = useCallback((t: Tab) => {
+    if (t === "scanner") {
+      setTabState("dashboard");
+      setDashboardSub("scan");
+    } else if (t === "findings") {
+      setTabState("dashboard");
+      setDashboardSub("findings");
+    } else {
+      setTabState(t);
+    }
+  }, []);
+  const tab = tabState;
   const [repeater, setRepeaterState] = useState<RepeaterTab[]>([]);
   const [repeaterActive, setRepeaterActiveState] = useState(0);
   const [organiser, setOrganiserState] = useState<OrganiserState>(() => defaultOrganiserState());
@@ -194,6 +225,20 @@ export function AppProvider({
   const [wizardOpen, setWizardOpen] = useState(false);
   const [apiImport, setApiImport] = useState<State["apiImport"]>(null);
   const [traffic, setTraffic] = useState<State["traffic"]>(null);
+  const [focusFinding, setFocusFinding] = useState<State["focusFinding"]>(null);
+  const [feedOpen, setFeedOpen] = useState(false);
+  const [feedTab, setFeedTab] = useState<"issues" | "events">("issues");
+  const feedStorageKey = `brainproxy.feed.events.v1:${project || "_default"}`;
+  const [feedEvents, setFeedEvents] = useState<FeedEvent[]>(() => {
+    try {
+      const raw = sessionStorage.getItem(feedStorageKey);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
   // Mutated in place: the views read it when they act, nothing renders from it.
   const proxy = useRef(proxyControl()).current;
   // Keys of tabs and toasts, from 1 in each project. Replay keeps sends in flight and results
@@ -204,13 +249,55 @@ export function AppProvider({
   const newKey = useRef(() => nextKey.current++).current;
   useEffect(() => () => clearReplayTabs(cancelCli), []);
 
+  const recordFeedEvent = useCallback(
+    (event: Omit<FeedEvent, "id" | "time"> & { id?: string; time?: string }) => {
+      const full: FeedEvent = {
+        id: event.id ?? `ev-${Date.now()}-${newKey()}`,
+        time: event.time ?? new Date().toISOString(),
+        level: event.level,
+        source: event.source,
+        title: event.title,
+        detail: event.detail,
+        historyId: event.historyId,
+        jobId: event.jobId,
+      };
+      setFeedEvents((cur) => {
+        const next = appendFeedEvent(cur, full);
+        try {
+          sessionStorage.setItem(feedStorageKey, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    },
+    [feedStorageKey],
+  );
+
+  const clearFeedEvents = useCallback(() => {
+    setFeedEvents([]);
+    try {
+      sessionStorage.removeItem(feedStorageKey);
+    } catch {}
+  }, [feedStorageKey]);
+
+  const openFeed = useCallback((target?: "issues" | "events") => {
+    if (target) setFeedTab(target);
+    setFeedOpen(true);
+  }, []);
+
   const toast = useCallback((text: string, kind: Toast["kind"] = "info", onClick?: () => void) => {
     const id = newKey();
     setToasts((t) => [...t, { id, text, kind, onClick }]);
+    const firstLine = text.split("\n")[0] || text;
+    recordFeedEvent({
+      level: kind === "error" ? "error" : "info",
+      source: inferEventSource(text),
+      title: firstLine.length > 120 ? `${firstLine.slice(0, 117)}…` : firstLine,
+      detail: text,
+    });
     // Long messages (instructions) stay up long enough to read.
     const ms = Math.max(kind === "error" ? 7000 : 3500, text.length * 60);
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), ms);
-  }, []);
+  }, [recordFeedEvent]);
 
   const noticed = useRef("");
   useEffect(() => {
@@ -505,7 +592,12 @@ export function AppProvider({
   const openTraffic = useCallback((source: string) => {
     setTraffic({ source, key: newKey() });
     setTab("proxy");
-  }, []);
+  }, [setTab]);
+
+  const openFinding = useCallback((id: number) => {
+    setFocusFinding({ id, key: newKey() });
+    setTab("findings");
+  }, [setTab]);
 
   const sendToComparer = useCallback(
     (text: string) => {
@@ -519,6 +611,12 @@ export function AppProvider({
     setDecoderInput({ text, key: newKey() });
     setTab("decoder");
   }, []);
+
+  const [authAnalyzerInput, setAuthAnalyzerInput] = useState<{ historyId: number; key: number } | null>(null);
+  const sendToAuthAnalyzer = useCallback((historyId: number) => {
+    setAuthAnalyzerInput({ historyId, key: newKey() });
+    setTab("authAnalyzer");
+  }, [setTab]);
 
   const value = useMemo<State>(
     () => ({
@@ -548,6 +646,8 @@ export function AppProvider({
       setComparer,
       decoderInput,
       sendToDecoder,
+      authAnalyzerInput,
+      sendToAuthAnalyzer,
       findingDraft,
       newFinding,
       toasts,
@@ -558,9 +658,22 @@ export function AppProvider({
       openApiImport,
       traffic,
       openTraffic,
+      focusFinding,
+      openFinding,
+      feedOpen,
+      setFeedOpen,
+      feedTab,
+      setFeedTab,
+      openFeed,
+      feedEvents,
+      recordFeedEvent,
+      clearFeedEvents,
       proxy,
+      dashboardSub,
+      setDashboardSub,
     }),
-    [project, temp, saveAsWithTabs, flushReplayTabs, tab, repeater, setRepeater, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, decoderInput, sendToDecoder, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, proxy],
+    [project, temp, saveAsWithTabs, flushReplayTabs, tab, dashboardSub,
+       repeater, setRepeater, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, decoderInput, sendToDecoder, authAnalyzerInput, sendToAuthAnalyzer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, focusFinding, openFinding, feedOpen, feedTab, openFeed, feedEvents, recordFeedEvent, clearFeedEvents, proxy],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

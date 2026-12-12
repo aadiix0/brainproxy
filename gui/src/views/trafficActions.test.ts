@@ -1,6 +1,26 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { accessConfirm, authzOptIns, changeKinds, definesMutation, graphqlDocuments, highlightArgs, isLogout, isMutationRequest, scanArgs, scanBlocker, scanConfirm, scanOptIns, siteMapScanArgs, unsafeMethods, withHighlight, type HistoryPick } from "./trafficActions.ts";
+import {
+  accessConfirm,
+  authzOptIns,
+  changeKinds,
+  definesMutation,
+  graphqlDocuments,
+  highlightArgs,
+  highlightColorArgs,
+  highlightColorFromTags,
+  isLogout,
+  isMutationRequest,
+  scanArgs,
+  scanBlocker,
+  scanConfirm,
+  scanOptIns,
+  siteMapScanArgs,
+  unsafeMethods,
+  withHighlight,
+  withHighlightColor,
+  type HistoryPick,
+} from "./trafficActions.ts";
 import { isRefused } from "./trafficFilter.ts";
 
 const get: HistoryPick = { id: 7, method: "GET", url: "https://shop.test/search?q=x" };
@@ -373,4 +393,36 @@ test("the Site map's scan of one request asks before a method or mutation the sc
   assert.deepEqual(siteMapScanArgs(m, [], true), ["scan", "active", "--history-id", "22", "--include-methods=MUTATION", "--background"]);
   assert.match(scanConfirm([m], { nuclei: false }).message, /even though it is a GraphQL mutation/);
   for (const method of ["PUT", "PATCH"]) assert.deepEqual(siteMapScanArgs({ ...del, method }, [], true).slice(4, 5), [`--include-methods=${method}`]);
+});
+
+test("multi-color Traffic highlight tags stay compatible with legacy highlight", () => {
+  assert.equal(highlightColorFromTags([]), "none");
+  assert.equal(highlightColorFromTags(["highlight"]), "yellow");
+  assert.equal(highlightColorFromTags(["highlight", "highlight:red"]), "red");
+  assert.equal(highlightColorFromTags(["highlight:cyan"]), "cyan");
+
+  assert.deepEqual(highlightColorArgs(12, [], "red"), ["history", "tag", "12", "--add", "highlight", "--add", "highlight:red"]);
+  assert.deepEqual(highlightColorArgs(12, ["highlight", "highlight:red", "pwnfox:blue"], "green"), [
+    "history",
+    "tag",
+    "12",
+    "--add",
+    "highlight",
+    "--add",
+    "highlight:green",
+    "--remove",
+    "highlight:red",
+  ]);
+  assert.deepEqual(highlightColorArgs(12, ["highlight", "highlight:green"], "none"), [
+    "history",
+    "tag",
+    "12",
+    "--remove",
+    "highlight",
+    "--remove",
+    "highlight:green",
+  ]);
+
+  assert.deepEqual(withHighlightColor(["pwnfox:blue"], "magenta"), ["pwnfox:blue", "highlight", "highlight:magenta"]);
+  assert.deepEqual(withHighlightColor(["pwnfox:blue", "highlight", "highlight:magenta"], "none"), ["pwnfox:blue"]);
 });

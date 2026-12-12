@@ -330,9 +330,9 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
       .catch(() => setScopeHosts([]));
   }, [active, analyzerState]);
 
-  // Poll proxy history when active and analyzer is listening (running-all, running-manual, or syncFromAllTools)
+  // Poll proxy history when analyzer is listening (running-all, running-manual, or syncFromAllTools), even in background
   const shouldPollHistory =
-    active && (analyzerState === "running-all" || analyzerState === "running-manual");
+    analyzerState === "running-all" || analyzerState === "running-manual";
   const [historyData] = usePoll<{ items: HistoryItem[] }>(
     () => run(["history", "list", "--limit", "50"]),
     2000,
@@ -363,7 +363,14 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         for (const b of baselines) {
           const existingIdx = next.findIndex((v) => v.endpointKey === b.endpointKey);
           if (existingIdx >= 0) {
-            next[existingIdx] = b;
+            const existing = next[existingIdx];
+            next[existingIdx] = {
+              ...b,
+              originalStatus: b.originalStatus !== null ? b.originalStatus : existing.originalStatus,
+              originalLength: b.originalLength !== null ? b.originalLength : existing.originalLength,
+              rawResponse: b.rawResponse ? b.rawResponse : existing.rawResponse,
+              responses: Object.keys(b.responses).length > 0 ? b.responses : existing.responses,
+            };
           } else {
             next.unshift(b);
           }
@@ -648,6 +655,15 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
 
   const enqueueAnalysis = useCallback(
     (item: HistoryItem, manualBypassFilter = false) => {
+      const curFilters = filtersRef.current;
+      const curSettings = settingsRef.current;
+      if (!manualBypassFilter || curSettings.applyFilterOnManualRepeat) {
+        const failedFilter = evaluateGlobalFilters(item, curFilters, scopeHostsRef.current);
+        if (failedFilter) {
+          setFilterCounts((c) => ({ ...c, [failedFilter]: c[failedFilter] + 1 }));
+          return;
+        }
+      }
       if (!manualBypassFilter && vaultRef.current.length > 0) {
         const epKey = getEndpointKey(item.method, item.url);
         const matched = vaultRef.current.find((v) => v.endpointKey === epKey);
@@ -674,6 +690,24 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
     },
     [pumpQueue],
   );
+
+  // Handle cross-tool handoff (sendToAuthAnalyzer)
+  const lastAuthInputKeyRef = useRef<number>(0);
+  useEffect(() => {
+    const input = app.authAnalyzerInput;
+    if (!input || input.key === lastAuthInputKeyRef.current) return;
+    lastAuthInputKeyRef.current = input.key;
+    run<HistoryEntry>(["history", "show", String(input.historyId), "0"])
+      .then((entry) => {
+        if (entry?.entry) {
+          enqueueAnalysis(entry.entry, true);
+          app.toast(`Sent request #${entry.id} to Auth Analyzer`);
+        }
+      })
+      .catch((e) => {
+        app.toast(`Failed to send to Auth Analyzer: ${e.message}`, "error");
+      });
+  }, [app.authAnalyzerInput, enqueueAnalysis, app]);
 
   const handleAcceptConfirmItem = useCallback(
     (item: ConfirmQueueItem, replaceBaseline: boolean) => {
@@ -2696,6 +2730,7 @@ function MessageTabsPane({
       ) : rawText ? (
         <HttpView
           value={rawText}
+          isResponse={activeSubTab === "response"}
           title={
             validTab === "original"
               ? `Original ${activeSubTab === "request" ? "Request" : "Response"}`

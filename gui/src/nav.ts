@@ -28,14 +28,12 @@ export const NAV: { group: string; items: NavItem[] }[] = [
       { id: "authAnalyzer", label: "Auth Analyzer", icon: "shield" },
       { id: "organiser", label: "Organiser", icon: "organiser" },
       { id: "fuzzer", label: "Fuzzer", icon: "fuzzer", keys: "Mod+5" },
-      { id: "scanner", label: "Scans", icon: "scans", keys: "Mod+6" },
       { id: "access", label: "Access", icon: "access", keys: "Mod+7" },
     ],
   },
   {
     group: "Results",
     items: [
-      { id: "findings", label: "Findings", icon: "findings", keys: "Mod+8" },
       { id: "oob", label: "Callbacks", icon: "callbacks", keys: "Mod+9" },
     ],
   },

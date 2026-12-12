@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { bodyText, CliError, cancelCli, historyRequest, hostOf, isBinary, MAX_BODY, pathOf, rawResponse, run, textBytes, type Body, type HistoryEntry, type HistoryItem } from "../api";
 import { originOf, organiserMenuItems, useApp, type Handoff } from "../store";
 import { ask, confirm } from "../ui/Confirm";
@@ -47,7 +48,19 @@ import {
   type SearchQuery,
   type TrafficFilter,
 } from "./trafficFilter";
-import { highlightArgs, isMutationRequest, REFUSED_HINT, scanArgs, scanBlocker, scanConfirm, withHighlight, type HistoryPick } from "./trafficActions";
+import {
+  highlightColorArgs,
+  highlightColorFromTags,
+  isMutationRequest,
+  REFUSED_HINT,
+  scanArgs,
+  scanBlocker,
+  scanConfirm,
+  withHighlightColor,
+  type HistoryPick,
+  type TrafficHighlightColor,
+} from "./trafficActions";
+import { ORGANISER_COLORS, type OrganiserColor } from "./organiser";
 import { EventStreams } from "./EventStreams";
 import { ruleEditNote, scriptStop } from "./matchReplace.ts";
 import { WebSockets } from "./WebSockets";
@@ -57,10 +70,33 @@ import { PocDialog } from "./PocDialog";
 import type { PocKind, PocSource } from "./poc.ts";
 import { dueIds, mergeRechecked, recheckCalls, SLOW_EVERY_MS, stillPending, withPending, type Pending } from "./trafficPending.ts";
 import { pwnfoxColor, pwnfoxColorFromTags, pwnfoxRowClass, pwnfoxTagLabel } from "./pwnfox";
+import {
+  countActiveInterceptFilters,
+  countActiveTrafficFilters,
+  loadProxyExpanded,
+  saveProxyExpanded,
+  type ProxyExpandedState,
+  type ProxySubTab,
+} from "./proxyHeader.ts";
 
 export function ProxyView() {
   const app = useApp();
-  const [sub, setSub] = useState<"history" | "intercept" | "ws" | "sse">("history");
+  const [sub, setSub] = useState<ProxySubTab>("history");
+  const [expanded, setExpanded] = useState<ProxyExpandedState>(() => loadProxyExpanded());
+  const [interceptSlot, setInterceptSlot] = useState<HTMLDivElement | null>(null);
+  const [historySlot, setHistorySlot] = useState<HTMLDivElement | null>(null);
+  const [wsSlot, setWsSlot] = useState<HTMLDivElement | null>(null);
+  const [sseSlot, setSseSlot] = useState<HTMLDivElement | null>(null);
+  const [endSlot, setEndSlot] = useState<HTMLDivElement | null>(null);
+
+  const toggleExpanded = (tab: ProxySubTab) => {
+    setExpanded((prev) => {
+      const next = { ...prev, [tab]: !prev[tab] };
+      saveProxyExpanded(next);
+      return next;
+    });
+  };
+
   // Traffic opened from elsewhere (an import's requests).
   useEffect(() => {
     if (app.traffic) setSub("history");
@@ -73,31 +109,68 @@ export function ProxyView() {
   );
   return (
     <div className="col fill">
-      <div className="subtabs">
-        <button className={sub === "intercept" ? "on" : ""} onClick={() => setSub("intercept")}>
-          Intercept
-        </button>
-        <button className={sub === "history" ? "on" : ""} onClick={() => setSub("history")}>
-          Traffic
-        </button>
-        <button className={sub === "ws" ? "on" : ""} onClick={() => setSub("ws")}>
-          WebSockets
-        </button>
-        <button className={sub === "sse" ? "on" : ""} onClick={() => setSub("sse")}>
-          Event streams
-        </button>
+      <div className="subtabs proxy-subtabs">
+        <div className={`proxy-subtab-group${sub === "intercept" ? " active" : ""}`}>
+          <button type="button" className={sub === "intercept" ? "on" : ""} onClick={() => setSub("intercept")}>
+            Intercept
+          </button>
+          {sub === "intercept" && <div className="proxy-inline-controls" ref={setInterceptSlot} />}
+        </div>
+        <div className={`proxy-subtab-group${sub === "history" ? " active" : ""}`}>
+          <button type="button" className={sub === "history" ? "on" : ""} onClick={() => setSub("history")}>
+            Traffic
+          </button>
+          {sub === "history" && <div className="proxy-inline-controls" ref={setHistorySlot} />}
+        </div>
+        <div className={`proxy-subtab-group${sub === "ws" ? " active" : ""}`}>
+          <button type="button" className={sub === "ws" ? "on" : ""} onClick={() => setSub("ws")}>
+            WebSockets
+          </button>
+          {sub === "ws" && <div className="proxy-inline-controls" ref={setWsSlot} />}
+        </div>
+        <div className={`proxy-subtab-group${sub === "sse" ? " active" : ""}`}>
+          <button type="button" className={sub === "sse" ? "on" : ""} onClick={() => setSub("sse")}>
+            Event streams
+          </button>
+          {sub === "sse" && <div className="proxy-inline-controls" ref={setSseSlot} />}
+        </div>
+        <div className="proxy-header-end" ref={setEndSlot} />
       </div>
       <div className="fill" hidden={sub !== "history"}>
-        <History active={sub === "history"} />
+        <History
+          active={sub === "history"}
+          expanded={expanded.history}
+          onToggleExpanded={() => toggleExpanded("history")}
+          headerSlot={sub === "history" ? historySlot : null}
+          endSlot={sub === "history" ? endSlot : null}
+        />
       </div>
       <div className="fill" hidden={sub !== "intercept"}>
-        <Intercept active={sub === "intercept"} />
+        <Intercept
+          active={sub === "intercept"}
+          expanded={expanded.intercept}
+          onToggleExpanded={() => toggleExpanded("intercept")}
+          headerSlot={sub === "intercept" ? interceptSlot : null}
+          endSlot={sub === "intercept" ? endSlot : null}
+        />
       </div>
       <div className="fill" hidden={sub !== "ws"}>
-        <WebSockets active={sub === "ws"} />
+        <WebSockets
+          active={sub === "ws"}
+          expanded={expanded.ws}
+          onToggleExpanded={() => toggleExpanded("ws")}
+          headerSlot={sub === "ws" ? wsSlot : null}
+          endSlot={sub === "ws" ? endSlot : null}
+        />
       </div>
       <div className="fill" hidden={sub !== "sse"}>
-        <EventStreams active={sub === "sse"} />
+        <EventStreams
+          active={sub === "sse"}
+          expanded={expanded.sse}
+          onToggleExpanded={() => toggleExpanded("sse")}
+          headerSlot={sub === "sse" ? sseSlot : null}
+          endSlot={sub === "sse" ? endSlot : null}
+        />
       </div>
     </div>
   );
@@ -158,18 +231,20 @@ const COLUMNS: Column<HistoryItem>[] = [
             script answer
           </span>
         )}
-        {(r.tags ?? []).map((t) => {
-          const label = pwnfoxTagLabel(t);
-          return (
-            <span
-              key={t}
-              className={label.color ? `tag pwnfox pwnfox-${label.color}` : "tag"}
-              title={label.title}
-            >
-              {label.text}
-            </span>
-          );
-        })}
+        {(r.tags ?? [])
+          .filter((t, _, all) => !(t === "highlight" && all.some((x) => x.startsWith("highlight:"))))
+          .map((t) => {
+            const label = pwnfoxTagLabel(t);
+            return (
+              <span
+                key={t}
+                className={label.color ? `tag pwnfox pwnfox-${label.color}` : "tag"}
+                title={label.title}
+              >
+                {label.text}
+              </span>
+            );
+          })}
         {r.note && <span className="note">{r.note}</span>}
       </>
     ),
@@ -197,7 +272,19 @@ const MODE_HELP: Record<SearchMode, string> = {
   query: QUERY_HELP,
 };
 
-function History({ active }: { active: boolean }) {
+function History({
+  active,
+  expanded,
+  onToggleExpanded,
+  headerSlot,
+  endSlot,
+}: {
+  active: boolean;
+  expanded: boolean;
+  onToggleExpanded: () => void;
+  headerSlot: HTMLDivElement | null;
+  endSlot: HTMLDivElement | null;
+}) {
   const app = useApp();
   const [rows, setRows] = useState<HistoryItem[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
@@ -454,9 +541,9 @@ function History({ active }: { active: boolean }) {
     searchMore();
   };
 
-  const highlight = (r: HistoryItem, on: boolean) =>
-    run(highlightArgs(r.id, on))
-      .then(() => setRows((rs) => rs.map((x) => (x.id === r.id ? { ...x, tags: withHighlight(x.tags ?? [], on) } : x))))
+  const highlightColor = (r: HistoryItem, color: TrafficHighlightColor) =>
+    run(highlightColorArgs(r.id, r.tags, color))
+      .then(() => setRows((rs) => rs.map((x) => (x.id === r.id ? { ...x, tags: withHighlightColor(x.tags ?? [], color) } : x))))
       .then(rerunQuery)
       .catch((e) => app.toast(e.message, "error"));
 
@@ -467,6 +554,7 @@ function History({ active }: { active: boolean }) {
     { id: "proxy.traffic.export", title: "Export Traffic as HAR…", group: "Proxy", where: "proxy", hidden: !active, keywords: "save har file", run: () => setExporting(true) },
     ...[
       { id: "proxy.traffic.replay", title: "Send the selected request to Replay", run: (r: HistoryItem) => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } })) },
+      { id: "proxy.traffic.authAnalyzer", title: "Send the selected request to Auth Analyzer", run: (r: HistoryItem) => app.sendToAuthAnalyzer(r.id) },
       {
         id: "proxy.traffic.organiser",
         title: "Send the selected request to Organiser",
@@ -505,7 +593,7 @@ function History({ active }: { active: boolean }) {
     const pick = { id: r.id, method: r.method, url: r.url };
     const refused = isRefused(r);
     const noScan = scanBlocker(r);
-    const highlighted = (r.tags ?? []).includes("highlight");
+    const currentColor = highlightColorFromTags(r.tags);
     const sendOrg = (collectionId?: string) =>
       handoff(r.id, (h) =>
         app.sendToOrganiser({
@@ -516,6 +604,7 @@ function History({ active }: { active: boolean }) {
           url: r.url,
           tool: r.source ? r.source.charAt(0).toUpperCase() + r.source.slice(1) : "Proxy",
           statusCode: r.status ?? h.entry.response?.status ?? null,
+          color: currentColor !== "none" ? currentColor : undefined,
           notes: r.note ?? "",
           historyId: r.id,
           collectionId,
@@ -523,6 +612,7 @@ function History({ active }: { active: boolean }) {
       );
     open(ev, [
       { label: "Send to Replay", action: () => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } })) },
+      { label: "Send to Auth Analyzer", action: () => app.sendToAuthAnalyzer(r.id) },
       ...organiserMenuItems(app.organiser.collections, sendOrg),
       { label: "Send to Fuzzer", action: () => handoff(r.id, app.sendToFuzzer) },
       { label: "Send request to Diff", action: () => handoff(r.id, (h) => app.sendToComparer(h.raw)) },
@@ -548,7 +638,14 @@ function History({ active }: { active: boolean }) {
             .catch((e) => app.toast(e.message, "error"));
         },
       },
-      { label: highlighted ? "Remove highlight" : "Highlight", action: () => highlight(r, !highlighted) },
+      {
+        label: "Highlight",
+        children: ORGANISER_COLORS.map((c) => ({
+          label: `${currentColor === c.id ? "✓ " : ""}${c.label}`,
+          swatch: c.hex || "none",
+          action: () => highlightColor(r, c.id),
+        })),
+      },
     ]);
   };
 
@@ -582,122 +679,164 @@ function History({ active }: { active: boolean }) {
     keepSaved(deleteNamed(applied));
   };
 
+  const activeFilterCount = useMemo(() => countActiveTrafficFilters(filter), [filter]);
+  const countText = contents
+    ? `${shown.length} match${shown.length === 1 ? "" : "es"} of ${rows.length} items`
+    : shown.length === rows.length
+      ? `${rows.length} items`
+      : `${shown.length} of ${rows.length} items`;
+
   return (
     <div className="col fill">
-      <div className="toolbar">
-        <input
-          className="input"
-          style={{ width: 260 }}
-          placeholder={PLACEHOLDER[modeOf(filter)]}
-          title={modeOf(filter) === "query" ? QUERY_HELP : undefined}
-          spellCheck={false}
-          value={filter.text}
-          onChange={(e) => setFilter({ ...filter, text: e.target.value })}
-        />
-        <select
-          className="input"
-          aria-label="What the text searches"
-          value={modeOf(filter)}
-          title={MODE_HELP[modeOf(filter)]}
-          onChange={(e) => setFilter(withMode(filter, e.target.value as SearchMode))}
-        >
-          <option value="text">URL</option>
-          <option value="contents">Contents</option>
-          <option value="query">Query</option>
-        </select>
-        {modeOf(filter) === "contents" && (
-          <div className="seg">
+      {headerSlot &&
+        createPortal(
+          <>
             <button
-              className={filter.ignoreCase ? "" : "on"}
-              aria-pressed={!filter.ignoreCase}
-              aria-label="Match case"
-              title={
-                filter.ignoreCase
-                  ? "Match case is off: letters match in any case (history list --ignore-case), é and É, ß and SS included. With .* on it is the regex's (?i), which folds one letter to one: ß doesn't match SS."
-                  : "Match case is on: the text must match in the case it was recorded. Click to match in any case."
-              }
-              onClick={() => setFilter({ ...filter, ignoreCase: !filter.ignoreCase })}
+              type="button"
+              className={`proxy-collapse-btn${expanded ? " open" : ""}${activeFilterCount > 0 ? " has-active" : ""}`}
+              onClick={onToggleExpanded}
+              aria-expanded={expanded}
+              title={expanded ? "Collapse Traffic filters" : "Expand Traffic filters"}
             >
-              Aa
+              <span className="proxy-collapse-arrow" aria-hidden="true">▸</span>
+              {activeFilterCount > 0 && (
+                <span className="proxy-filter-badge" title={`${activeFilterCount} active filter${activeFilterCount === 1 ? "" : "s"}`}>
+                  {activeFilterCount}
+                </span>
+              )}
             </button>
-            <button
-              className={filter.regex ? "on" : ""}
-              aria-pressed={filter.regex}
-              aria-label="Regex"
-              title={
-                filter.regex
-                  ? "Regex is on: the text is a regex in Rust syntax, matched against the recorded bytes (history list --regex). (?m) makes ^ and $ match at each line."
-                  : "Regex is off: the text is matched literally. Click to search with a regex."
-              }
-              onClick={() => setFilter({ ...filter, regex: !filter.regex })}
-            >
-              .*
-            </button>
-          </div>
+            {!expanded && activeFilterCount > 0 && (
+              <button
+                type="button"
+                className="proxy-inline-reset"
+                onClick={() => {
+                  setFilter(DEFAULT_FILTER);
+                  setPicked(null);
+                }}
+                title="Reset all active Traffic filters"
+              >
+                Reset
+              </button>
+            )}
+          </>,
+          headerSlot,
         )}
-        <div className="seg">
-          {SOURCES.map((s) => (
-            <button key={s} className={filter.sources.includes(s) ? "on" : ""} onClick={() => toggleSource(s)}>
-              {s}
-            </button>
-          ))}
+      {endSlot &&
+        createPortal(
+          <>
+            {note && (
+              <span className={`proxy-header-meta ${found?.error && isCurrent(found, filter) ? "s5" : "muted"}`} aria-live="polite">
+                {note}
+              </span>
+            )}
+            <span className="proxy-header-count muted">{countText}</span>
+          </>,
+          endSlot,
+        )}
+      {expanded && (
+        <div className="toolbar proxy-collapsible-bar">
+          <input
+            className="input"
+            style={{ width: 260 }}
+            placeholder={PLACEHOLDER[modeOf(filter)]}
+            title={modeOf(filter) === "query" ? QUERY_HELP : undefined}
+            spellCheck={false}
+            value={filter.text}
+            onChange={(e) => setFilter({ ...filter, text: e.target.value })}
+          />
+          <select
+            className="input"
+            aria-label="What the text searches"
+            value={modeOf(filter)}
+            title={MODE_HELP[modeOf(filter)]}
+            onChange={(e) => setFilter(withMode(filter, e.target.value as SearchMode))}
+          >
+            <option value="text">URL</option>
+            <option value="contents">Contents</option>
+            <option value="query">Query</option>
+          </select>
+          {modeOf(filter) === "contents" && (
+            <div className="seg">
+              <button
+                className={filter.ignoreCase ? "" : "on"}
+                aria-pressed={!filter.ignoreCase}
+                aria-label="Match case"
+                title={
+                  filter.ignoreCase
+                    ? "Match case is off: letters match in any case (history list --ignore-case), é and É, ß and SS included. With .* on it is the regex's (?i), which folds one letter to one: ß doesn't match SS."
+                    : "Match case is on: the text must match in the case it was recorded. Click to match in any case."
+                }
+                onClick={() => setFilter({ ...filter, ignoreCase: !filter.ignoreCase })}
+              >
+                Aa
+              </button>
+              <button
+                className={filter.regex ? "on" : ""}
+                aria-pressed={filter.regex}
+                aria-label="Regex"
+                title={
+                  filter.regex
+                    ? "Regex is on: the text is a regex in Rust syntax, matched against the recorded bytes (history list --regex). (?m) makes ^ and $ match at each line."
+                    : "Regex is off: the text is matched literally. Click to search with a regex."
+                }
+                onClick={() => setFilter({ ...filter, regex: !filter.regex })}
+              >
+                .*
+              </button>
+            </div>
+          )}
+          <div className="seg">
+            {SOURCES.map((s) => (
+              <button key={s} className={filter.sources.includes(s) ? "on" : ""} onClick={() => toggleSource(s)}>
+                {s}
+              </button>
+            ))}
+          </div>
+          <label className="check">
+            <input type="checkbox" checked={filter.hideErrors} onChange={(e) => setFilter({ ...filter, hideErrors: e.target.checked })} /> 2xx/3xx only
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={filter.hideAssets} onChange={(e) => setFilter({ ...filter, hideAssets: e.target.checked })} /> Hide static assets
+          </label>
+          <label className="check" title="Requests the proxy refused because their host is outside the engagement scope (often browser background traffic)">
+            <input type="checkbox" checked={filter.hideRefused} onChange={(e) => setFilter({ ...filter, hideRefused: e.target.checked })} /> Hide out-of-scope
+            {filter.hideRefused && refused > 0 && <span className="muted"> ({refused})</span>}
+          </label>
+          <span className="sep" />
+          <select
+            className="input"
+            aria-label="Saved filters"
+            value={applied ?? ""}
+            disabled={!saved.length}
+            title="Saved filters for this project"
+            onChange={(e) => {
+              const s = saved.find((x) => x.name === e.target.value);
+              if (s) {
+                setPicked(s.name);
+                setFilter(s.filter);
+              }
+            }}
+          >
+            <option value="">{saved.length ? "Saved filters" : "No saved filters"}</option>
+            {saved.map((s) => (
+              <option key={s.name} value={s.name}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+          <button className="btn" onClick={saveFilter} title="Name the current filter to apply it again later">
+            Save…
+          </button>
+          <button className="btn" disabled={!applied} onClick={deleteFilter} title={applied ? `Delete the saved filter ${applied}` : "Pick a saved filter to delete it"}>
+            Delete
+          </button>
+          <span className="sep" />
+          <button className="btn" onClick={() => setExporting(true)} title="Save what the filter shows as a HAR file, secrets masked">
+            Export…
+          </button>
         </div>
-        <label className="check">
-          <input type="checkbox" checked={filter.hideErrors} onChange={(e) => setFilter({ ...filter, hideErrors: e.target.checked })} /> 2xx/3xx only
-        </label>
-        <label className="check">
-          <input type="checkbox" checked={filter.hideAssets} onChange={(e) => setFilter({ ...filter, hideAssets: e.target.checked })} /> Hide static assets
-        </label>
-        <label className="check" title="Requests the proxy refused because their host is outside the engagement scope (often browser background traffic)">
-          <input type="checkbox" checked={filter.hideRefused} onChange={(e) => setFilter({ ...filter, hideRefused: e.target.checked })} /> Hide out-of-scope
-          {filter.hideRefused && refused > 0 && <span className="muted"> ({refused})</span>}
-        </label>
-        <span className="sep" />
-        <select
-          className="input"
-          aria-label="Saved filters"
-          value={applied ?? ""}
-          disabled={!saved.length}
-          title="Saved filters for this project"
-          onChange={(e) => {
-            const s = saved.find((x) => x.name === e.target.value);
-            if (s) {
-              setPicked(s.name);
-              setFilter(s.filter);
-            }
-          }}
-        >
-          <option value="">{saved.length ? "Saved filters" : "No saved filters"}</option>
-          {saved.map((s) => (
-            <option key={s.name} value={s.name}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-        <button className="btn" onClick={saveFilter} title="Name the current filter to apply it again later">
-          Save…
-        </button>
-        <button className="btn" disabled={!applied} onClick={deleteFilter} title={applied ? `Delete the saved filter ${applied}` : "Pick a saved filter to delete it"}>
-          Delete
-        </button>
-        <span className="sep" />
-        <button className="btn" onClick={() => setExporting(true)} title="Save what the filter shows as a HAR file, secrets masked">
-          Export…
-        </button>
-        {exporting && <TrafficExport filter={filter} shown={shown.length} close={() => setExporting(false)} />}
-        <div className="toolbar-end">
-          <span className={found?.error && isCurrent(found, filter) ? "s5" : "muted"} aria-live="polite">
-            {note}
-          </span>
-          <span className="muted">
-            {contents
-              ? `${shown.length} match${shown.length === 1 ? "" : "es"} of ${rows.length} items`
-              : shown.length === rows.length
-                ? `${rows.length} items`
-                : `${shown.length} of ${rows.length} items`}
-          </span>
-        </div>
-      </div>
+      )}
+      {exporting && <TrafficExport filter={filter} shown={shown.length} close={() => setExporting(false)} />}
       <Split id="history" dir="col" initial={0.5}>
         <DataTable
           rows={shown}
@@ -707,7 +846,11 @@ function History({ active }: { active: boolean }) {
           onSelect={(r) => setSelected(r.id)}
           onActivate={(r) => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } }))}
           onContextMenu={rowMenu}
-          rowClass={(r) => pwnfoxRowClass(pwnfoxColorFromTags(r.tags), (r.tags ?? []).includes("highlight"))}
+          rowClass={(r) => {
+            const hl = highlightColorFromTags(r.tags);
+            if (hl !== "none") return pwnfoxRowClass(hl, true);
+            return pwnfoxRowClass(pwnfoxColorFromTags(r.tags), false);
+          }}
           initialSort={{ key: "id", desc: true }}
           empty={
             contents
@@ -738,6 +881,7 @@ function History({ active }: { active: boolean }) {
           />
           <HttpView
             title="Response"
+            isResponse
             value={entry ? (afterRules && entry.modified_response ? bodyText(entry.modified_response) : rawResponse(entry)) : ""}
             binary={isBinary(afterRules && entry?.modified_response ? entry.modified_response : entry?.response?.body)}
             placeholder={entry?.entry.error ?? ""}
@@ -868,11 +1012,25 @@ const HELD_TITLE: Record<Held["direction"], string> = {
   "ws-to-client": "WebSocket message from",
 };
 
-function Intercept({ active }: { active: boolean }) {
+function Intercept({
+  active,
+  expanded,
+  onToggleExpanded,
+  headerSlot,
+  endSlot,
+}: {
+  active: boolean;
+  expanded: boolean;
+  onToggleExpanded: () => void;
+  headerSlot: HTMLDivElement | null;
+  endSlot: HTMLDivElement | null;
+}) {
   const app = useApp();
   const [settings, refreshSettings] = usePoll<{ settings: InterceptSettings; pending: number }>(() => run(["intercept", "status"]), 2000, active);
   const [held, refreshHeld] = usePoll<{ items: Held[] }>(() => run(["intercept", "list"]), 1000, active);
   const [current, setCurrent] = useState<number | null>(null);
+  const [heldColors, setHeldColors] = useState<Record<number, OrganiserColor>>({});
+  const { menu: heldMenu, open: openHeldMenu, close: closeHeldMenu } = useMenu();
   // binary: the text holds one char per byte; truncated: only the first 2 MB arrived, so it can't be edited.
   const [message, setMessage] = useState<{ original: string; text: string; binary: boolean; truncated: boolean } | null>(null);
   const items = held?.items ?? [];
@@ -965,7 +1123,29 @@ function Intercept({ active }: { active: boolean }) {
       url: item.url,
       tool: "Intercept",
       statusCode: item.status ?? null,
+      color: heldColors[item.id] && heldColors[item.id] !== "none" ? heldColors[item.id] : undefined,
     });
+  const onHeldContextMenu = (r: Held, ev: React.MouseEvent) => {
+    const manual = heldColors[r.id] ?? "none";
+    openHeldMenu(ev, [
+      {
+        label: "Highlight",
+        children: ORGANISER_COLORS.map((c) => ({
+          label: `${manual === c.id ? "✓ " : ""}${c.label}`,
+          swatch: c.hex || "none",
+          action: () =>
+            setHeldColors((prev) => {
+              const next = { ...prev };
+              if (c.id === "none") delete next[r.id];
+              else next[r.id] = c.id;
+              return next;
+            }),
+        })),
+      },
+      "-",
+      { label: "Copy URL", action: () => navigator.clipboard.writeText(r.url) },
+    ]);
+  };
   const nothingHeld: string | false = message ? false : "Nothing is held";
   useActions([
     {
@@ -998,79 +1178,110 @@ function Intercept({ active }: { active: boolean }) {
       run: toOrganiser,
     },
   ]);
+  const interceptFilterCount = countActiveInterceptFilters(s, filterDraft);
   return (
     <div className="col fill">
-      <div className="toolbar">
-        <button
-          className={`btn ${s?.enabled ? "primary" : ""}`}
-          onClick={() => s && toggle((c) => ({ enabled: !c.enabled, requests: c.enabled ? c.requests : c.requests || !(c.responses || c.ws_to_server || c.ws_to_client) }))}
-        >
-          Intercept is {s?.enabled ? "on" : "off"}
-        </button>
-        <label className="check">
-          <input type="checkbox" checked={!!s?.requests} disabled={!s?.enabled} onChange={(e) => {
-              const on = e.target.checked;
-              toggle(() => ({ requests: on }));
-            }} /> Requests
-        </label>
-        <label className="check">
-          <input type="checkbox" checked={!!s?.responses} disabled={!s?.enabled} onChange={(e) => {
-              const on = e.target.checked;
-              toggle(() => ({ responses: on }));
-            }} /> Responses
-        </label>
-        <label className="check" title="WebSocket messages from the browser (text and binary)">
-          <input type="checkbox" checked={!!s?.ws_to_server} disabled={!s?.enabled} onChange={(e) => {
-              const on = e.target.checked;
-              toggle(() => ({ ws_to_server: on }));
-            }} /> WS to server
-        </label>
-        <label className="check" title="WebSocket messages from the server (text and binary)">
-          <input type="checkbox" checked={!!s?.ws_to_client} disabled={!s?.enabled} onChange={(e) => {
-              const on = e.target.checked;
-              toggle(() => ({ ws_to_client: on }));
-            }} /> WS to client
-        </label>
-        <InterceptFilter
-          value={filterDraft ?? s?.filter ?? ""}
-          disabled={!s?.enabled}
-          width={240}
-          onChange={(text) => {
-            triedFilter.current = null;
-            setFilterDraft(text);
-          }}
-          onCommit={applyFilter}
-          onRevert={() => setFilterDraft(null)}
-        />
-        <span className="sep" />
-        <button className="btn primary" disabled={!message} onClick={() => decide("forward")}>
-          Forward{message && message.text !== message.original ? " edited" : ""}
-        </button>
-        <button className="btn" disabled={!message} onClick={() => decide("drop")}>
-          Drop
-        </button>
-        <button
-          className="btn"
-          disabled={!message || message.truncated || item?.direction !== "request"}
-          onClick={toReplay}
-        >
-          Send to Replay
-        </button>
-        <button
-          className="btn"
-          disabled={!message || message.truncated || item?.direction !== "request"}
-          onClick={toOrganiser}
-        >
-          Send to Organiser
-        </button>
-        {message?.truncated && (
-          <span className="tag" title="Only the first 2 MB is shown. Forward or drop it as is, or use the CLI to edit it.">
-            Over 2 MB: read-only
-          </span>
+      {headerSlot &&
+        createPortal(
+          <>
+            <button
+              type="button"
+              className={`btn small proxy-inline-btn ${s?.enabled ? "primary" : ""}`}
+              onClick={() => s && toggle((c) => ({ enabled: !c.enabled, requests: c.enabled ? c.requests : c.requests || !(c.responses || c.ws_to_server || c.ws_to_client) }))}
+            >
+              Intercept is {s?.enabled ? "on" : "off"}
+            </button>
+            <button type="button" className="btn small primary proxy-inline-btn" disabled={!message} onClick={() => decide("forward")}>
+              Forward{message && message.text !== message.original ? " edited" : ""}
+            </button>
+            <button type="button" className="btn small proxy-inline-btn" disabled={!message} onClick={() => decide("drop")}>
+              Drop
+            </button>
+            <button
+              type="button"
+              className={`proxy-collapse-btn${expanded ? " open" : ""}${interceptFilterCount > 0 ? " has-active" : ""}`}
+              onClick={onToggleExpanded}
+              aria-expanded={expanded}
+              title={expanded ? "Collapse Intercept filters & options" : "Expand Intercept filters & options"}
+            >
+              <span className="proxy-collapse-arrow" aria-hidden="true">▸</span>
+              {interceptFilterCount > 0 && (
+                <span className="proxy-filter-badge" title={`${interceptFilterCount} active intercept option${interceptFilterCount === 1 ? "" : "s"}`}>
+                  {interceptFilterCount}
+                </span>
+              )}
+            </button>
+          </>,
+          headerSlot,
         )}
-        <span className="grow" />
-        <span className="muted">{s ? `Unanswered messages are ${s.timeout_action === "drop" ? "dropped" : "forwarded"} after ${s.timeout_secs} s` : ""}</span>
-      </div>
+      {endSlot &&
+        createPortal(
+          <>
+            {items.length > 0 && <span className="proxy-header-count s4">{items.length} held</span>}
+            {message?.truncated && (
+              <span className="tag" title="Only the first 2 MB is shown. Forward or drop it as is, or use the CLI to edit it.">
+                Over 2 MB: read-only
+              </span>
+            )}
+          </>,
+          endSlot,
+        )}
+      {expanded && (
+        <div className="toolbar proxy-collapsible-bar">
+          <label className="check">
+            <input type="checkbox" checked={!!s?.requests} disabled={!s?.enabled} onChange={(e) => {
+                const on = e.target.checked;
+                toggle(() => ({ requests: on }));
+              }} /> Requests
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={!!s?.responses} disabled={!s?.enabled} onChange={(e) => {
+                const on = e.target.checked;
+                toggle(() => ({ responses: on }));
+              }} /> Responses
+          </label>
+          <label className="check" title="WebSocket messages from the browser (text and binary)">
+            <input type="checkbox" checked={!!s?.ws_to_server} disabled={!s?.enabled} onChange={(e) => {
+                const on = e.target.checked;
+                toggle(() => ({ ws_to_server: on }));
+              }} /> WS to server
+          </label>
+          <label className="check" title="WebSocket messages from the server (text and binary)">
+            <input type="checkbox" checked={!!s?.ws_to_client} disabled={!s?.enabled} onChange={(e) => {
+                const on = e.target.checked;
+                toggle(() => ({ ws_to_client: on }));
+              }} /> WS to client
+          </label>
+          <InterceptFilter
+            value={filterDraft ?? s?.filter ?? ""}
+            disabled={!s?.enabled}
+            width={240}
+            onChange={(text) => {
+              triedFilter.current = null;
+              setFilterDraft(text);
+            }}
+            onCommit={applyFilter}
+            onRevert={() => setFilterDraft(null)}
+          />
+          <span className="sep" />
+          <button
+            className="btn"
+            disabled={!message || message.truncated || item?.direction !== "request"}
+            onClick={toReplay}
+          >
+            Send to Replay
+          </button>
+          <button
+            className="btn"
+            disabled={!message || message.truncated || item?.direction !== "request"}
+            onClick={toOrganiser}
+          >
+            Send to Organiser
+          </button>
+          <span className="grow" />
+          <span className="muted">{s ? `Unanswered messages are ${s.timeout_action === "drop" ? "dropped" : "forwarded"} after ${s.timeout_secs} s` : ""}</span>
+        </div>
+      )}
       <Split id="intercept" dir="col" initial={0.28}>
         <DataTable
           rows={items}
@@ -1095,18 +1306,24 @@ function Intercept({ active }: { active: boolean }) {
           rowKey={(r) => r.id}
           selected={current}
           onSelect={(r) => setCurrent(r.id)}
-          rowClass={(r) => pwnfoxRowClass(r.color)}
+          onContextMenu={onHeldContextMenu}
+          rowClass={(r) => {
+            const manual = heldColors[r.id];
+            return pwnfoxRowClass(manual && manual !== "none" ? manual : r.color);
+          }}
           initialSort={{ key: "id", desc: false }}
           empty={s?.enabled ? "Waiting for traffic through the proxy…" : "Intercept is off. Turn it on to hold requests before they are sent."}
         />
         <HttpView
           title={item ? `${HELD_TITLE[item.direction]} ${hostOf(item.url.replace(/^ws/, "http"))}` : "Message"}
+          isResponse={item?.direction === "response"}
           value={message?.text ?? ""}
           binary={message?.binary}
           onChange={message && !message.truncated ? (text) => setMessage({ ...message, text }) : undefined}
           placeholder="Nothing held"
         />
       </Split>
+      <Menu menu={heldMenu} close={closeHeldMenu} />
     </div>
   );
 }

@@ -400,3 +400,58 @@ export function highlightArgs(id: number, on: boolean): string[] {
 export function withHighlight(tags: string[], on: boolean): string[] {
   return on ? [...new Set([...tags, "highlight"])] : tags.filter((t) => t !== "highlight");
 }
+
+export const TRAFFIC_HIGHLIGHT_COLORS = [
+  "red",
+  "orange",
+  "yellow",
+  "green",
+  "cyan",
+  "blue",
+  "pink",
+  "magenta",
+  "gray",
+] as const;
+
+export type TrafficHighlightColor = "none" | (typeof TRAFFIC_HIGHLIGHT_COLORS)[number];
+
+const TRAFFIC_HL_SET = new Set<string>(TRAFFIC_HIGHLIGHT_COLORS);
+
+/** Extracts the manual highlight color from a history row's tags (`highlight:<color>` or legacy `highlight`). */
+export function highlightColorFromTags(tags: string[] | null | undefined): TrafficHighlightColor {
+  let legacy = false;
+  for (const t of tags ?? []) {
+    if (t === "highlight") {
+      legacy = true;
+    } else if (t.startsWith("highlight:")) {
+      const c = t.slice(10).trim().toLowerCase();
+      if (TRAFFIC_HL_SET.has(c)) return c as TrafficHighlightColor;
+    }
+  }
+  return legacy ? "yellow" : "none";
+}
+
+/** `history tag` arguments that set or clear a Traffic row's manual highlight color while keeping `highlight` in sync. */
+export function highlightColorArgs(id: number, existingTags: string[] | null | undefined, color: TrafficHighlightColor): string[] {
+  const args = ["history", "tag", String(id)];
+  const currentColorTags = (existingTags ?? []).filter((t) => t.startsWith("highlight:"));
+  if (color === "none") {
+    args.push("--remove", "highlight");
+    for (const t of currentColorTags) args.push("--remove", t);
+    return args;
+  }
+  const target = `highlight:${color}`;
+  args.push("--add", "highlight", "--add", target);
+  for (const t of currentColorTags) {
+    if (t !== target) args.push("--remove", t);
+  }
+  return args;
+}
+
+/** A row's tags after applying a manual highlight color (or clearing it with `"none"`). */
+export function withHighlightColor(tags: string[], color: TrafficHighlightColor): string[] {
+  const base = tags.filter((t) => t !== "highlight" && !t.startsWith("highlight:"));
+  if (color === "none") return base;
+  return [...base, "highlight", `highlight:${color}`];
+}
+

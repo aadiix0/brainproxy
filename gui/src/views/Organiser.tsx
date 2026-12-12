@@ -502,6 +502,7 @@ export function OrganiserView() {
         label: "Highlight",
         children: ORGANISER_COLORS.map((c) => ({
           label: `${!plural && single.color === c.id ? "✓ " : ""}${c.label}`,
+          swatch: c.hex || "none",
           action: () => app.setOrganiser((cur) => updateOrganiserItems(cur, targetsIds, { color: c.id })),
         })),
       },
@@ -548,6 +549,16 @@ export function OrganiserView() {
               notes: it.notes || undefined,
               color: it.color !== "none" ? it.color : undefined,
             });
+          }
+        },
+      },
+      {
+        label: "Send to Auth Analyzer",
+        disabled: plural || !single.historyId,
+        hint: plural ? "Select a single item" : !single.historyId ? "Item has no recorded history ID" : undefined,
+        action: () => {
+          if (single.historyId) {
+            app.sendToAuthAnalyzer(single.historyId);
           }
         },
       },
@@ -705,6 +716,7 @@ export function OrganiserView() {
   const responsePane = activeItem ? (
     <HttpView
       title="Response"
+      isResponse
       value={activeItem.rawResponse}
       binary={activeItem.binary}
       placeholder="No response recorded for this item."
@@ -728,7 +740,7 @@ export function OrganiserView() {
 
   return (
     <div className="col fill organiser-root">
-      <Split id="organiser-cols" dir="row" initial={0.17}>
+      <Split id="organiser-cols" dir="row" initial={0.17} hideFirst={layout.sidebarCollapsed}>
         {/* Left: Collections Sidebar */}
         <aside className="org-sidebar" aria-label="Organiser Collections">
           <div className="org-sidebar-head">
@@ -813,14 +825,25 @@ export function OrganiserView() {
           </div>
         </aside>
 
-        {/* Right: Collection header + Filter bar + Top Table / Bottom Request-Response-Notes */}
+        {/* Right: Unified single-row collection header + Top Table / Bottom Request-Response-Notes */}
         <div className="col fill org-main">
           <div className="org-collection-header">
+            <button
+              type="button"
+              className={`icon-btn tiny org-collapse-btn${layout.sidebarCollapsed ? " active-accent" : ""}`}
+              onClick={() => updateLayout({ sidebarCollapsed: !layout.sidebarCollapsed })}
+              title={layout.sidebarCollapsed ? "Expand Collections sidebar" : "Collapse Collections sidebar"}
+              aria-label={layout.sidebarCollapsed ? "Expand Collections sidebar" : "Collapse Collections sidebar"}
+              aria-expanded={!layout.sidebarCollapsed}
+            >
+              <Icon name={layout.sidebarCollapsed ? "expand" : "collapse"} size={14} />
+            </button>
+
             <span className="org-col-header-icon" aria-hidden>
               {activeCollection.id === INBOX_COLLECTION_ID ? (
-                <Icon name="organiser" size={16} />
+                <Icon name="organiser" size={15} />
               ) : (
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
                   <path d="M1.5 3.5h4.2l1.3 1.5H14.5v7.5h-13z" />
                 </svg>
               )}
@@ -829,36 +852,10 @@ export function OrganiserView() {
             <span className="muted small org-collection-meta">
               {sortedItems.length}
               {sortedItems.length !== (collectionCounts.get(activeCollection.id) ?? 0)
-                ? ` / ${collectionCounts.get(activeCollection.id) ?? 0}`
-                : ""}{" "}
-              items
+                ? `/${collectionCounts.get(activeCollection.id) ?? 0}`
+                : ""}
             </span>
-            <div className="toolbar-end">
-              <button type="button" className="btn small" onClick={addBlankRequest} title="Add a blank manual request to this collection">
-                + New request
-              </button>
-              <button
-                type="button"
-                className="btn small"
-                onClick={() => {
-                  setCurlDraft("");
-                  setCurlError("");
-                  setCurlDialogOpen(true);
-                }}
-                title="Paste a cURL command directly into this collection"
-              >
-                Paste cURL…
-              </button>
-            </div>
-          </div>
 
-          <div className="subtabs org-subtabs">
-            <button type="button" className="on">
-              Contents
-            </button>
-          </div>
-
-          <div className="org-filter-bar">
             <div className="popover-anchor org-filter-anchor">
               <button
                 ref={filterBtnRef}
@@ -871,7 +868,7 @@ export function OrganiserView() {
                 <svg className="org-funnel-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden>
                   <path d="M2 3h12l-4.5 5.3V13l-3-1.4V8.3z" />
                 </svg>
-                <span className="org-filter-label">Filter settings:</span>
+                <span className="org-filter-label">Filter:</span>
                 <span className="org-filter-summary">{filterSummary}</span>
               </button>
               {filtersActive && (
@@ -1040,6 +1037,22 @@ export function OrganiserView() {
                 )}
               </div>
 
+              <button type="button" className="btn small" onClick={addBlankRequest} title="Add a blank manual request to this collection">
+                + New request
+              </button>
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => {
+                  setCurlDraft("");
+                  setCurlError("");
+                  setCurlDialogOpen(true);
+                }}
+                title="Paste a cURL command directly into this collection"
+              >
+                Paste cURL…
+              </button>
+
               <div className="popover-anchor">
                 <button
                   ref={helpBtnRef}
@@ -1144,11 +1157,28 @@ export function OrganiserView() {
                   </div>
                 </AnchoredPopover>
               </div>
+
+              <button
+                type="button"
+                className={`icon-btn tiny org-collapse-btn${layout.tableCollapsed ? " active-accent" : ""}`}
+                onClick={() => updateLayout({ tableCollapsed: !layout.tableCollapsed })}
+                title={layout.tableCollapsed ? "Expand endpoint items table" : "Collapse endpoint items table to maximize request/response view"}
+                aria-label={layout.tableCollapsed ? "Expand endpoint items table" : "Collapse endpoint items table"}
+                aria-expanded={!layout.tableCollapsed}
+              >
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  {layout.tableCollapsed ? (
+                    <path d="M4 6l4 4 4-4" />
+                  ) : (
+                    <path d="M4 10l4-4 4 4" />
+                  )}
+                </svg>
+              </button>
             </div>
           </div>
 
           {/* Main vertical split: Top table / Bottom request-response + Notes/Inspector */}
-          <Split id="organiser-main" dir="col" initial={0.44}>
+          <Split id="organiser-main" dir="col" initial={0.44} hideFirst={layout.tableCollapsed}>
             {/* Top: Organiser Table */}
             <div
               className="table org-table"

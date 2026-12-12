@@ -9,6 +9,8 @@ export interface MenuItem {
   disabled?: boolean;
   /** Shown under the label, such as why the item is disabled. */
   hint?: string;
+  /** Optional color swatch (CSS color or "none") rendered before the label. */
+  swatch?: string;
   /** Optional submenu items rendered when hovered or clicked. */
   children?: (MenuItem | "-")[]
 }
@@ -67,7 +69,7 @@ function MenuList({
           // hint read out by a screen reader; clicking it does nothing.
           <button
             key={i}
-            className="menu-item"
+            className={`menu-item${it.swatch !== undefined ? " menu-item-swatch" : ""}`}
             aria-disabled={it.disabled || undefined}
             onMouseEnter={() => setOpenSub(null)}
             onClick={() => {
@@ -76,7 +78,14 @@ function MenuList({
               it.action();
             }}
           >
-            {it.label}
+            {it.swatch !== undefined && (
+              <span
+                className={`menu-swatch${it.swatch === "none" || !it.swatch ? " menu-swatch-none" : ""}`}
+                style={it.swatch && it.swatch !== "none" ? { background: it.swatch } : undefined}
+                aria-hidden
+              />
+            )}
+            <span className="menu-item-label">{it.label}</span>
             {it.hint && <span className="menu-hint">{it.hint}</span>}
           </button>
         ),

@@ -334,6 +334,14 @@ export function RepeaterView() {
       { label: "Rename tab", action: () => startRename(t) },
       { label: "Duplicate tab", action: () => duplicateTab(t, false) },
       { label: "Clone to new tab (clean)", action: () => duplicateTab(t, true) },
+      {
+        label: "Send to Auth Analyzer",
+        action: () => {
+          const hid = t.historyId;
+          if (hid) app.sendToAuthAnalyzer(hid);
+          else app.toast("Send the request first to test with Auth Analyzer", "error");
+        },
+      },
       ...organiserMenuItems(app.organiser.collections, (colId) => sendTabToOrganiser(t, colId)),
       {
         label: "Tab color",
@@ -1613,6 +1621,7 @@ function RepeaterTabView({
 
   const responseView = (
     <HttpView
+      isResponse
       title={
         inspectedHop
           ? `Redirect Hop ${inspectedHop.hop.status}`
@@ -1963,6 +1972,18 @@ function RepeaterTabView({
                   </button>
                   <button type="button" className="btn small" onClick={() => { setShowGroupMenu(false); openPoc("clickjacking"); }}>
                     Clickjacking PoC…
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => {
+                      setShowGroupMenu(false);
+                      const hid = shownResult?.id ?? current?.result?.id;
+                      if (hid) app.sendToAuthAnalyzer(hid);
+                      else app.toast("Send the request first to test with Auth Analyzer", "error");
+                    }}
+                  >
+                    Send to Auth Analyzer
                   </button>
                   <button
                     type="button"

@@ -860,6 +860,8 @@ export interface OrganiserLayoutPrefs {
   drawerDock: "closed" | "tabs" | "stacked";
   drawerPanel: "inspector" | "notes";
   drawerWidth: number;
+  sidebarCollapsed: boolean;
+  tableCollapsed: boolean;
   visibleColumns: Record<OrganiserColumnKey, boolean>;
   columnWidths: Partial<Record<OrganiserColumnKey, number>>;
 }
@@ -887,6 +889,8 @@ export function defaultOrganiserLayout(): OrganiserLayoutPrefs {
     drawerDock: "tabs",
     drawerPanel: "notes",
     drawerWidth: 320,
+    sidebarCollapsed: false,
+    tableCollapsed: false,
     visibleColumns: defaultVisibleColumns(),
     columnWidths: { ...DEFAULT_ORGANISER_COLUMN_WIDTHS },
   };
@@ -922,6 +926,8 @@ export function loadOrganiserLayout(): OrganiserLayoutPrefs {
         typeof p.drawerWidth === "number" && Number.isFinite(p.drawerWidth)
           ? Math.max(240, Math.min(680, Math.round(p.drawerWidth)))
           : 320,
+      sidebarCollapsed: p.sidebarCollapsed === true,
+      tableCollapsed: p.tableCollapsed === true,
       visibleColumns,
       columnWidths,
     };

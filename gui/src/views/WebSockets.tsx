@@ -2,6 +2,7 @@
 // and Replay's WebSocket mode (`ws send`).
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { bodyText, cancelCli, historyRequest, hostOf, isBinary, pathOf, rawResponse, requireWhole, run, textBytes } from "../api";
 import { originOf, organiserMenuItems, useApp, type RepeaterTab } from "../store";
 import { AnchoredPopover } from "../ui/AnchoredPopover";
@@ -104,7 +105,19 @@ async function replayHandoff(c: WsConnection, messages: WsOut[]): Promise<Omit<R
 
 type Conns = { items: WsConnection[] };
 
-export function WebSockets({ active }: { active: boolean }) {
+export function WebSockets({
+  active,
+  expanded = true,
+  onToggleExpanded,
+  headerSlot = null,
+  endSlot = null,
+}: {
+  active: boolean;
+  expanded?: boolean;
+  onToggleExpanded?: () => void;
+  headerSlot?: HTMLDivElement | null;
+  endSlot?: HTMLDivElement | null;
+}) {
   const app = useApp();
   // The newest page, then what each poll adds and changes; older pages as the list is scrolled
   // to its end. Every change goes through `apply`, so the poll and a page load don't race.
@@ -262,22 +275,44 @@ export function WebSockets({ active }: { active: boolean }) {
     ]);
 
   const items = conns.items;
+  const countLabel = `${items.length.toLocaleString("en-US")} connection${items.length === 1 ? "" : "s"}`;
   return (
     <div className="col fill">
-      <div className="toolbar">
-        <span className="muted">
-          {items.length.toLocaleString("en-US")} connection{items.length === 1 ? "" : "s"}
-          {conns.more ? " (older ones load at the end of the list)" : ""}
-          {conn ? ` · #${conn.id} ${conn.url}${conn.extensions ? ` · ${conn.extensions}` : ""}` : ""}
-        </span>
-        {conns.more && (
-          <button className="btn small" onClick={loadOlder}>
-            Load older
-          </button>
+      {headerSlot &&
+        onToggleExpanded &&
+        createPortal(
+          <button
+            type="button"
+            className={`proxy-collapse-btn${expanded ? " open" : ""}`}
+            onClick={onToggleExpanded}
+            aria-expanded={expanded}
+            title={expanded ? "Collapse WebSockets toolbar" : "Expand WebSockets toolbar"}
+          >
+            <span className="proxy-collapse-arrow" aria-hidden="true">▸</span>
+          </button>,
+          headerSlot,
         )}
-        <span className="grow" />
-        <span className="muted">Hold messages with Intercept (WebSocket boxes).</span>
-      </div>
+      {endSlot &&
+        createPortal(
+          <span className="proxy-header-count muted">{countLabel}</span>,
+          endSlot,
+        )}
+      {expanded && (
+        <div className="toolbar proxy-collapsible-bar">
+          <span className="muted">
+            {countLabel}
+            {conns.more ? " (older ones load at the end of the list)" : ""}
+            {conn ? ` · #${conn.id} ${conn.url}${conn.extensions ? ` · ${conn.extensions}` : ""}` : ""}
+          </span>
+          {conns.more && (
+            <button className="btn small" onClick={loadOlder}>
+              Load older
+            </button>
+          )}
+          <span className="grow" />
+          <span className="muted">Hold messages with Intercept (WebSocket boxes).</span>
+        </div>
+      )}
       <Split id="ws" dir="col" initial={0.3}>
         <DataTable
           rows={items}

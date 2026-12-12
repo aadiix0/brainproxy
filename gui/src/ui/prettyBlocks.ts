@@ -123,6 +123,20 @@ export function tokenizeBodyLine(line: string, lang: BodyLang): PrettyToken[] {
         { text: line.slice(eq + 3), cls: "tok-str" },
       ];
     }
+    const tokens: PrettyToken[] = [];
+    const parts = line.split("&");
+    parts.forEach((part, idx) => {
+      if (idx > 0) tokens.push({ text: "&", cls: "tok-punct" });
+      const i = part.indexOf("=");
+      if (i > 0) {
+        tokens.push({ text: part.slice(0, i), cls: "tok-key" });
+        tokens.push({ text: "=", cls: "tok-punct" });
+        if (i + 1 < part.length) tokens.push({ text: part.slice(i + 1), cls: "tok-str" });
+      } else if (part) {
+        tokens.push({ text: part, cls: "tok-key" });
+      }
+    });
+    return tokens.length ? tokens : [{ text: line }];
   }
 
   if (lang === "json") {

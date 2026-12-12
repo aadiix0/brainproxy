@@ -1626,21 +1626,41 @@ export interface ConfirmQueueItem {
 
 export function getEndpointKey(method: string, rawUrl: string): string {
   const m = (method || "GET").trim().toUpperCase();
+  let host = "";
   let path = (rawUrl || "").trim();
   try {
-    const u = new URL(path.startsWith("http://") || path.startsWith("https://") ? path : `http://placeholder${path.startsWith("/") ? "" : "/"}${path}`);
-    path = u.pathname || "/";
+    if (path.startsWith("http://") || path.startsWith("https://")) {
+      const u = new URL(path);
+      host = u.hostname.toLowerCase();
+      path = u.pathname || "/";
+    } else {
+      const qIdx = path.indexOf("?");
+      const pPart = qIdx >= 0 ? path.slice(0, qIdx) : path;
+      const slashIdx = pPart.indexOf("/");
+      if (slashIdx > 0) {
+        host = pPart.slice(0, slashIdx).toLowerCase();
+        path = pPart.slice(slashIdx);
+      } else {
+        host = "";
+        path = pPart.startsWith("/") ? pPart : `/${pPart}`;
+      }
+    }
   } catch {
-    path = path.split("?")[0]?.split("#")[0] || path;
-    if (!path.startsWith("/")) {
-      const slashIdx = path.indexOf("/");
-      path = slashIdx >= 0 ? path.slice(slashIdx) : "/";
+    const qIdx = path.indexOf("?");
+    const pPart = qIdx >= 0 ? path.slice(0, qIdx) : path;
+    const slashIdx = pPart.indexOf("/");
+    if (slashIdx > 0) {
+      host = pPart.slice(0, slashIdx).toLowerCase();
+      path = pPart.slice(slashIdx);
+    } else {
+      host = "";
+      path = pPart.startsWith("/") ? pPart : `/${pPart}`;
     }
   }
   if (path.length > 1 && path.endsWith("/")) {
     path = path.slice(0, -1);
   }
-  return `${m} ${path}`;
+  return host ? `${m} ${host}${path}` : `${m} ${path}`;
 }
 
 export function normalizeVault(raw: any): StoredEndpointBaseline[] {

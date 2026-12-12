@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { cancelCli, inTauri, run, setProject, tempProjects } from "./api";
+import { cancelCli, inTauri, run, setProject, tempProjects, type FindingItem } from "./api";
 import { AppProvider, autoProxy, useApp, type TempInfo } from "./store";
 import { ProxyView } from "./views/Proxy";
 import { RepeaterView } from "./views/Repeater";
@@ -39,6 +39,8 @@ import { onCloseRequested } from "./quit";
 import { usePoll } from "./ui/usePoll";
 import { leaveProject, leaver } from "./views/leave";
 import { EngageHost, useEngage } from "./ui/Engage";
+import { FeedOverlay } from "./views/FeedOverlay";
+import { computeFeedBadge, type FeedWatermark } from "./views/feedEvents.ts";
 
 /** Mod is ⌘ here, Ctrl on Linux and Windows. */
 const MAC = isMac();
@@ -152,6 +154,114 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
   const [scope, setScope] = useState<string[] | null>(null);
   const [engName, setEngName] = useState("");
   const [status, refreshStatus] = usePoll<ProxyStatus>(() => run(["proxy", "status"]), 2000);
+
+  // Live Feed data: open findings, timestamps, errored traffic rows, and failed jobs.
+  const [feedFindings] = usePoll<{ items?: FindingItem[] }>(
+    () => run<{ items?: FindingItem[] }>(["findings", "list", "--all", "--limit", "250"]),
+    app.feedOpen ? 3000 : 5000,
+  );
+  const [feedTimesRaw] = usePoll<{ rows?: { id: number; time: string }[] }>(
+    () => run(["query", "SELECT id, time FROM findings ORDER BY id DESC LIMIT 250", "--shape", "objects"]),
+    app.feedOpen ? 3000 : 8000,
+  );
+  const [failedJobs] = usePoll<{ jobs?: { id: number; kind: string; state: string; error?: string | null; finished?: string | null; started?: string | null }[] }>(
+    () => run(["job", "list", "--limit", "25"]),
+    6000,
+  );
+  const [trafficErrors] = usePoll<{ rows?: { id: number; time: string; method: string; url: string; error: string }[] }>(
+    () => run(["query", "SELECT id, time, method, url, error FROM history WHERE error IS NOT NULL ORDER BY id DESC LIMIT 40", "--shape", "objects"]),
+    6000,
+  );
+
+  const findingsList = feedFindings?.items ?? [];
+  const findingTimes = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const r of feedTimesRaw?.rows ?? []) map.set(r.id, r.time);
+    return map;
+  }, [feedTimesRaw]);
+
+  const recordFeedEvent = app.recordFeedEvent;
+  useEffect(() => {
+    for (const j of failedJobs?.jobs ?? []) {
+      if (j.state !== "failed") continue;
+      recordFeedEvent({
+        id: `job-err-${j.id}`,
+        time: j.finished ?? j.started ?? new Date().toISOString(),
+        level: "error",
+        source: "Scanner",
+        title: `Job #${j.id} (${j.kind}) failed`,
+        detail: j.error || `Background ${j.kind} job #${j.id} exited with failure.`,
+        jobId: j.id,
+      });
+    }
+  }, [failedJobs, recordFeedEvent]);
+
+  useEffect(() => {
+    for (const r of trafficErrors?.rows ?? []) {
+      if (!r.error) continue;
+      const refused = /scope|refused/i.test(r.error);
+      recordFeedEvent({
+        id: `traffic-err-${r.id}`,
+        time: r.time || new Date().toISOString(),
+        level: refused ? "warning" : "error",
+        source: "Traffic",
+        title: `${r.method} ${r.url} — ${r.error.split("\n")[0]}`,
+        detail: `Traffic #${r.id}\n${r.method} ${r.url}\n\n${r.error}`,
+        historyId: r.id,
+      });
+    }
+  }, [trafficErrors, recordFeedEvent]);
+
+  const seenStorageKey = `brainproxy.feed.seen.v1:${app.project}`;
+  const [watermark, setWatermark] = useState<FeedWatermark>(() => {
+    try {
+      const raw = localStorage.getItem(seenStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<FeedWatermark>;
+        return {
+          seenFindingId: typeof parsed.seenFindingId === "number" ? parsed.seenFindingId : 0,
+          seenEventTime: typeof parsed.seenEventTime === "string" ? parsed.seenEventTime : "",
+        };
+      }
+    } catch {}
+    return { seenFindingId: 0, seenEventTime: "" };
+  });
+
+  const markFeedRead = useCallback(() => {
+    const maxFindingId = findingsList.reduce((max, f) => (f.id > max ? f.id : max), watermark.seenFindingId);
+    const latestEventTime = app.feedEvents[0]?.time ?? watermark.seenEventTime;
+    const next: FeedWatermark = {
+      seenFindingId: maxFindingId,
+      seenEventTime: latestEventTime > watermark.seenEventTime ? latestEventTime : watermark.seenEventTime,
+    };
+    setWatermark(next);
+    try {
+      localStorage.setItem(seenStorageKey, JSON.stringify(next));
+    } catch {}
+  }, [findingsList, app.feedEvents, watermark, seenStorageKey]);
+
+  const feedBadge = useMemo(
+    () => computeFeedBadge(findingsList, app.feedEvents, watermark),
+    [findingsList, app.feedEvents, watermark],
+  );
+
+  // Brief pulse animation on the Feed waveform icon whenever new unseen items arrive while Feed is closed.
+  const prevUnread = useRef(feedBadge.unreadCount);
+  const [feedPulse, setFeedPulse] = useState(false);
+  useEffect(() => {
+    if (feedBadge.unreadCount > prevUnread.current && !app.feedOpen) {
+      setFeedPulse(true);
+      const t = setTimeout(() => setFeedPulse(false), 1800);
+      prevUnread.current = feedBadge.unreadCount;
+      return () => clearTimeout(t);
+    }
+    prevUnread.current = feedBadge.unreadCount;
+  }, [feedBadge.unreadCount, app.feedOpen]);
+
+  const closeFeed = useCallback(() => {
+    markFeedRead();
+    app.setFeedOpen(false);
+  }, [markFeedRead, app]);
 
   useEffect(() => {
     const load = () =>
@@ -367,6 +477,7 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
     },
     ...browsers.map((b) => ({ id: `browser.open.${b.id}`, title: `Open ${b.name} through the proxy`, group: "Proxy", keywords: "browser launch", run: () => openBrowser(b.id) })),
     { id: "scan.guided", title: "Start a guided scan", group: "Scans", keywords: "wizard overview", run: () => app.openWizard(true) },
+    { id: "app.feed", title: app.feedOpen ? "Close Feed" : "Open Feed (All issues & Event log)", group: "App", keywords: "feed issues errors event log notifications", run: () => (app.feedOpen ? closeFeed() : app.setFeedOpen(true)) },
     { id: "app.theme", title: "Switch between light and dark", group: "App", keywords: "theme dark light mode", run: toggleTheme },
     { id: "app.sidebar", title: collapsed ? "Expand the sidebar" : "Collapse the sidebar", group: "App", keys: "Mod+B", keywords: "sidebar navigation", run: toggleSidebar },
     { id: "project.switch", title: "Switch project", group: "Project", keywords: "close welcome", run: () => leave() },
@@ -395,6 +506,27 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         <div className="top-left">
           <div className="brand" onClick={() => leave()} title="Switch project">
             <Logo size={20} />
+          </div>
+          <div className="top-shell-actions">
+            <button
+              type="button"
+              className="icon-btn top-shell-btn"
+              onClick={() => leave()}
+              title="Switch project"
+              aria-label="Switch project"
+            >
+              <Icon name="switch" size={15} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn top-shell-btn"
+              onClick={toggleSidebar}
+              title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-expanded={!collapsed}
+            >
+              <Icon name={collapsed ? "expand" : "collapse"} size={15} />
+            </button>
           </div>
           <span className="project" title={app.project}>
             {app.temp ? engName || "Temporary engagement" : app.project.split("/").pop()}
@@ -486,15 +618,44 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
           <button className="icon-btn" onClick={toggleTheme} title="Toggle light/dark">
             <Icon name="theme" />
           </button>
+          <button
+            type="button"
+            className={`feed-pill-btn${app.feedOpen ? " on" : ""}${feedBadge.unreadCount > 0 ? ` has-unread sev-${feedBadge.highestSeverity}` : ""}${feedPulse ? " pulsing" : ""}`}
+            onClick={() => {
+              if (app.feedOpen) {
+                closeFeed();
+              } else {
+                // Default to Event Log if only errors are unread; otherwise All Issues.
+                if (feedBadge.unreadErrors > 0 && feedBadge.unreadIssues === 0) {
+                  app.openFeed("events");
+                } else {
+                  app.openFeed("issues");
+                }
+              }
+            }}
+            title={
+              feedBadge.unreadCount > 0
+                ? `Feed: ${feedBadge.unreadIssues} new issue${feedBadge.unreadIssues === 1 ? "" : "s"}, ${feedBadge.unreadErrors} new error${feedBadge.unreadErrors === 1 ? "" : "s"}`
+                : "Open Feed (All issues & Event log)"
+            }
+            aria-label="Open Feed"
+            aria-expanded={app.feedOpen}
+          >
+            <span className="feed-pill-icon">
+              <Icon name="feed" size={15} />
+            </span>
+            <span>Feed</span>
+            {feedBadge.unreadCount > 0 && (
+              <span className={`feed-pill-badge sev-${feedBadge.highestSeverity}`}>
+                {feedBadge.unreadCount > 99 ? "99+" : feedBadge.unreadCount}
+              </span>
+            )}
+          </button>
           <WindowControls />
         </div>
       </header>
       <div className="body">
         <aside className="sidebar">
-          <button className="nav-item" onClick={toggleSidebar} title={collapsed ? "Expand" : "Collapse"}>
-            <Icon name={collapsed ? "expand" : "collapse"} />
-            <span className="nav-label">Collapse</span>
-          </button>
           <nav className="nav-groups">
             {NAV.map((g) => (
               <div key={g.group} className="nav-group">
@@ -504,19 +665,13 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
             ))}
           </nav>
           <div className="nav-foot">
-
             {app.temp && (
               <button className="nav-item" onClick={save} title={collapsed ? "Save as…" : tempTitle}>
                 <Icon name="save" />
                 <span className="nav-label">Save as…</span>
               </button>
             )}
-            <button className="nav-item" onClick={() => leave()} title={collapsed ? "Switch project" : undefined}>
-              <Icon name="switch" />
-              <span className="nav-label">Switch project</span>
-            </button>
             <SideBrand collapsed={collapsed} />
-
           </div>
         </aside>
       <main className="view">
@@ -570,6 +725,18 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
       </div>
       <Menu menu={browserMenu.menu} close={browserMenu.close} />
       {palette && <Palette view={app.tab} mac={MAC} close={() => setPalette(false)} />}
+      {app.feedOpen && (
+        <FeedOverlay
+          findings={findingsList}
+          findingTimes={findingTimes}
+          scopePatterns={scope ?? []}
+          unreadCount={feedBadge.unreadCount}
+          unreadIssues={feedBadge.unreadIssues}
+          unreadErrors={feedBadge.unreadErrors}
+          onMarkAllRead={markFeedRead}
+          onClose={closeFeed}
+        />
+      )}
       <EngageHost />
       <div className="toasts">
         {app.toasts.map((t) => (

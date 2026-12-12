@@ -49,4 +49,9 @@ test("pwnfoxRowClass and pwnfoxTagLabel format rows and tags", () => {
     color: "green",
     title: "PwnFox container: green (filter: tag:pwnfox:green)",
   });
+  assert.deepEqual(pwnfoxTagLabel("highlight:red"), {
+    text: "red",
+    color: "red",
+    title: "Highlight: red (filter: tag:highlight:red)",
+  });
 });

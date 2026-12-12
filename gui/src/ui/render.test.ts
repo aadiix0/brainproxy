@@ -28,3 +28,18 @@ test("images become data URLs of the body bytes; other types are not rendered", 
   assert.deepEqual(renderable("HTTP/1.1 200 OK\nContent-Type: application/json\n\n{}"), { kind: "none", type: "application/json" });
   assert.deepEqual(renderable("HTTP/1.1 204 No Content\n\n"), { kind: "none", type: "no Content-Type" });
 });
+
+test("SVG responses render inside the locked-down HTML sandbox", () => {
+  const svg = renderable("HTTP/1.1 200 OK\nContent-Type: image/svg+xml\n\n<svg><circle r='5'/></svg>");
+  assert.equal(svg.kind, "html");
+  if (svg.kind !== "html") return;
+  assert.ok(svg.srcdoc.startsWith(CSP));
+  assert.ok(svg.srcdoc.includes("<svg><circle r='5'/></svg>"));
+});
+
+test("HTML and SVG without Content-Type are sniffed safely", () => {
+  const html = renderable("HTTP/1.1 200 OK\n\n<!DOCTYPE html><html><body>hi</body></html>");
+  assert.equal(html.kind, "html");
+  const svg = renderable("HTTP/1.1 200 OK\n\n<svg viewBox='0 0 10 10'></svg>");
+  assert.equal(svg.kind, "html");
+});

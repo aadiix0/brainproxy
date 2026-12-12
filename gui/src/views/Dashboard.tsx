@@ -2,11 +2,13 @@ import { run, type Posture, type Risk } from "../api";
 import { useApp } from "../store";
 import { usePoll } from "../ui/usePoll";
 import { useState } from "react";
-import { duration, isLive, progress, stateClass, type Job } from "./Scanner";
+import { duration, isLive, progress, stateClass, ScannerView, type Job } from "./Scanner";
+import { FindingsView } from "./Findings";
 import { ApiWizard } from "./ApiWizard";
 import { ScanWizard } from "./Wizard";
 import { UpdatesCard } from "./Updates";
 import { AppUpdateCard } from "./AppUpdate";
+import { Icon } from "../ui/Icons";
 
 const RISKS: Risk[] = ["critical", "high", "medium", "low", "info"];
 
@@ -17,18 +19,25 @@ const RECENT_SQL = `SELECT id, name, risk, url, param, time FROM findings WHERE 
 
 export function DashboardView({ active }: { active: boolean }) {
   const app = useApp();
-  const [jobs] = usePoll<{ jobs: Job[] }>(() => run(["job", "list", "--limit", "8"]), 3000, active);
-  const [posture] = usePoll<Posture>(() => run(["findings", "posture"]), 5000, active);
+  const sub = app.dashboardSub;
+  const setSub = app.setDashboardSub;
+
+  const [jobs] = usePoll<{ jobs: Job[] }>(() => run(["job", "list", "--limit", "8"]), 3000, active && sub === "dash");
+  const [posture] = usePoll<Posture>(() => run(["findings", "posture"]), 5000, active && sub === "dash");
   const [recent] = usePoll<{ rows: { id: number; name: string; risk: Risk; url: string; param: string; time: string }[] }>(
     () => run(["query", RECENT_SQL, "--shape", "objects"]),
     5000,
-    active,
+    active && sub === "dash",
   );
   const [stats] = usePoll<{ rows: { requests: number; hosts: number; paths: number; first: string | null; last: string | null }[] }>(
     () => run(["query", STATS_SQL, "--shape", "objects"]),
     5000,
-    active,
+    active && sub === "dash",
   );
+  // Also poll jobs for badge count in Scan subtab
+  const [allJobs] = usePoll<{ jobs: Job[] }>(() => run(["job", "list", "--limit", "100"]), 3000, active);
+  const liveCount = allJobs?.jobs?.filter(isLive).length ?? 0;
+
   // The guided scan shows by itself until the project has a scan, and again whenever it is opened
   // (Overview > Guided scan, Scans > New scan). It remembers its own scan and a "do it myself"
   // choice per project.
@@ -75,107 +84,129 @@ export function DashboardView({ active }: { active: boolean }) {
       store("job", "");
     },
   };
+
   return (
-    <div className="dash">
-      {showWizard &&
-        (apiWizard ? <ApiWizard {...hosted} onBack={() => setApiWizard(false)} onImport={app.openApiImport} /> : <ScanWizard {...hosted} onApi={() => setApiWizard(true)} />)}
-      <AppUpdateCard />
-      <UpdatesCard />
-      <section className="dash-card">
-        <header>
-          <span className="label">Issues</span>
-          <button className="btn small" onClick={() => app.setTab("findings")}>
-            Open Findings
-          </button>
-        </header>
-        {/* Open issues: a root cause counts once however many pages show it. Critical only when there is one. */}
-        <div className="dash-risks">
-          {RISKS.filter((r) => r !== "critical" || (posture?.open?.issues?.critical ?? 0) > 0).map((r) => (
-            <button key={r} className="dash-risk" onClick={() => app.setTab("findings")} title={`${posture?.open?.instances?.[r] ?? 0} open finding(s)`}>
-              <span className={`dash-num risk-text-${r}`}>{posture?.open?.issues?.[r] ?? 0}</span>
-              <span className="row gap">
-                <span className={`dot-risk risk-${r}`} /> {r}
-              </span>
-            </button>
-          ))}
-        </div>
-        <div className="label dash-sub">Recent</div>
-        {recent?.rows?.length ? (
-          recent.rows.map((f) => (
-            <button key={f.id} className="tree-item dash-row" onClick={() => app.setTab("findings")} title={f.url}>
-              <span className={`dot-risk risk-${f.risk}`} />
-              <span className="ellipsis grow">{f.name}</span>
-              <span className="ellipsis muted dash-url">
-                {f.url}
-                {f.param && ` [${f.param}]`}
-              </span>
-            </button>
-          ))
-        ) : (
-          <p className="muted">No findings yet.</p>
-        )}
-      </section>
+    <div className="col fill">
+      <div className="subtabs">
+        <button className={sub === "dash" ? "on" : ""} onClick={() => setSub("dash")}>
+          <Icon name="dash" /> Dashboard
+        </button>
+        <button className={sub === "scan" ? "on" : ""} onClick={() => setSub("scan")}>
+          <Icon name="scans" /> Scan
+          {liveCount > 0 && <span className="count">{liveCount}</span>}
+        </button>
+        <button className={sub === "findings" ? "on" : ""} onClick={() => setSub("findings")}>
+          <Icon name="findings" /> Finding
+        </button>
+      </div>
 
-      <section className="dash-card">
-        <header>
-          <span className="label">Tasks</span>
-          {live > 0 && <span className="count">{live} running</span>}
-          {!showWizard && (
-            <button className="btn small" onClick={() => app.openWizard(true)} title="Check a website step by step">
-              Guided scan
-            </button>
-          )}
-          <button className="btn small" onClick={() => app.setTab("scanner")}>
-            Open Scans
-          </button>
-        </header>
-        {jobs?.jobs?.length ? (
-          jobs.jobs.map((j) => {
-            const p = progress(j);
-            return (
-              <button key={j.id} className="tree-item dash-row" onClick={() => app.setTab("scanner")} title={(j.args ?? []).join(" ")}>
-                <span className="muted">#{j.id}</span>
-                <span>{j.kind}</span>
-                <span className={stateClass(j.state)}>{j.state}</span>
-                <span className="ellipsis grow muted">{p.text}</span>
-                <span className="muted">{duration(j)}</span>
+      {sub === "scan" ? (
+        <ScannerView active={active && sub === "scan"} />
+      ) : sub === "findings" ? (
+        <FindingsView active={active && sub === "findings"} />
+      ) : (
+        <div className="dash">
+          {showWizard &&
+            (apiWizard ? <ApiWizard {...hosted} onBack={() => setApiWizard(false)} onImport={app.openApiImport} /> : <ScanWizard {...hosted} onApi={() => setApiWizard(true)} />)}
+          <AppUpdateCard />
+          <UpdatesCard />
+          <section className="dash-card">
+            <header>
+              <span className="label">Issues</span>
+              <button className="btn small" onClick={() => setSub("findings")}>
+                Open Findings
               </button>
-            );
-          })
-        ) : (
-          <p className="muted">No crawls or scans yet. Start one from Scans.</p>
-        )}
-      </section>
+            </header>
+            {/* Open issues: a root cause counts once however many pages show it. Critical only when there is one. */}
+            <div className="dash-risks">
+              {RISKS.filter((r) => r !== "critical" || (posture?.open?.issues?.critical ?? 0) > 0).map((r) => (
+                <button key={r} className="dash-risk" onClick={() => setSub("findings")} title={`${posture?.open?.instances?.[r] ?? 0} open finding(s)`}>
+                  <span className={`dash-num risk-text-${r}`}>{posture?.open?.issues?.[r] ?? 0}</span>
+                  <span className="row gap">
+                    <span className={`dot-risk risk-${r}`} /> {r}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <div className="label dash-sub">Recent</div>
+            {recent?.rows?.length ? (
+              recent.rows.map((f) => (
+                <button key={f.id} className="tree-item dash-row" onClick={() => setSub("findings")} title={f.url}>
+                  <span className={`dot-risk risk-${f.risk}`} />
+                  <span className="ellipsis grow">{f.name}</span>
+                  <span className="ellipsis muted dash-url">
+                    {f.url}
+                    {f.param && ` [${f.param}]`}
+                  </span>
+                </button>
+              ))
+            ) : (
+              <p className="muted">No findings yet.</p>
+            )}
+          </section>
 
-      {posture && <PostureCard posture={posture} onOpen={() => app.setTab("findings")} />}
+          <section className="dash-card">
+            <header>
+              <span className="label">Tasks</span>
+              {live > 0 && <span className="count">{live} running</span>}
+              {!showWizard && (
+                <button className="btn small" onClick={() => app.openWizard(true)} title="Check a website step by step">
+                  Guided scan
+                </button>
+              )}
+              <button className="btn small" onClick={() => setSub("scan")}>
+                Open Scans
+              </button>
+            </header>
+            {jobs?.jobs?.length ? (
+              jobs.jobs.map((j) => {
+                const p = progress(j);
+                return (
+                  <button key={j.id} className="tree-item dash-row" onClick={() => setSub("scan")} title={(j.args ?? []).join(" ")}>
+                    <span className="muted">#{j.id}</span>
+                    <span>{j.kind}</span>
+                    <span className={stateClass(j.state)}>{j.state}</span>
+                    <span className="ellipsis grow muted">{p.text}</span>
+                    <span className="muted">{duration(j)}</span>
+                  </button>
+                );
+              })
+            ) : (
+              <p className="muted">No crawls or scans yet. Start one from Scan.</p>
+            )}
+          </section>
 
-      <section className="dash-card dash-wide">
-        <header>
-          <span className="label">History</span>
-          <button className="btn small" onClick={() => app.setTab("target")}>
-            Open site map
-          </button>
-        </header>
-        <div className="dash-risks">
-          <div className="dash-risk">
-            <span className="dash-num">{s?.requests ?? 0}</span>
-            <span className="muted">requests</span>
-          </div>
-          <div className="dash-risk">
-            <span className="dash-num">{s?.hosts ?? 0}</span>
-            <span className="muted">hosts</span>
-          </div>
-          <div className="dash-risk">
-            <span className="dash-num">{s?.paths ?? 0}</span>
-            <span className="muted">paths</span>
-          </div>
+          {posture && <PostureCard posture={posture} onOpen={() => setSub("findings")} />}
+
+          <section className="dash-card dash-wide">
+            <header>
+              <span className="label">History</span>
+              <button className="btn small" onClick={() => app.setTab("target")}>
+                Open site map
+              </button>
+            </header>
+            <div className="dash-risks">
+              <div className="dash-risk">
+                <span className="dash-num">{s?.requests ?? 0}</span>
+                <span className="muted">requests</span>
+              </div>
+              <div className="dash-risk">
+                <span className="dash-num">{s?.hosts ?? 0}</span>
+                <span className="muted">hosts</span>
+              </div>
+              <div className="dash-risk">
+                <span className="dash-num">{s?.paths ?? 0}</span>
+                <span className="muted">paths</span>
+              </div>
+            </div>
+            {s?.last && (
+              <p className="muted small">
+                {new Date(s.first!).toLocaleString()} → {new Date(s.last).toLocaleString()}
+              </p>
+            )}
+          </section>
         </div>
-        {s?.last && (
-          <p className="muted small">
-            {new Date(s.first!).toLocaleString()} → {new Date(s.last).toLocaleString()}
-          </p>
-        )}
-      </section>
+      )}
     </div>
   );
 }

@@ -400,11 +400,18 @@ test("persisted config and rows normalization and capping", () => {
   assert.deepEqual(capped.processedHistoryIds, [10]);
 });
 
-test("getEndpointKey normalizes method and URL path without query or trailing slash", () => {
-  assert.equal(getEndpointKey("get", "https://api.example.com/v1/users/profile?ts=123&foo=bar"), "GET /v1/users/profile");
-  assert.equal(getEndpointKey("POST", "https://api.example.com/v1/users/"), "POST /v1/users");
+test("getEndpointKey normalizes method, host and URL path avoiding cross-domain collisions", () => {
+  assert.equal(getEndpointKey("get", "https://api.example.com/v1/users/profile?ts=123&foo=bar"), "GET api.example.com/v1/users/profile");
+  assert.equal(getEndpointKey("POST", "https://api.example.com/v1/users/"), "POST api.example.com/v1/users");
   assert.equal(getEndpointKey("DELETE", "/api/items/42?confirm=1"), "DELETE /api/items/42");
-  assert.equal(getEndpointKey("GET", "https://api.example.com/"), "GET /");
+  assert.equal(getEndpointKey("GET", "https://api.example.com/"), "GET api.example.com/");
+  // Endpoints on different hosts must not collide in Vault
+  assert.notEqual(
+    getEndpointKey("GET", "https://tenant-a.example.com/profile"),
+    getEndpointKey("GET", "https://tenant-b.example.com/profile"),
+  );
+  assert.equal(getEndpointKey("GET", "https://tenant-a.example.com/profile"), "GET tenant-a.example.com/profile");
+  assert.equal(getEndpointKey("GET", "https://tenant-b.example.com/profile"), "GET tenant-b.example.com/profile");
 });
 
 test("normalizeVault and normalizeVaultSettings handle persistence defaults and round-trip", () => {

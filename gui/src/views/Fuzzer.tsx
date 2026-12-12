@@ -874,6 +874,7 @@ function RunResults({ id, active }: { id: number; active: boolean }) {
           <HttpView title="Request" value={entry ? bodyText(entry.request) : ""} binary={isBinary(entry?.request)} placeholder={selectedRow && selectedRow.history_id == null ? "Not stored in history" : "Select a result"} />
           <HttpView
             title="Response"
+            isResponse
             value={entry ? rawResponse(entry) : ""}
             binary={isBinary(entry?.response?.body)}
             placeholder={selectedRow?.error ?? entry?.entry.error ?? ""}

@@ -81,5 +81,15 @@ export function pwnfoxTagLabel(tag: string): { text: string; color: string | nul
       };
     }
   }
+  if (tag.startsWith("highlight:")) {
+    const color = pwnfoxColor(tag.slice(10));
+    if (color) {
+      return {
+        text: color,
+        color,
+        title: `Highlight: ${color} (filter: tag:${tag})`,
+      };
+    }
+  }
   return { text: tag, color: null };
 }

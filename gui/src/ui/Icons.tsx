@@ -2,6 +2,7 @@
 
 const PATHS: Record<string, string> = {
   overview: "M4 4h7v7H4z M13 4h7v4h-7z M13 10h7v10h-7z M4 13h7v7H4z",
+  dash: "M3 3h8v8H3z M13 3h8v8h-8z M3 13h8v8H3z M13 13h8v8h-8z",
   sitemap: "M9 3h6v5H9z M3 16h6v5H3z M15 16h6v5h-6z M12 8v4 M6 16v-4h12v4",
   proxy: "M4 8h14l-3-3 M20 16H6l3 3",
   replay: "M4 12a8 8 0 1 0 2.5-5.8 M4 4v5h5",
@@ -24,6 +25,7 @@ const PATHS: Record<string, string> = {
   globe: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M3 12h18 M12 3c2.5 2.7 3.5 5.7 3.5 9s-1 6.3-3.5 9c-2.5-2.7-3.5-5.7-3.5-9s1-6.3 3.5-9z",
   shield: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z",
   organiser: "M3 13h4l2 3h6l2-3h4 M5 5h14l2 8v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5z",
+  feed: "M2 12h4l2.5-7 4 14 3-7H22",
 };
 
 export function Icon({ name, size = 16 }: { name: keyof typeof PATHS | string; size?: number }) {

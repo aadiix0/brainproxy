@@ -514,7 +514,7 @@ function SiteMap({ active }: { active: boolean }) {
               />
               <Split id="sitemap-msg" dir="row">
                 <HttpView title="Request" value={entry ? bodyText(entry.request) : ""} binary={isBinary(entry?.request)} placeholder="Select a request" />
-                <HttpView title="Response" value={entry ? rawResponse(entry) : ""} binary={isBinary(entry?.response?.body)} placeholder={entry?.entry.error ?? ""} />
+                <HttpView title="Response" isResponse value={entry ? rawResponse(entry) : ""} binary={isBinary(entry?.response?.body)} placeholder={entry?.entry.error ?? ""} />
               </Split>
             </Split>
           ) : (

@@ -250,6 +250,15 @@ export function FindingsView({ active }: { active: boolean }) {
     };
   }, [selected, app.toast]);
 
+  // Opened directly from the Feed overlay ("Open in Findings"): expand its group and select it.
+  useEffect(() => {
+    if (!app.focusFinding) return;
+    const targetId = app.focusFinding.id;
+    const item = byId.get(targetId);
+    if (item) setOpen((o) => new Set(o).add(groupKey(item)));
+    setSelected(targetId);
+  }, [app.focusFinding, byId]);
+
   const added = (id: number, ref: string, warnings: string[]) => {
     app.newFinding(null);
     app.toast([`Finding #${id} added.`, ...warnings].join("\n"));

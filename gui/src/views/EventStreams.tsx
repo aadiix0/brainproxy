@@ -2,6 +2,7 @@
 // relayed or Replay read, and their events, which keep arriving while a stream is open.
 
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { bodyText, historyRequest, hostOf, pathOf, rawResponse, requireWhole, run } from "../api";
 import { originOf, organiserMenuItems, useApp } from "../store";
 import { DataTable, type Column } from "../ui/DataTable";
@@ -47,7 +48,19 @@ async function wholeEvent(id: number): Promise<SseEvent> {
   return e;
 }
 
-export function EventStreams({ active }: { active: boolean }) {
+export function EventStreams({
+  active,
+  expanded = true,
+  onToggleExpanded,
+  headerSlot = null,
+  endSlot = null,
+}: {
+  active: boolean;
+  expanded?: boolean;
+  onToggleExpanded?: () => void;
+  headerSlot?: HTMLDivElement | null;
+  endSlot?: HTMLDivElement | null;
+}) {
   const app = useApp();
   const [streams] = usePoll<{ items: SseStream[] }>(() => run(["sse", "list", "--newest", "--limit", "5000"]), 2000, active);
   const [selected, setSelected] = useState<number | null>(null);
@@ -138,20 +151,45 @@ export function EventStreams({ active }: { active: boolean }) {
     ]);
 
   const items = streams?.items ?? [];
+  const countLabel = `${items.length} stream${items.length === 1 ? "" : "s"}`;
   return (
     <div className="col fill">
-      <div className="toolbar">
-        <span className="muted">
-          {items.length} stream{items.length === 1 ? "" : "s"}
-          {stream ? ` · #${stream.id} ${stream.url}${stream.history_id != null ? ` · history #${stream.history_id}` : ""}` : ""}
-        </span>
-        <span className="grow" />
-        {stream?.truncated && (
-          <span className="s4" title={stream.error ?? undefined}>
-            Truncated: this stream went over what one may store, so later events are missing.
-          </span>
+      {headerSlot &&
+        onToggleExpanded &&
+        createPortal(
+          <button
+            type="button"
+            className={`proxy-collapse-btn${expanded ? " open" : ""}`}
+            onClick={onToggleExpanded}
+            aria-expanded={expanded}
+            title={expanded ? "Collapse Event streams toolbar" : "Expand Event streams toolbar"}
+          >
+            <span className="proxy-collapse-arrow" aria-hidden="true">▸</span>
+          </button>,
+          headerSlot,
         )}
-      </div>
+      {endSlot &&
+        createPortal(
+          <>
+            {stream?.truncated && <span className="proxy-header-meta s4">Truncated</span>}
+            <span className="proxy-header-count muted">{countLabel}</span>
+          </>,
+          endSlot,
+        )}
+      {expanded && (
+        <div className="toolbar proxy-collapsible-bar">
+          <span className="muted">
+            {countLabel}
+            {stream ? ` · #${stream.id} ${stream.url}${stream.history_id != null ? ` · history #${stream.history_id}` : ""}` : ""}
+          </span>
+          <span className="grow" />
+          {stream?.truncated && (
+            <span className="s4" title={stream.error ?? undefined}>
+              Truncated: this stream went over what one may store, so later events are missing.
+            </span>
+          )}
+        </div>
+      )}
       <Split id="sse" dir="col" initial={0.3}>
         <DataTable
           rows={items}

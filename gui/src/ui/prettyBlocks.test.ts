@@ -33,4 +33,17 @@ describe("prettyBlocks", () => {
     assert.ok(tokens.some((t) => t.cls === "tok-bool" && t.text === "true"));
     assert.ok(tokens.some((t) => t.cls === "tok-num" && t.text === "42"));
   });
+
+  it("tokenizes raw application/x-www-form-urlencoded pairs for live Pretty editing", () => {
+    const tokens = tokenizeBodyLine("user=alice&role=admin", "urlencoded");
+    assert.deepEqual(tokens, [
+      { text: "user", cls: "tok-key" },
+      { text: "=", cls: "tok-punct" },
+      { text: "alice", cls: "tok-str" },
+      { text: "&", cls: "tok-punct" },
+      { text: "role", cls: "tok-key" },
+      { text: "=", cls: "tok-punct" },
+      { text: "admin", cls: "tok-str" },
+    ]);
+  });
 });

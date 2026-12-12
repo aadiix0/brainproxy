@@ -1529,7 +1529,7 @@ function splitMultipartSections(body: string, boundary: string): { headers: stri
   return out;
 }
 
-export function prettyFormatMessage(raw: string): string {
+export function prettyFormatMessage(raw: string, preserveWire = false): string {
   const { head, sep, body } = splitRaw(raw);
   if (!body) return raw;
   const trimmed = body.trim();
@@ -1556,7 +1556,7 @@ export function prettyFormatMessage(raw: string): string {
     return `${head}${sep}${prettyJs(trimmed)}`;
   }
 
-  if (ct.includes("multipart/form-data")) {
+  if (!preserveWire && ct.includes("multipart/form-data")) {
     const boundary = extractBoundary(ct);
     if (boundary) {
       const parts = splitMultipartSections(body, boundary);
@@ -1569,7 +1569,7 @@ export function prettyFormatMessage(raw: string): string {
     }
   }
 
-  if (ct.includes("application/x-www-form-urlencoded")) {
+  if (!preserveWire && ct.includes("application/x-www-form-urlencoded")) {
     const singleLine = trimmed.replace(/\r?\n/g, "");
     const pairs = parseKeyValues(singleLine);
     if (pairs.length > 0) {
