@@ -3476,10 +3476,24 @@ mod tests {
         let in_scope_target = Target::from_url("https://app.example.com").unwrap();
         let out_scope_target = Target::from_url("https://cdn.other.test").unwrap();
         store
-            .record(&Capture::new("proxy", &in_scope_target, b"GET /in HTTP/1.1\r\nHost: app.example.com\r\n\r\n", None, None, None))
+            .record(&Capture::new(
+                "proxy",
+                &in_scope_target,
+                b"GET /in HTTP/1.1\r\nHost: app.example.com\r\n\r\n",
+                None,
+                None,
+                None,
+            ))
             .unwrap();
         store
-            .record(&Capture::new("proxy", &out_scope_target, b"GET /out HTTP/1.1\r\nHost: cdn.other.test\r\n\r\n", None, None, None))
+            .record(&Capture::new(
+                "proxy",
+                &out_scope_target,
+                b"GET /out HTTP/1.1\r\nHost: cdn.other.test\r\n\r\n",
+                None,
+                None,
+                None,
+            ))
             .unwrap();
         let scope = crate::proxy::config::Scope { include: vec!["^app\\.example\\.com$".into()], ..Default::default() };
         store.set_setting(crate::proxy::config::SCOPE_KEY, &scope).unwrap();

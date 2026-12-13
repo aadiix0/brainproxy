@@ -168,7 +168,14 @@ pub fn js(project: &Path, cmd: JsCmd, out: &Out) -> Result<(), Error> {
         }
         JsCmd::Params { host, file_id, hide_vendor, special_only, tag, search } => {
             let store = Store::open(project)?;
-            let val = store.js_params(host.as_deref(), file_id, hide_vendor, special_only, tag.as_deref(), search.as_deref())?;
+            let val = store.js_params(
+                host.as_deref(),
+                file_id,
+                hide_vendor,
+                special_only,
+                tag.as_deref(),
+                search.as_deref(),
+            )?;
             let n = val["items"].as_array().map(|a| a.len()).unwrap_or(0);
             out.ok(val, || format!("{n} parameter(s)"));
         }
@@ -224,7 +231,8 @@ pub fn js(project: &Path, cmd: JsCmd, out: &Out) -> Result<(), Error> {
                 guard: Some(guard),
                 ..Default::default()
             });
-            let (req, target) = RawRequest::build("GET", &url, &[("Accept".into(), "application/json,*/*".into())], b"")?;
+            let (req, target) =
+                RawRequest::build("GET", &url, &[("Accept".into(), "application/json,*/*".into())], b"")?;
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -233,7 +241,7 @@ pub fn js(project: &Path, cmd: JsCmd, out: &Out) -> Result<(), Error> {
             let cap = Capture::new(
                 "send",
                 &target,
-                &req.bytes,
+                req.as_bytes(),
                 Some(&ex.response),
                 i64::try_from(ex.duration_ms).ok(),
                 None,
@@ -292,8 +300,8 @@ pub fn js(project: &Path, cmd: JsCmd, out: &Out) -> Result<(), Error> {
             if input.len() > 256 * 1024 {
                 return Err(Error::InvalidInput("JS config exceeds 256 KiB limit".into()));
             }
-            let cfg: JsConfig =
-                serde_json::from_slice(&input).map_err(|e| Error::InvalidInput(format!("invalid JS config JSON: {e}")))?;
+            let cfg: JsConfig = serde_json::from_slice(&input)
+                .map_err(|e| Error::InvalidInput(format!("invalid JS config JSON: {e}")))?;
             let store = Store::open(project)?;
             store.js_config_set(&cfg)?;
             out.ok(serde_json::to_value(&cfg).unwrap_or_else(|_| json!({})), || "saved JS config".into());

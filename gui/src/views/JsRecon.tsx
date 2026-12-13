@@ -20,7 +20,7 @@ import {
   type JsScanAlert,
   type JsScanReport,
   type JsWordItem,
-} from "./jsReconEngine";
+} from "./jsReconEngine.ts";
 import {
   aggregateEndpoints,
   aggregateParams,
@@ -44,7 +44,7 @@ import {
   type JsReconSubTab,
   type JsSecuritySubTab,
   type JsWorkspaceMode,
-} from "./jsRecon";
+} from "./jsRecon.ts";
 
 interface ContextInspect {
   fileId: number;

@@ -62,10 +62,7 @@ pub fn pwnfox_color(headers: &[(String, String)]) -> Option<&'static str> {
     if let Some(exact) = PWNFOX_COLORS.iter().copied().find(|c| raw.eq_ignore_ascii_case(c)) {
         return Some(exact);
     }
-    if raw.eq_ignore_ascii_case("teal")
-        || raw.eq_ignore_ascii_case("aqua")
-        || raw.eq_ignore_ascii_case("turqoise")
-    {
+    if raw.eq_ignore_ascii_case("teal") || raw.eq_ignore_ascii_case("aqua") || raw.eq_ignore_ascii_case("turqoise") {
         return Some("turquoise");
     }
     None

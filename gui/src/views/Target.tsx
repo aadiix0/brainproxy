@@ -16,9 +16,9 @@ import type { Job } from "./Scanner";
 import { importLive, importRequest, readImportJob } from "./apiScan";
 import { highlightColorFromTags, isMutationRequest, scanConfirm, scanOptIns, siteMapScanArgs, type HistoryPick, type TrafficHighlightColor } from "./trafficActions";
 import { byText, changeText, narrowedNotice, reviewCommands, sameFlagged, SHOW_SCOPE, type RecordingChange, reroutedNotice } from "./recording";
-import { JsRecon } from "./JsRecon";
-import { dispatchShowJsRecon, SHOW_JS_RECON } from "./jsRecon";
-import type { JsFileRecord, JsFindingItem } from "./jsReconEngine";
+import { JsRecon } from "./JsRecon.tsx";
+import { dispatchShowJsRecon, SHOW_JS_RECON } from "./jsRecon.ts";
+import type { JsFileRecord, JsFindingItem } from "./jsReconEngine.ts";
 import { ORGANISER_COLORS } from "./organiser.ts";
 import { pwnfoxRowClass } from "./pwnfox";
 import { RepeaterInspector } from "./RepeaterInspector.tsx";
@@ -216,13 +216,81 @@ function SiteMap({ active }: { active: boolean }) {
   // Hosts the engagement refused (browser background calls, stray links) aren't part of the target.
   const [inScope, setInScope] = useState(true);
   const [prefs, setPrefs] = useState<SiteMapPrefs>(loadSiteMapPrefs);
-  const updatePrefs = useCallback((patch: Partial<SiteMapPrefs>) => {
-    setPrefs((prev) => {
-      const next = { ...prev, ...patch };
-      saveSiteMapPrefs(next);
-      return next;
-    });
-  }, []);
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const prefsSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prefsDirtyRef = useRef(false);
+
+  useEffect(() => {
+    let live = true;
+    run<{ present?: boolean; data?: Partial<SiteMapPrefs> }>(["project", "state", "sitemap_prefs"], {
+      project: app.project,
+    })
+      .then((res) => {
+        if (!live || !res?.present || !res.data || typeof res.data !== "object") return;
+        const d = res.data;
+        const loaded: SiteMapPrefs = {
+          viewMode: d.viewMode === "issues" || d.viewMode === "split" ? d.viewMode : "contents",
+          drawerDock: d.drawerDock === "tabs" || d.drawerDock === "stacked" ? d.drawerDock : "closed",
+          drawerPanel: d.drawerPanel === "notes" ? "notes" : "inspector",
+          drawerWidth:
+            typeof d.drawerWidth === "number" && Number.isFinite(d.drawerWidth)
+              ? Math.max(240, Math.min(640, Math.round(d.drawerWidth)))
+              : 340,
+        };
+        prefsRef.current = loaded;
+        setPrefs(loaded);
+        saveSiteMapPrefs(loaded);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [app.project]);
+
+  const flushSiteMapPrefs = useCallback((): Promise<void> => {
+    if (prefsSaveTimerRef.current) {
+      clearTimeout(prefsSaveTimerRef.current);
+      prefsSaveTimerRef.current = null;
+    }
+    if (!prefsDirtyRef.current) return Promise.resolve();
+    prefsDirtyRef.current = false;
+    return run(["project", "state", "sitemap_prefs", "--set"], {
+      project: app.project,
+      stdin: JSON.stringify(prefsRef.current),
+    })
+      .then(() => {})
+      .catch(() => {});
+  }, [app.project]);
+
+  useEffect(() => {
+    const onFlush = (e: Event) => {
+      const ce = e as CustomEvent<{ project?: string; promises?: Promise<unknown>[] }>;
+      ce.detail?.promises?.push(flushSiteMapPrefs());
+    };
+    window.addEventListener("brainproxy:flush-project", onFlush);
+    return () => {
+      window.removeEventListener("brainproxy:flush-project", onFlush);
+      void flushSiteMapPrefs();
+    };
+  }, [flushSiteMapPrefs]);
+
+  const updatePrefs = useCallback(
+    (patch: Partial<SiteMapPrefs>) => {
+      setPrefs((prev) => {
+        const next = { ...prev, ...patch };
+        prefsRef.current = next;
+        saveSiteMapPrefs(next);
+        prefsDirtyRef.current = true;
+        if (prefsSaveTimerRef.current) clearTimeout(prefsSaveTimerRef.current);
+        prefsSaveTimerRef.current = setTimeout(() => {
+          void flushSiteMapPrefs();
+        }, 450);
+        return next;
+      });
+    },
+    [flushSiteMapPrefs],
+  );
 
   const [data] = usePoll<{ rows: TreeRow[] }>(
     () => run(["query", TREE_SQL, "-p", withAttacks ? "1" : "0", "-p", inScope ? "1" : "0", "--limit", "100000"]),

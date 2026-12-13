@@ -1322,10 +1322,7 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
     }
     // Strip X-Pwnfox-Color / X-PwnFoxy-Color after reading its color and checking secrets, before
     // rules, auth, intercept, and forwarding so it never leaks to targets or creates noisy rule-edit rows.
-    if live.pwnfox.enabled
-        && live.pwnfox.strip_header
-        && req_head.headers.iter().any(|(k, _)| is_pwnfox_header(k))
-    {
+    if live.pwnfox.enabled && live.pwnfox.strip_header && req_head.headers.iter().any(|(k, _)| is_pwnfox_header(k)) {
         let mut raw = RawRequest::from_bytes(request);
         for header in PWNFOX_HEADERS {
             raw = raw.remove_header(header);
@@ -1614,29 +1611,42 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
                 }
             }
         });
-    if let Some(mut c) = capture {
-        if ruled.changed() {
-            c.modified_response = Some(ruled.bytes.clone());
-            c.response_edits = ruled.edits();
-        }
-        // Live access-control testing gets the in-scope requests, as sent.
-        let authz = (in_scope && ctx.authz.is_some()).then(|| (target.clone(), sent.clone()));
-        send_capture(ctx, c, authz).await;
-    }
-    // Recorded: stopping needn't wait for a response held in intercept.
+    // Stopping needn't wait for a response held in intercept.
     drop(flight);
     let received = ruled.original.as_deref().unwrap_or(&ruled.bytes);
     if let Some(conn) = conn.filter(|_| !close_after(&sent, received, &method)) {
         ctx.client.checkin(target, conn);
     }
 
+    let mut response_edits = if ruled.changed() { ruled.edits() } else { Vec::new() };
+    let mut response_modified = ruled.changed();
     let mut response = ruled.bytes;
+    let mut dropped_response = false;
     if held {
+        let before_intercept = response.clone();
         match hold(ctx, &live.intercept, "response", &method, &url, status, response.clone(), pwnfox).await? {
-            // The exchange is recorded as received; the intercept row says who edited the response.
-            Some(released) => response = released.message,
-            None => return Ok(Reply::Error(error_response(502, "dropped", "response dropped by brainproxy"), true)),
+            Some(released) => {
+                let edited = released.edit.is_some() || released.message != before_intercept;
+                response = released.message;
+                response_edits.extend(released.edit);
+                if edited {
+                    response_modified = true;
+                }
+            }
+            None => dropped_response = true,
         }
+    }
+    if let Some(mut c) = capture {
+        if response_modified {
+            c.modified_response = Some(response.clone());
+            c.response_edits = response_edits;
+        }
+        // Live access-control testing gets the in-scope requests, as sent.
+        let authz = (in_scope && ctx.authz.is_some()).then(|| (target.clone(), sent.clone()));
+        send_capture(ctx, c, authz).await;
+    }
+    if dropped_response {
+        return Ok(Reply::Error(error_response(502, "dropped", "response dropped by brainproxy"), true));
     }
     Ok(Reply::Response(response))
 }

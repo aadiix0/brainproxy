@@ -133,10 +133,13 @@ pub fn project(path: &Path, cmd: ProjectCmd, out: &Out) -> Result<(), Error> {
                 } else {
                     false
                 };
-                out.ok(
-                    json!({"path": backup_path, "removed": removed}),
-                    || if removed { format!("removed backup {}", backup_path.display()) } else { "no backup file to remove".into() },
-                );
+                out.ok(json!({"path": backup_path, "removed": removed}), || {
+                    if removed {
+                        format!("removed backup {}", backup_path.display())
+                    } else {
+                        "no backup file to remove".into()
+                    }
+                });
                 return Ok(());
             }
             let store = Store::open(path)?;
@@ -152,10 +155,9 @@ pub fn project(path: &Path, cmd: ProjectCmd, out: &Out) -> Result<(), Error> {
                 obj.insert("lastBackupBytes".into(), json!(bytes));
             }
             let _ = store.meta_set(BACKUP_CONFIG_KEY, Some(&cfg.to_string()));
-            out.ok(
-                json!({"path": backup_path, "bytes": bytes, "in_scope_only": in_scope_only, "time": now}),
-                || format!("backed up to {} ({bytes} bytes)", backup_path.display()),
-            );
+            out.ok(json!({"path": backup_path, "bytes": bytes, "in_scope_only": in_scope_only, "time": now}), || {
+                format!("backed up to {} ({bytes} bytes)", backup_path.display())
+            });
         }
         ProjectCmd::BackupConfig { set } => {
             if crate::mcp::in_tool_call() {
@@ -167,9 +169,8 @@ pub fn project(path: &Path, cmd: ProjectCmd, out: &Out) -> Result<(), Error> {
             let backup_path = backup_file_for(path)?;
             if set {
                 let val = read_stdin_json(64 * 1024, "backup config")?;
-                let obj = val
-                    .as_object()
-                    .ok_or_else(|| Error::InvalidInput("backup config must be a JSON object".into()))?;
+                let obj =
+                    val.as_object().ok_or_else(|| Error::InvalidInput("backup config must be a JSON object".into()))?;
                 let interval = obj.get("intervalMinutes").and_then(Value::as_u64).unwrap_or(30).clamp(1, 1440);
                 let normalized = json!({
                     "enabled": obj.get("enabled").and_then(Value::as_bool).unwrap_or(false),
@@ -192,17 +193,14 @@ pub fn project(path: &Path, cmd: ProjectCmd, out: &Out) -> Result<(), Error> {
                     .meta_get(BACKUP_CONFIG_KEY)?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_else(default_backup_config);
-                out.ok(
-                    json!({"config": cfg, "backupPath": backup_path, "backupExists": backup_path.exists()}),
-                    || format!("automatic backup config: {cfg}"),
-                );
+                out.ok(json!({"config": cfg, "backupPath": backup_path, "backupExists": backup_path.exists()}), || {
+                    format!("automatic backup config: {cfg}")
+                });
             }
         }
         ProjectCmd::State { key, set } => {
             if crate::mcp::in_tool_call() {
-                return Err(Error::InvalidInput(
-                    "project state is for the desktop app, not MCP tool calls".into(),
-                ));
+                return Err(Error::InvalidInput("project state is for the desktop app, not MCP tool calls".into()));
             }
             if !ALLOWED_STATE_KEYS.contains(&key.as_str()) {
                 return Err(Error::InvalidInput(format!(
@@ -214,8 +212,7 @@ pub fn project(path: &Path, cmd: ProjectCmd, out: &Out) -> Result<(), Error> {
             let store = Store::open(path)?;
             if set {
                 let val = read_stdin_json(MAX_STATE_BYTES, &meta_key)?;
-                let text = serde_json::to_string(&val)
-                    .map_err(|e| Error::InvalidInput(format!("{meta_key}: {e}")))?;
+                let text = serde_json::to_string(&val).map_err(|e| Error::InvalidInput(format!("{meta_key}: {e}")))?;
                 let bytes = text.len();
                 store.meta_set(&meta_key, Some(&text))?;
                 out.ok(json!({"saved": true, "key": key, "bytes": bytes}), || {
@@ -226,7 +223,11 @@ pub fn project(path: &Path, cmd: ProjectCmd, out: &Out) -> Result<(), Error> {
                 let data: Option<Value> = raw.as_deref().and_then(|s| serde_json::from_str(s).ok());
                 let present = data.is_some();
                 out.ok(json!({"present": present, "key": key, "data": data}), || {
-                    if present { format!("workspace state {key} present") } else { format!("no workspace state for {key}") }
+                    if present {
+                        format!("workspace state {key} present")
+                    } else {
+                        format!("no workspace state for {key}")
+                    }
                 });
             }
         }

@@ -310,7 +310,9 @@ pub fn classify_suspected_param(raw: &str) -> Vec<&'static str> {
         return Vec::new();
     }
     let mut tags = Vec::new();
-    let has_any = |needles: &[&str]| needles.iter().any(|&n| lower == n || lower.ends_with(&format!("_{n}")) || lower.starts_with(&format!("{n}_")));
+    let has_any = |needles: &[&str]| {
+        needles.iter().any(|&n| lower == n || lower.ends_with(&format!("_{n}")) || lower.starts_with(&format!("{n}_")))
+    };
 
     if has_any(&[
         "redirect",
@@ -379,23 +381,8 @@ pub fn classify_suspected_param(raw: &str) -> Vec<&'static str> {
         tags.push("idor");
     }
     if has_any(&[
-        "file",
-        "filename",
-        "filepath",
-        "path",
-        "doc",
-        "document",
-        "folder",
-        "root",
-        "pg",
-        "page",
-        "template",
-        "include",
-        "dir",
-        "view",
-        "layout",
-        "download",
-        "asset",
+        "file", "filename", "filepath", "path", "doc", "document", "folder", "root", "pg", "page", "template",
+        "include", "dir", "view", "layout", "download", "asset",
     ]) {
         tags.push("lfi");
     }
@@ -428,7 +415,9 @@ pub fn classify_suspected_param(raw: &str) -> Vec<&'static str> {
     ]) {
         tags.push("sqli");
     }
-    if has_any(&["cmd", "command", "exec", "execute", "run", "ping", "shell", "script", "code", "eval", "daemon", "process"]) {
+    if has_any(&[
+        "cmd", "command", "exec", "execute", "run", "ping", "shell", "script", "code", "eval", "daemon", "process",
+    ]) {
         tags.push("rce");
     }
     if has_any(&[
@@ -472,10 +461,8 @@ fn is_excluded_endpoint(value: &str, cfg: &JsConfig) -> bool {
     if clean.len() < 2 || clean.len() > 260 {
         return true;
     }
-    if matches!(
-        clean.as_str(),
-        "/" | "//" | "./" | "../" | "http://" | "https://" | "ws://" | "wss://" | "/." | "/.."
-    ) {
+    if matches!(clean.as_str(), "/" | "//" | "./" | "../" | "http://" | "https://" | "ws://" | "wss://" | "/." | "/..")
+    {
         return true;
     }
     // Filter XML namespaces, MIME types, and noisy schema URIs.
@@ -763,11 +750,7 @@ pub fn analyze_script(
     req_headers_json: Option<&str>,
     cfg: &JsConfig,
 ) -> ScriptAnalysis {
-    let slice = if body.len() > MAX_SCRIPT_BYTES {
-        &body[..floor_boundary(body, MAX_SCRIPT_BYTES)]
-    } else {
-        body
-    };
+    let slice = if body.len() > MAX_SCRIPT_BYTES { &body[..floor_boundary(body, MAX_SCRIPT_BYTES)] } else { body };
     let pats = patterns();
     let mut analysis = ScriptAnalysis::default();
 
@@ -781,9 +764,14 @@ pub fn analyze_script(
                 return;
             }
             let kind = classify_endpoint_kind(trimmed);
-            let entry = ep_map
-                .entry(trimmed.to_string())
-                .or_insert((kind, method.map(|m| m.to_ascii_uppercase()), false, false, offset, 0));
+            let entry = ep_map.entry(trimmed.to_string()).or_insert((
+                kind,
+                method.map(|m| m.to_ascii_uppercase()),
+                false,
+                false,
+                offset,
+                0,
+            ));
             if entry.1.is_none() && method.is_some() {
                 entry.1 = method.map(|m| m.to_ascii_uppercase());
             }
@@ -911,10 +899,8 @@ pub fn analyze_script(
                 *word_counts.entry(tok.to_string()).or_insert(0) += 1;
             }
         }
-        let mut words: Vec<ExtractedWord> = word_counts
-            .into_iter()
-            .map(|(word, occurrences)| ExtractedWord { word, occurrences })
-            .collect();
+        let mut words: Vec<ExtractedWord> =
+            word_counts.into_iter().map(|(word, occurrences)| ExtractedWord { word, occurrences }).collect();
         words.sort_by(|a, b| b.occurrences.cmp(&a.occurrences).then_with(|| a.word.cmp(&b.word)));
         words.truncate(MAX_WORDS_PER_FILE);
         analysis.words = words;
@@ -1022,7 +1008,9 @@ pub fn analyze_script(
             for cap in pats.host_in_url.captures_iter(slice) {
                 if let Some(m) = cap.get(1) {
                     let h = m.as_str().to_ascii_lowercase();
-                    if (h == root || h.ends_with(&format!(".{root}"))) && h != host.to_ascii_lowercase() && subs.insert(h.clone())
+                    if (h == root || h.ends_with(&format!(".{root}")))
+                        && h != host.to_ascii_lowercase()
+                        && subs.insert(h.clone())
                     {
                         push_finding(ExtractedFinding {
                             category: "subdomain".to_string(),
@@ -1046,7 +1034,13 @@ pub fn analyze_script(
             let map_ref = m.as_str().trim();
             if map_ref.starts_with("data:") {
                 let sources_note = decode_inline_sourcemap_sources(map_ref)
-                    .map(|srcs| format!("Inline source map ({} source files): {}", srcs.len(), srcs.into_iter().take(6).collect::<Vec<_>>().join(", ")))
+                    .map(|srcs| {
+                        format!(
+                            "Inline source map ({} source files): {}",
+                            srcs.len(),
+                            srcs.into_iter().take(6).collect::<Vec<_>>().join(", ")
+                        )
+                    })
                     .unwrap_or_else(|| "Inline base64 source map detected".to_string());
                 push_finding(ExtractedFinding {
                     category: "sourcemap".to_string(),
@@ -1122,7 +1116,10 @@ pub fn analyze_script(
             let (severity, detail) = if has_origin_check {
                 ("low", "Origin check detected near message listener — verify exact allowlist logic".to_string())
             } else {
-                ("high", "No origin check detected near postMessage listener — inspect handler for DOM XSS/CSRF".to_string())
+                (
+                    "high",
+                    "No origin check detected near postMessage listener — inspect handler for DOM XSS/CSRF".to_string(),
+                )
             };
             let snippet_end = ceil_boundary(slice, m.end().saturating_add(60));
             let preview = slice[m.start()..snippet_end].lines().next().unwrap_or(m.as_str()).trim();
@@ -1146,12 +1143,8 @@ pub fn analyze_script(
             push_finding(ExtractedFinding {
                 category: "postmessage".to_string(),
                 rule_id: if wildcard { "postmessage_wildcard_sender" } else { "postmessage_sender" }.to_string(),
-                rule_name: if wildcard {
-                    "postMessage Wildcard Target Origin (*)"
-                } else {
-                    "postMessage Sender"
-                }
-                .to_string(),
+                rule_name: if wildcard { "postMessage Wildcard Target Origin (*)" } else { "postMessage Sender" }
+                    .to_string(),
                 severity: if wildcard { "medium" } else { "info" }.to_string(),
                 confidence: "high".to_string(),
                 entropy: None,
@@ -1210,12 +1203,8 @@ pub fn decode_inline_sourcemap_sources(data_url: &str) -> Option<Vec<String>> {
     let (_, b64) = data_url.split_once("base64,")?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
     let val: Value = serde_json::from_slice(&bytes).ok()?;
-    let sources = val
-        .get("sources")?
-        .as_array()?
-        .iter()
-        .filter_map(|v| v.as_str().map(String::from))
-        .collect::<Vec<_>>();
+    let sources =
+        val.get("sources")?.as_array()?.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>();
     Some(sources)
 }
 
@@ -1698,7 +1687,9 @@ impl Store {
                                 byte_offset: f.byte_offset,
                             });
                         }
-                        if cfg.sync_findings && matches!(f.category.as_str(), "secret" | "sourcemap" | "dom_sink" | "postmessage") {
+                        if cfg.sync_findings
+                            && matches!(f.category.as_str(), "secret" | "sourcemap" | "dom_sink" | "postmessage")
+                        {
                             let def = js_alert_def(&f.category);
                             bridge_findings.push(
                                 def.raise(f.rule_name.clone(), mask_secret_preview(&f.category, &f.match_value))
@@ -1820,26 +1811,47 @@ impl Store {
         }
         let domains: Vec<Value> = domain_map
             .into_iter()
-            .map(|(origin, (scheme, host, port, file_count, endpoint_count, param_count, special_param_count, secret_count, sink_count))| {
-                json!({
-                    "origin": origin,
-                    "scheme": scheme,
-                    "host": host,
-                    "port": port,
-                    "file_count": file_count,
-                    "endpoint_count": endpoint_count,
-                    "param_count": param_count,
-                    "special_param_count": special_param_count,
-                    "secret_count": secret_count,
-                    "sink_count": sink_count,
-                })
-            })
+            .map(
+                |(
+                    origin,
+                    (
+                        scheme,
+                        host,
+                        port,
+                        file_count,
+                        endpoint_count,
+                        param_count,
+                        special_param_count,
+                        secret_count,
+                        sink_count,
+                    ),
+                )| {
+                    json!({
+                        "origin": origin,
+                        "scheme": scheme,
+                        "host": host,
+                        "port": port,
+                        "file_count": file_count,
+                        "endpoint_count": endpoint_count,
+                        "param_count": param_count,
+                        "special_param_count": special_param_count,
+                        "secret_count": secret_count,
+                        "sink_count": sink_count,
+                    })
+                },
+            )
             .collect();
 
         Ok(json!({ "domains": domains, "files": files }))
     }
 
-    pub fn js_endpoints(&self, host: Option<&str>, file_id: Option<i64>, hide_vendor: bool, search: Option<&str>) -> Result<Value> {
+    pub fn js_endpoints(
+        &self,
+        host: Option<&str>,
+        file_id: Option<i64>,
+        hide_vendor: bool,
+        search: Option<&str>,
+    ) -> Result<Value> {
         let like = search.filter(|s| !s.is_empty()).map(|s| format!("%{}%", s.to_ascii_lowercase()));
         let mut stmt = self.conn.prepare(
             "SELECT e.id, e.js_file_id, e.value, e.kind, e.http_method, e.sources, e.byte_offset, e.occurrences,
@@ -1904,25 +1916,28 @@ impl Store {
              ORDER BY (p.suspected_tags != '[]') DESC, p.occurrences DESC, p.name ASC
              LIMIT 5000",
         )?;
-        let rows = stmt.query_map(params![host, file_id, i64::from(hide_vendor), i64::from(special_only), tag_like, like], |r| {
-            let tags_raw: String = r.get(4)?;
-            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "js_file_id": r.get::<_, i64>(1)?,
-                "name": r.get::<_, String>(2)?,
-                "context": r.get::<_, String>(3)?,
-                "suspected_tags": tags,
-                "sources": r.get::<_, String>(5)?,
-                "byte_offset": r.get::<_, i64>(6)?,
-                "occurrences": r.get::<_, i64>(7)?,
-                "file_url": r.get::<_, String>(8)?,
-                "file_path": r.get::<_, String>(9)?,
-                "host": r.get::<_, String>(10)?,
-                "referer": r.get::<_, Option<String>>(11)?,
-                "history_id": r.get::<_, i64>(12)?,
-            }))
-        })?;
+        let rows = stmt.query_map(
+            params![host, file_id, i64::from(hide_vendor), i64::from(special_only), tag_like, like],
+            |r| {
+                let tags_raw: String = r.get(4)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "js_file_id": r.get::<_, i64>(1)?,
+                    "name": r.get::<_, String>(2)?,
+                    "context": r.get::<_, String>(3)?,
+                    "suspected_tags": tags,
+                    "sources": r.get::<_, String>(5)?,
+                    "byte_offset": r.get::<_, i64>(6)?,
+                    "occurrences": r.get::<_, i64>(7)?,
+                    "file_url": r.get::<_, String>(8)?,
+                    "file_path": r.get::<_, String>(9)?,
+                    "host": r.get::<_, String>(10)?,
+                    "referer": r.get::<_, Option<String>>(11)?,
+                    "history_id": r.get::<_, i64>(12)?,
+                }))
+            },
+        )?;
         let mut items = Vec::new();
         for row in rows {
             items.push(row?);
@@ -1930,7 +1945,14 @@ impl Store {
         Ok(json!({ "items": items }))
     }
 
-    pub fn js_words(&self, host: Option<&str>, file_id: Option<i64>, hide_vendor: bool, min_len: usize, search: Option<&str>) -> Result<Value> {
+    pub fn js_words(
+        &self,
+        host: Option<&str>,
+        file_id: Option<i64>,
+        hide_vendor: bool,
+        min_len: usize,
+        search: Option<&str>,
+    ) -> Result<Value> {
         let like = search.filter(|s| !s.is_empty()).map(|s| format!("%{}%", s.to_ascii_lowercase()));
         let mut stmt = self.conn.prepare(
             "SELECT w.word, SUM(w.occurrences) AS total_occ, COUNT(DISTINCT w.js_file_id) AS file_cnt
@@ -1945,13 +1967,16 @@ impl Store {
              ORDER BY total_occ DESC, w.word ASC
              LIMIT 3000",
         )?;
-        let rows = stmt.query_map(params![host, file_id, i64::from(hide_vendor), i64::try_from(min_len).unwrap_or(3), like], |r| {
-            Ok(json!({
-                "word": r.get::<_, String>(0)?,
-                "occurrences": r.get::<_, i64>(1)?,
-                "files": r.get::<_, i64>(2)?,
-            }))
-        })?;
+        let rows = stmt.query_map(
+            params![host, file_id, i64::from(hide_vendor), i64::try_from(min_len).unwrap_or(3), like],
+            |r| {
+                Ok(json!({
+                    "word": r.get::<_, String>(0)?,
+                    "occurrences": r.get::<_, i64>(1)?,
+                    "files": r.get::<_, i64>(2)?,
+                }))
+            },
+        )?;
         let mut items = Vec::new();
         for row in rows {
             items.push(row?);
@@ -2082,13 +2107,10 @@ impl Store {
 
     /// Records a local or pasted JS snippet into history (source `import`) and analyzes it immediately.
     pub fn js_import_and_scan(&mut self, url_str: &str, body: &str, referer: Option<&str>) -> Result<ScanReport> {
-        let parsed = url::Url::parse(url_str)
-            .map_err(|e| Error::InvalidInput(format!("invalid JS URL {url_str:?}: {e}")))?;
+        let parsed =
+            url::Url::parse(url_str).map_err(|e| Error::InvalidInput(format!("invalid JS URL {url_str:?}: {e}")))?;
         let scheme = parsed.scheme().to_string();
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| Error::InvalidInput("URL must include a host".into()))?
-            .to_string();
+        let host = parsed.host_str().ok_or_else(|| Error::InvalidInput("URL must include a host".into()))?.to_string();
         let port = parsed.port_or_known_default().unwrap_or(if scheme == "http" { 80 } else { 443 });
         let target = crate::http::Target { scheme, host: host.clone(), port };
         let path_q = match parsed.query() {
@@ -2104,7 +2126,14 @@ impl Store {
             "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let cap = crate::capture::Capture::new("import", &target, req_text.as_bytes(), Some(resp_text.as_bytes()), Some(0), None);
+        let cap = crate::capture::Capture::new(
+            "import",
+            &target,
+            req_text.as_bytes(),
+            Some(resp_text.as_bytes()),
+            Some(0),
+            None,
+        );
         let history_id = self.record(&cap)?;
         self.js_scan(false, None, Some(history_id))
     }
@@ -2123,13 +2152,26 @@ mod tests {
             const ws = new WebSocket("wss://api.example.com/ws/events");
             //# sourceMappingURL=app.bundle.js.map
         "#;
-        let res = analyze_script(script, "https://app.example.com/static/app.js", "app.example.com", None, None, &JsConfig::default());
+        let res = analyze_script(
+            script,
+            "https://app.example.com/static/app.js",
+            "app.example.com",
+            None,
+            None,
+            &JsConfig::default(),
+        );
         assert!(res.endpoints.iter().any(|e| e.value.contains("/api/v2/users") && e.sources == "both"));
         assert!(res.endpoints.iter().any(|e| e.value == "/api/v2/orders" && e.http_method.as_deref() == Some("POST")));
         assert!(res.endpoints.iter().any(|e| e.kind == "websocket"));
-        assert!(res.params.iter().any(|p| p.name == "redirect_url" && p.suspected_tags.contains(&"redirect".to_string())));
+        assert!(res
+            .params
+            .iter()
+            .any(|p| p.name == "redirect_url" && p.suspected_tags.contains(&"redirect".to_string())));
         assert!(res.params.iter().any(|p| p.name == "user_id" && p.suspected_tags.contains(&"idor".to_string())));
-        assert!(res.findings.iter().any(|f| f.category == "sourcemap" && f.match_value.ends_with("/static/app.bundle.js.map")));
+        assert!(res
+            .findings
+            .iter()
+            .any(|f| f.category == "sourcemap" && f.match_value.ends_with("/static/app.bundle.js.map")));
     }
 
     #[test]
@@ -2145,12 +2187,25 @@ mod tests {
             });
             window.parent.postMessage({ ready: true }, "*");
         "#;
-        let res = analyze_script(script, "https://app.example.com/main.js", "app.example.com", None, None, &JsConfig::default());
+        let res = analyze_script(
+            script,
+            "https://app.example.com/main.js",
+            "app.example.com",
+            None,
+            None,
+            &JsConfig::default(),
+        );
         assert!(res.findings.iter().any(|f| f.category == "secret" && f.rule_id == "aws_access_key"));
         assert!(res.findings.iter().any(|f| f.category == "cloud" && f.match_value.contains("s3.amazonaws.com")));
-        assert!(res.findings.iter().any(|f| f.category == "subdomain" && f.match_value == "internal-admin.example.com"));
+        assert!(res
+            .findings
+            .iter()
+            .any(|f| f.category == "subdomain" && f.match_value == "internal-admin.example.com"));
         assert!(res.findings.iter().any(|f| f.category == "dom_sink" && f.severity == "high"));
-        assert!(res.findings.iter().any(|f| f.category == "postmessage" && f.rule_id == "postmessage_listener" && f.severity == "high"));
+        assert!(res
+            .findings
+            .iter()
+            .any(|f| f.category == "postmessage" && f.rule_id == "postmessage_listener" && f.severity == "high"));
         assert!(res.findings.iter().any(|f| f.category == "postmessage" && f.rule_id == "postmessage_wildcard_sender"));
     }
 

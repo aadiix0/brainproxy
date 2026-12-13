@@ -888,7 +888,10 @@ mod tests {
             "active": 1, "folders": [{"id": "auth", "name": "Auth"}], "activeFolder": "auth"})
         .to_string();
         let (rev, before, active, folders, active_folder) = current(Some(&saved), true).unwrap();
-        assert_eq!((rev, before.len(), active, folders.len(), active_folder.as_deref()), (4, 2, Some(1), 1, Some("auth")));
+        assert_eq!(
+            (rev, before.len(), active, folders.len(), active_folder.as_deref()),
+            (4, 2, Some(1), 1, Some("auth"))
+        );
         // Kept as stored, a newer field included; the active tab stays unless the new set names one.
         let (json, count) = build(
             parse(br#"{"tabs": [{"request": "c", "folder": "auth"}]}"#).unwrap(),
@@ -976,8 +979,8 @@ mod tests {
         // An append of text tabs to a set holding a binary message keeps it at 2.
         let (_, before, _, _, _) =
             current(Some(&json!({"v": 2, "rev": 1, "tabs": v["tabs"]}).to_string()), true).unwrap();
-        let (json, _) = build(parse(br#"{"tabs": [{"request": "x"}]}"#).unwrap(), before, None, Vec::new(), None, 2)
-            .unwrap();
+        let (json, _) =
+            build(parse(br#"{"tabs": [{"request": "x"}]}"#).unwrap(), before, None, Vec::new(), None, 2).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap()["v"], 2);
     }
 }

@@ -65,7 +65,7 @@ import {
 } from "./trafficActions";
 import { ORGANISER_COLORS, type OrganiserColor } from "./organiser.ts";
 import { EventStreams } from "./EventStreams";
-import { modifiedRequestLabel, ruleEditNote, scriptStop } from "./matchReplace.ts";
+import { modifiedRequestLabel, modifiedResponseLabel, ruleEditNote, scriptStop } from "./matchReplace.ts";
 import { WebSockets } from "./WebSockets";
 import { FORWARD, filterChange, filterChanged, INTERCEPT_FILTER_HELP, interceptChanger, interceptEnableArgs, savedQueries, savedQueryFor, type InterceptSettings } from "./intercept";
 import { TrafficExport } from "./TrafficExport.tsx";
@@ -81,7 +81,7 @@ import {
   type ProxyExpandedState,
   type ProxySubTab,
 } from "./proxyHeader.ts";
-import { dispatchShowJsRecon } from "./jsRecon";
+import { dispatchShowJsRecon } from "./jsRecon.ts";
 
 export function ProxyView({
   browsers = [],
@@ -499,14 +499,14 @@ function History({
   // A modified exchange (Intercept edit, Match & Replace, or session rules) has two versions:
   // Original request vs Auto-modified / Edited request, and Original vs Auto-modified response.
   const [beforeRules, setBeforeRules] = useState(false);
-  const [afterRules, setAfterRules] = useState(false);
+  const [afterRules, setAfterRules] = useState(true);
   const [reqVariantOpen, setReqVariantOpen] = useState(false);
   const [respVariantOpen, setRespVariantOpen] = useState(false);
   const reqVariantBtnRef = useRef<HTMLButtonElement>(null);
   const respVariantBtnRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     setBeforeRules(false);
-    setAfterRules(false);
+    setAfterRules(true);
     setReqVariantOpen(false);
     setRespVariantOpen(false);
   }, [selected]);
@@ -1051,7 +1051,7 @@ function History({
                     aria-haspopup="menu"
                     aria-expanded={respVariantOpen}
                   >
-                    <span>{afterRules ? "Auto-modified response" : "Original response"}</span>
+                    <span>{afterRules ? modifiedResponseLabel(entry.response_edits) : "Original response"}</span>
                     <span className="msg-variant-caret" aria-hidden="true">▾</span>
                   </button>
                   <AnchoredPopover
@@ -1086,7 +1086,7 @@ function History({
                       }}
                     >
                       <span className="msg-variant-check" aria-hidden="true">{afterRules ? "✓" : ""}</span>
-                      <span>Auto-modified response</span>
+                      <span>{modifiedResponseLabel(entry.response_edits)}</span>
                     </button>
                   </AnchoredPopover>
                 </span>

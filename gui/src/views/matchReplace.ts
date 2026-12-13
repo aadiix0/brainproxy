@@ -494,6 +494,15 @@ export function modifiedRequestLabel(edits: { by?: string | null; rule?: number 
   return "Auto-modified request";
 }
 
+/** Label for the Burp-style Original vs Modified response dropdown in Proxy › Traffic. */
+export function modifiedResponseLabel(edits: { by?: string | null; rule?: number | null; intercept?: number | null; outcome?: string }[] | undefined): string {
+  const list = edits ?? [];
+  const hasRule = list.some((e) => !e.outcome && e.rule != null);
+  const hasIntercept = list.some((e) => !e.outcome && e.intercept != null);
+  if (hasIntercept && !hasRule) return "Edited response";
+  return "Auto-modified response";
+}
+
 /**
  * What a request rule's script did with a row's request, from its `edited_by`: it blocked it,
  * or answered it itself (the row's response is the script's: the target sent nothing). Null
