@@ -369,7 +369,9 @@ fn pki(dir: &Path, h2: bool) -> Pki {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_cert.der().clone()).unwrap();
+    #[allow(deprecated)]
     let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build().unwrap();
+    #[allow(deprecated)]
     let mut server = rustls::ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(

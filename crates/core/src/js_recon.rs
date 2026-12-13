@@ -755,9 +755,10 @@ pub fn analyze_script(
     let mut analysis = ScriptAnalysis::default();
 
     // ---- 1. Combined Endpoints (LinkFinder + GAP + HTTP method inference) ----
+    type EpInfo = (&'static str, Option<String>, bool, bool, usize, usize);
     if cfg.links {
         // value -> (kind, http_method, has_lf, has_gap, first_offset, count)
-        let mut ep_map: BTreeMap<String, (&'static str, Option<String>, bool, bool, usize, usize)> = BTreeMap::new();
+        let mut ep_map: BTreeMap<String, EpInfo> = BTreeMap::new();
         let mut record_ep = |raw: &str, method: Option<&str>, is_lf: bool, is_gap: bool, offset: usize| {
             let trimmed = raw.trim();
             if is_excluded_endpoint(trimmed, cfg) {
@@ -1794,7 +1795,8 @@ impl Store {
             files.push(row?);
         }
 
-        let mut domain_map: BTreeMap<String, (String, String, i64, i64, i64, i64, i64, i64, i64)> = BTreeMap::new();
+        type DomainSummary = (String, String, i64, i64, i64, i64, i64, i64, i64);
+        let mut domain_map: BTreeMap<String, DomainSummary> = BTreeMap::new();
         for f in &files {
             let scheme = f["scheme"].as_str().unwrap_or("https").to_string();
             let host = f["host"].as_str().unwrap_or("").to_string();
@@ -2044,7 +2046,8 @@ impl Store {
 
     /// Returns a bounded, prettified JS source context around `byte_offset` for `file_id`.
     pub fn js_context(&self, file_id: i64, byte_offset: usize) -> Result<ContextSnippet> {
-        let row: Option<(i64, String, Option<String>, i64, i64, Option<String>)> = self
+        type ContextRow = (i64, String, Option<String>, i64, i64, Option<String>);
+        let row: Option<ContextRow> = self
             .conn
             .query_row(
                 "SELECT f.history_id, f.url, f.referer, f.is_inline, f.inline_index, h.resp_body_text

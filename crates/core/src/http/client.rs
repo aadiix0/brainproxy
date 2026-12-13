@@ -449,6 +449,7 @@ impl std::fmt::Debug for Client {
 
 /// A TLS client configuration offering `alpn`, verifying certificates or not, and
 /// presenting `identity` when given.
+#[allow(deprecated)]
 pub(crate) fn tls_config(verify: bool, alpn: &[u8], identity: Option<&ClientIdentity>) -> Result<ClientConfig> {
     let builder = if verify {
         let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
@@ -467,6 +468,7 @@ pub(crate) fn tls_config(verify: bool, alpn: &[u8], identity: Option<&ClientIden
 }
 
 impl Client {
+    #[allow(deprecated)]
     pub fn new(opts: SendOptions) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let config = tls_config(opts.verify_tls, b"http/1.1", None).expect("TLS configuration without a certificate");
@@ -1617,6 +1619,7 @@ impl ServerCertVerifier for NoVerify {
         Ok(HandshakeSignatureValid::assertion())
     }
 
+    #[allow(deprecated)]
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
     }

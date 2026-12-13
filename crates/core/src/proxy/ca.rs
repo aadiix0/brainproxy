@@ -40,6 +40,7 @@ pub struct CaInfo {
 
 impl CertAuthority {
     /// Loads the CA from `dir`, creating it if missing.
+    #[allow(deprecated)]
     pub fn load_or_create(dir: &Path) -> Result<(Self, CaInfo)> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cert_path = dir.join(CA_CERT);
@@ -143,6 +144,7 @@ impl CertAuthority {
 
         let chain = vec![leaf.der().clone(), self.ca_der.clone()];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.leaf_key.serialize_der()));
+        #[allow(deprecated)]
         let mut cfg = ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(chain, key)
@@ -230,6 +232,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
     fn creates_reloads_and_mints() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!("bp-ca-{}", std::process::id()));
