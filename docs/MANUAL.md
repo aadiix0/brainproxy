@@ -1514,6 +1514,9 @@ brainproxy auth record start https://app.acme.test/login --passkeys-from app   #
 brainproxy auth record finish app --save && brainproxy auth login app
 
 brainproxy project save --output ~/work/acme-copy.bpdb   # consistent copy, safe while in use; never overwrites
+brainproxy project backup [--in-scope-only | --cleanup]  # write or remove <project>.backup beside the project file
+brainproxy project backup-config [--set]                 # show or save automatic backup settings
+brainproxy project state <key> [--set]                   # show or save per-project GUI workspace state
 brainproxy project stop     # stop the project's proxy, OOB listener, jobs and fuzz runs (deletes nothing)
 ```
 

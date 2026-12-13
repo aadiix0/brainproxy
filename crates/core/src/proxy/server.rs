@@ -46,8 +46,8 @@ use crate::http::{parse_response_head, Client, RawRequest, SendOptions, Target, 
 use crate::provenance::Edit;
 use crate::proxy::ca::CertAuthority;
 use crate::proxy::config::{
-    filter_matches, pwnfox_color, pwnfox_tag, CompiledIntercept, CompiledScope, InterceptSettings, PwnFoxSettings,
-    Rule, Scope, TimeoutAction, INTERCEPT_KEY, PWNFOX_HEADER, PWNFOX_KEY, RULES_KEY, SCOPE_KEY,
+    filter_matches, is_pwnfox_header, pwnfox_color, pwnfox_tag, CompiledIntercept, CompiledScope, InterceptSettings,
+    PwnFoxSettings, Rule, Scope, TimeoutAction, INTERCEPT_KEY, PWNFOX_HEADERS, PWNFOX_KEY, RULES_KEY, SCOPE_KEY,
 };
 use crate::proxy::h2 as h2p;
 use crate::rules::{Engine, RuleSet, Stopped};
@@ -1320,15 +1320,20 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
         send_capture(ctx, row(target, &unsent, None, None, Some(msg)), None).await;
         return Ok(Reply::Error(error_response(502, "invalid_input", msg), false));
     }
-    // Strip X-Pwnfox-Color after reading its color and checking secrets, before rules, auth,
-    // intercept, and forwarding so it never leaks to targets or creates noisy rule-edit rows.
+    // Strip X-Pwnfox-Color / X-PwnFoxy-Color after reading its color and checking secrets, before
+    // rules, auth, intercept, and forwarding so it never leaks to targets or creates noisy rule-edit rows.
     if live.pwnfox.enabled
         && live.pwnfox.strip_header
-        && req_head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(PWNFOX_HEADER))
+        && req_head.headers.iter().any(|(k, _)| is_pwnfox_header(k))
     {
-        request = RawRequest::from_bytes(request).remove_header(PWNFOX_HEADER).into_bytes();
+        let mut raw = RawRequest::from_bytes(request);
+        for header in PWNFOX_HEADERS {
+            raw = raw.remove_header(header);
+        }
+        request = raw.into_bytes();
     }
     if in_scope {
+        let initial_request = request.clone();
         let ruled = live.rules.request_to(Engine::Proxy, target, request);
         live.rule_failures.note(Engine::Proxy, &ruled.failed);
         // A request rule's script blocked or answered it: it isn't sent, nor held in intercept.
@@ -1366,6 +1371,9 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
             // The profile and its session rules and macros answer for what they changed.
             if p.request != request {
                 edited_by.extend(a.edits(&p));
+                if original_request.is_none() {
+                    original_request = Some(initial_request.clone());
+                }
             }
             request = p.request.clone();
             prepared = Some(p);
@@ -1379,11 +1387,15 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
             Cow::Owned(c)
         };
         if live.intercept.matches(false, &method, &target.host, &path, exchange) {
+            let before_intercept = request.clone();
             match hold(ctx, &live.intercept, "request", &method, &url, None, request.clone(), pwnfox).await? {
                 Some(released) => {
-                    let edited = released.edit.is_some();
+                    let edited = released.edit.is_some() || released.message != before_intercept;
                     request = released.message;
                     edited_by.extend(released.edit);
+                    if edited && original_request.is_none() {
+                        original_request = Some(initial_request.clone());
+                    }
                     // An edited request goes through the request rules' scripts again, as edited:
                     // what they let through is what is sent. The other rules had their turn
                     // before it was held; applied again they would undo or repeat the edit.
@@ -1392,7 +1404,7 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
                     if let Some(scripted) = scripted.flatten() {
                         live.rule_failures.note(Engine::Proxy, &scripted.failed);
                         let by = [edited_by.clone(), scripted.edits()].concat();
-                        // The request as the client sent it, when a rule changed it; else, the
+                        // The request as the client sent it, when a rule or edit changed it; else, the
                         // edit as the script was given it.
                         let original = original_request.clone().or_else(|| scripted.original.clone());
                         if let Some(stopped) = &scripted.stopped {

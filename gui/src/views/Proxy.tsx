@@ -2,10 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { bodyText, CliError, cancelCli, historyRequest, hostOf, isBinary, MAX_BODY, pathOf, rawResponse, run, textBytes, type Body, type HistoryEntry, type HistoryItem } from "../api";
 import { originOf, organiserMenuItems, useApp, type Handoff } from "../store";
+import { AnchoredPopover } from "../ui/AnchoredPopover";
 import { ask, confirm } from "../ui/Confirm";
 import { copyAsCurl } from "../ui/CurlDialog";
 import { DataTable, type Column } from "../ui/DataTable";
 import { HttpView } from "../ui/HttpView";
+import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
+import { Icon } from "../ui/Icons";
 import { Menu, useMenu } from "../ui/Menu";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
@@ -62,14 +65,14 @@ import {
 } from "./trafficActions";
 import { ORGANISER_COLORS, type OrganiserColor } from "./organiser.ts";
 import { EventStreams } from "./EventStreams";
-import { ruleEditNote, scriptStop } from "./matchReplace.ts";
+import { modifiedRequestLabel, ruleEditNote, scriptStop } from "./matchReplace.ts";
 import { WebSockets } from "./WebSockets";
 import { FORWARD, filterChange, filterChanged, INTERCEPT_FILTER_HELP, interceptChanger, interceptEnableArgs, savedQueries, savedQueryFor, type InterceptSettings } from "./intercept";
 import { TrafficExport } from "./TrafficExport.tsx";
 import { PocDialog } from "./PocDialog";
 import type { PocKind, PocSource } from "./poc.ts";
 import { dueIds, mergeRechecked, recheckCalls, SLOW_EVERY_MS, stillPending, withPending, type Pending } from "./trafficPending.ts";
-import { pwnfoxColor, pwnfoxColorFromTags, pwnfoxRowClass, pwnfoxTagLabel } from "./pwnfox";
+import { nonColorTags, pwnfoxColor, pwnfoxColorFromTags, pwnfoxRowClass } from "./pwnfox";
 import {
   countActiveInterceptFilters,
   countActiveTrafficFilters,
@@ -78,8 +81,15 @@ import {
   type ProxyExpandedState,
   type ProxySubTab,
 } from "./proxyHeader.ts";
+import { dispatchShowJsRecon } from "./jsRecon";
 
-export function ProxyView() {
+export function ProxyView({
+  browsers = [],
+  onOpenBrowser,
+}: {
+  browsers?: { id: string; name: string; kind: string }[];
+  onOpenBrowser?: (id: string) => void;
+}) {
   const app = useApp();
   const [sub, setSub] = useState<ProxySubTab>("history");
   const [expanded, setExpanded] = useState<ProxyExpandedState>(() => loadProxyExpanded());
@@ -88,6 +98,7 @@ export function ProxyView() {
   const [wsSlot, setWsSlot] = useState<HTMLDivElement | null>(null);
   const [sseSlot, setSseSlot] = useState<HTMLDivElement | null>(null);
   const [endSlot, setEndSlot] = useState<HTMLDivElement | null>(null);
+  const browserMenu = useMenu();
 
   const toggleExpanded = (tab: ProxySubTab) => {
     setExpanded((prev) => {
@@ -111,6 +122,27 @@ export function ProxyView() {
     <div className="col fill">
       <div className="subtabs proxy-subtabs">
         <div className={`proxy-subtab-group${sub === "intercept" ? " active" : ""}`}>
+          {sub === "intercept" && browsers.length > 0 && onOpenBrowser && (
+            <button
+              type="button"
+              className="proxy-browser-btn"
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                browserMenu.open(
+                  { clientX: r.left, clientY: r.bottom + 4 },
+                  browsers.map((b) => ({
+                    label: `${b.name}${b.kind === "firefox" ? " (import the CA once)" : ""}`,
+                    action: () => onOpenBrowser(b.id),
+                  })),
+                );
+              }}
+              title="Open a browser routed through the proxy"
+              aria-label="Open browser through proxy"
+            >
+              <Icon name="globe" size={14} />
+              <span className="proxy-browser-caret" aria-hidden="true">▾</span>
+            </button>
+          )}
           <button type="button" className={sub === "intercept" ? "on" : ""} onClick={() => setSub("intercept")}>
             Intercept
           </button>
@@ -172,6 +204,7 @@ export function ProxyView() {
           endSlot={sub === "sse" ? endSlot : null}
         />
       </div>
+      <Menu menu={browserMenu.menu} close={browserMenu.close} />
     </div>
   );
 }
@@ -223,7 +256,7 @@ const COLUMNS: Column<HistoryItem>[] = [
     key: "notes",
     label: "Notes",
     width: 160,
-    value: (r) => [scriptStop(r.edited_by)?.outcome === "answered" ? "script answer" : null, r.note, ...(r.tags ?? [])].filter(Boolean).join(" "),
+    value: (r) => [scriptStop(r.edited_by)?.outcome === "answered" ? "script answer" : null, r.note, ...nonColorTags(r.tags)].filter(Boolean).join(" "),
     render: (r) => (
       <>
         {scriptStop(r.edited_by)?.outcome === "answered" && (
@@ -231,20 +264,11 @@ const COLUMNS: Column<HistoryItem>[] = [
             script answer
           </span>
         )}
-        {(r.tags ?? [])
-          .filter((t, _, all) => !(t === "highlight" && all.some((x) => x.startsWith("highlight:"))))
-          .map((t) => {
-            const label = pwnfoxTagLabel(t);
-            return (
-              <span
-                key={t}
-                className={label.color ? `tag pwnfox pwnfox-${label.color}` : "tag"}
-                title={label.title}
-              >
-                {label.text}
-              </span>
-            );
-          })}
+        {nonColorTags(r.tags).map((t) => (
+          <span key={t} className="tag">
+            {t}
+          </span>
+        ))}
         {r.note && <span className="note">{r.note}</span>}
       </>
     ),
@@ -472,13 +496,19 @@ function History({
     };
   }, [wanted]);
 
-  // A rule-changed exchange has two of each: the request before the rules and as sent, the
-  // response as received and after the rules. The row's own (sent, received) show first.
+  // A modified exchange (Intercept edit, Match & Replace, or session rules) has two versions:
+  // Original request vs Auto-modified / Edited request, and Original vs Auto-modified response.
   const [beforeRules, setBeforeRules] = useState(false);
   const [afterRules, setAfterRules] = useState(false);
+  const [reqVariantOpen, setReqVariantOpen] = useState(false);
+  const [respVariantOpen, setRespVariantOpen] = useState(false);
+  const reqVariantBtnRef = useRef<HTMLButtonElement>(null);
+  const respVariantBtnRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     setBeforeRules(false);
     setAfterRules(false);
+    setReqVariantOpen(false);
+    setRespVariantOpen(false);
   }, [selected]);
 
   const row = rows.find((r) => r.id === selected);
@@ -612,6 +642,13 @@ function History({
       );
     open(ev, [
       { label: "Send to Replay", action: () => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } })) },
+      {
+        label: "Analyze in JS",
+        action: () => {
+          app.setTab("target");
+          setTimeout(() => dispatchShowJsRecon({ historyId: r.id }), 0);
+        },
+      },
       { label: "Send to Auth Analyzer", action: () => app.sendToAuthAnalyzer(r.id) },
       ...organiserMenuItems(app.organiser.collections, sendOrg),
       { label: "Send to Fuzzer", action: () => handoff(r.id, app.sendToFuzzer) },
@@ -627,17 +664,7 @@ function History({
       "-",
       { label: "Copy URL", action: () => navigator.clipboard.writeText(r.url) },
       { label: "Copy as cURL", action: () => handoff(r.id, (h) => copyAsCurl(h.raw, h.target, h.binary, app.toast)) },
-      {
-        label: "Add note…",
-        action: () => {
-          const text = window.prompt("Note for #" + r.id, r.note ?? "");
-          if (text == null) return;
-          run(["history", "note", String(r.id), ...(text ? ["--", text] : [])])
-            .then(() => setRows((rs) => rs.map((x) => (x.id === r.id ? { ...x, note: text || null } : x))))
-            .then(rerunQuery)
-            .catch((e) => app.toast(e.message, "error"));
-        },
-      },
+      { label: "Add note…", action: () => promptNote(r) },
       {
         label: "Highlight",
         children: ORGANISER_COLORS.map((c) => ({
@@ -685,6 +712,74 @@ function History({
     : shown.length === rows.length
       ? `${rows.length} items`
       : `${shown.length} of ${rows.length} items`;
+
+  const promptNote = (item: HistoryItem) => {
+    const text = window.prompt("Note for #" + item.id, item.note ?? "");
+    if (text == null) return;
+    run(["history", "note", String(item.id), ...(text ? ["--", text] : [])])
+      .then(() => setRows((rs) => rs.map((x) => (x.id === item.id ? { ...x, note: text || null } : x))))
+      .then(rerunQuery)
+      .catch((e) => app.toast(e.message, "error"));
+  };
+
+  const activeRow = row ?? entry?.entry ?? null;
+  const activePwnfox = activeRow ? pwnfoxColorFromTags(activeRow.tags) : null;
+  const activeHighlight = activeRow ? highlightColorFromTags(activeRow.tags) : "none";
+  const reqColor = activePwnfox || (activeHighlight !== "none" ? activeHighlight : null);
+  const msgContext = (isResponse: boolean) => {
+    if (!activeRow) return [];
+    const pick = { id: activeRow.id, method: activeRow.method, url: activeRow.url };
+    const refused = isRefused(activeRow);
+    const noScan = scanBlocker(activeRow);
+    const currentColor = highlightColorFromTags(activeRow.tags);
+    return buildMessageContextMenu({
+      isResponse,
+      onSendToReplay: () =>
+        handoff(activeRow.id, (h) =>
+          app.sendToRepeater({ ...h, title: pathOf(activeRow.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${activeRow.id}` } }),
+        ),
+      onAnalyzeJs: () => {
+        app.setTab("target");
+        setTimeout(() => dispatchShowJsRecon({ historyId: activeRow.id }), 0);
+      },
+      onSendToAuthAnalyzer: () => app.sendToAuthAnalyzer(activeRow.id),
+      onSendToOrganiser: (collectionId) =>
+        handoff(activeRow.id, (h) =>
+          app.sendToOrganiser({
+            rawRequest: h.raw,
+            rawResponse: rawResponse(h.entry),
+            binary: h.binary,
+            target: h.target,
+            url: activeRow.url,
+            tool: activeRow.source ? activeRow.source.charAt(0).toUpperCase() + activeRow.source.slice(1) : "Proxy",
+            statusCode: activeRow.status ?? h.entry.response?.status ?? null,
+            color: currentColor !== "none" ? currentColor : undefined,
+            notes: activeRow.note ?? "",
+            historyId: activeRow.id,
+            collectionId,
+          }),
+        ),
+      organiserCollections: app.organiser.collections,
+      onSendToFuzzer: () => handoff(activeRow.id, app.sendToFuzzer),
+      onCreateFinding: () => app.newFinding({ url: activeRow.url, method: activeRow.method, history: [activeRow.id] }),
+      onScan: () => scan(pick),
+      scanDisabled: !!noScan,
+      scanHint: noScan ?? undefined,
+      onSendToAccess: () => withMutation(pick).then((p) => app.sendToAccess([p])),
+      accessDisabled: refused,
+      accessHint: refused ? REFUSED_HINT : undefined,
+      onCsrfPoc: () => setPoc({ kind: "csrf", source: { historyId: activeRow.id } }),
+      onClickjackingPoc: () => setPoc({ kind: "clickjacking", source: { historyId: activeRow.id } }),
+      onCopyUrl: () => navigator.clipboard.writeText(activeRow.url),
+      onCopyAsCurl: () => handoff(activeRow.id, (h) => copyAsCurl(h.raw, h.target, h.binary, app.toast)),
+      onAddNote: () => promptNote(activeRow),
+      highlight: {
+        current: currentColor,
+        colors: ORGANISER_COLORS,
+        onSelect: (id) => highlightColor(activeRow, id as TrafficHighlightColor),
+      },
+    });
+  };
 
   return (
     <div className="col fill">
@@ -862,45 +957,157 @@ function History({
         />
         <Split id="history-msg" dir="row">
           <HttpView
-            title="Request"
+            title={
+              entry?.original_request ? (
+                <span className="popover-anchor msg-variant-wrap">
+                  <button
+                    ref={reqVariantBtnRef}
+                    type="button"
+                    className={`msg-variant-btn${reqVariantOpen ? " open" : ""}`}
+                    onClick={() => setReqVariantOpen((v) => !v)}
+                    title={ruleEditNote(entry.entry.edited_by)}
+                    aria-haspopup="menu"
+                    aria-expanded={reqVariantOpen}
+                  >
+                    <span>{beforeRules ? "Original request" : modifiedRequestLabel(entry.entry.edited_by)}</span>
+                    <span className="msg-variant-caret" aria-hidden="true">▾</span>
+                  </button>
+                  <AnchoredPopover
+                    open={reqVariantOpen}
+                    anchorRef={reqVariantBtnRef}
+                    onClose={() => setReqVariantOpen(false)}
+                    className="msg-variant-popover"
+                    role="menu"
+                    ariaLabel="Request version"
+                  >
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={beforeRules}
+                      className={`menu-item msg-variant-item${beforeRules ? " on" : ""}`}
+                      onClick={() => {
+                        setBeforeRules(true);
+                        setReqVariantOpen(false);
+                      }}
+                    >
+                      <span className="msg-variant-check" aria-hidden="true">{beforeRules ? "✓" : ""}</span>
+                      <span>Original request</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={!beforeRules}
+                      className={`menu-item msg-variant-item${!beforeRules ? " on" : ""}`}
+                      onClick={() => {
+                        setBeforeRules(false);
+                        setReqVariantOpen(false);
+                      }}
+                    >
+                      <span className="msg-variant-check" aria-hidden="true">{!beforeRules ? "✓" : ""}</span>
+                      <span>{modifiedRequestLabel(entry.entry.edited_by)}</span>
+                    </button>
+                  </AnchoredPopover>
+                </span>
+              ) : (
+                "Request"
+              )
+            }
             value={entry ? bodyText(beforeRules && entry.original_request ? entry.original_request : entry.request) : ""}
             binary={isBinary(beforeRules && entry?.original_request ? entry.original_request : entry?.request)}
+            target={activeRow ? originOf(activeRow.url) : undefined}
             placeholder="Select a request"
+            onSendToDecoder={app.sendToDecoder}
+            onSendToComparer={app.sendToComparer}
+            onToast={app.toast}
+            contextMenu={() => msgContext(false)}
             extra={
-              entry?.original_request && (
-                <div className="seg" title={ruleEditNote(entry.entry.edited_by)}>
-                  <button className={beforeRules ? "on" : ""} onClick={() => setBeforeRules(true)}>
-                    Before rules
-                  </button>
-                  <button className={beforeRules ? "" : "on"} onClick={() => setBeforeRules(false)}>
-                    Sent
-                  </button>
-                </div>
-              )
+              <>
+                {reqColor && (
+                  <span
+                    className={`msg-color-indicator pwnfox-${reqColor}`}
+                    title={
+                      activePwnfox
+                        ? `PwnFox container: ${activePwnfox} (filter: tag:pwnfox:${activePwnfox})`
+                        : `Highlight: ${activeHighlight}`
+                    }
+                  >
+                    <span className="msg-color-dot" aria-hidden="true" />
+                    <span>{activePwnfox ? `PwnFox · ${activePwnfox}` : activeHighlight}</span>
+                  </span>
+                )}
+              </>
             }
           />
           <HttpView
-            title="Response"
+            title={
+              entry?.modified_response ? (
+                <span className="popover-anchor msg-variant-wrap">
+                  <button
+                    ref={respVariantBtnRef}
+                    type="button"
+                    className={`msg-variant-btn${respVariantOpen ? " open" : ""}`}
+                    onClick={() => setRespVariantOpen((v) => !v)}
+                    title={ruleEditNote(entry.response_edits)}
+                    aria-haspopup="menu"
+                    aria-expanded={respVariantOpen}
+                  >
+                    <span>{afterRules ? "Auto-modified response" : "Original response"}</span>
+                    <span className="msg-variant-caret" aria-hidden="true">▾</span>
+                  </button>
+                  <AnchoredPopover
+                    open={respVariantOpen}
+                    anchorRef={respVariantBtnRef}
+                    onClose={() => setRespVariantOpen(false)}
+                    className="msg-variant-popover"
+                    role="menu"
+                    ariaLabel="Response version"
+                  >
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={!afterRules}
+                      className={`menu-item msg-variant-item${!afterRules ? " on" : ""}`}
+                      onClick={() => {
+                        setAfterRules(false);
+                        setRespVariantOpen(false);
+                      }}
+                    >
+                      <span className="msg-variant-check" aria-hidden="true">{!afterRules ? "✓" : ""}</span>
+                      <span>Original response</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={afterRules}
+                      className={`menu-item msg-variant-item${afterRules ? " on" : ""}`}
+                      onClick={() => {
+                        setAfterRules(true);
+                        setRespVariantOpen(false);
+                      }}
+                    >
+                      <span className="msg-variant-check" aria-hidden="true">{afterRules ? "✓" : ""}</span>
+                      <span>Auto-modified response</span>
+                    </button>
+                  </AnchoredPopover>
+                </span>
+              ) : (
+                "Response"
+              )
+            }
             isResponse
             value={entry ? (afterRules && entry.modified_response ? bodyText(entry.modified_response) : rawResponse(entry)) : ""}
             binary={isBinary(afterRules && entry?.modified_response ? entry.modified_response : entry?.response?.body)}
             placeholder={entry?.entry.error ?? ""}
+            onSendToDecoder={app.sendToDecoder}
+            onSendToComparer={app.sendToComparer}
+            onToast={app.toast}
+            contextMenu={() => msgContext(true)}
             extra={
               <>
                 {scriptStop(entry?.entry.edited_by) && (
                   <span className="warn-text" role="note">
                     {scriptStop(entry?.entry.edited_by)?.note}
                   </span>
-                )}
-                {entry?.modified_response && (
-                  <div className="seg" title={ruleEditNote(entry.response_edits)}>
-                    <button className={afterRules ? "" : "on"} onClick={() => setAfterRules(false)}>
-                      Received
-                    </button>
-                    <button className={afterRules ? "on" : ""} onClick={() => setAfterRules(true)}>
-                      After rules
-                    </button>
-                  </div>
                 )}
                 {entry?.duration_ms != null && <span className="muted">{entry.duration_ms} ms</span>}
               </>
@@ -1319,8 +1526,75 @@ function Intercept({
           isResponse={item?.direction === "response"}
           value={message?.text ?? ""}
           binary={message?.binary}
+          target={item ? originOf(item.url.replace(/^ws/, "http")) : undefined}
           onChange={message && !message.truncated ? (text) => setMessage({ ...message, text }) : undefined}
+          onSendToDecoder={app.sendToDecoder}
+          onSendToComparer={app.sendToComparer}
+          onToast={app.toast}
           placeholder="Nothing held"
+          extra={
+            item && (pwnfoxColor(item.color) || (heldColors[item.id] && heldColors[item.id] !== "none")) ? (
+              <span
+                className={`msg-color-indicator pwnfox-${heldColors[item.id] && heldColors[item.id] !== "none" ? heldColors[item.id] : pwnfoxColor(item.color)}`}
+              >
+                <span className="msg-color-dot" aria-hidden="true" />
+                <span>
+                  {pwnfoxColor(item.color)
+                    ? `PwnFox · ${pwnfoxColor(item.color)}`
+                    : heldColors[item.id]}
+                </span>
+              </span>
+            ) : undefined
+          }
+          contextMenu={({ isResponse }) => {
+            if (!item || !message) return [];
+            const canSendReq = !message.truncated && item.direction === "request";
+            const manual = heldColors[item.id] ?? "none";
+            return buildMessageContextMenu({
+              isResponse,
+              extraTop: [
+                {
+                  label: message.text !== message.original ? "Forward edited" : "Forward",
+                  action: () => void decide("forward"),
+                },
+                { label: "Drop", action: () => void decide("drop") },
+              ],
+              onSendToReplay: canSendReq ? toReplay : undefined,
+              onSendToOrganiser: canSendReq
+                ? (collectionId) =>
+                    app.sendToOrganiser({
+                      rawRequest: message.text,
+                      rawResponse: "",
+                      binary: message.binary,
+                      target: originOf(item.url),
+                      url: item.url,
+                      tool: "Intercept",
+                      statusCode: item.status ?? null,
+                      color: manual !== "none" ? manual : undefined,
+                      collectionId,
+                    })
+                : undefined,
+              organiserCollections: app.organiser.collections,
+              onSendToFuzzer: canSendReq
+                ? () => app.sendToFuzzer({ raw: message.text, binary: message.binary, target: originOf(item.url) })
+                : undefined,
+              onCopyUrl: () => navigator.clipboard.writeText(item.url),
+              onCopyAsCurl: canSendReq
+                ? () => copyAsCurl(message.text, originOf(item.url), message.binary, app.toast)
+                : undefined,
+              highlight: {
+                current: manual,
+                colors: ORGANISER_COLORS,
+                onSelect: (cid) =>
+                  setHeldColors((prev) => {
+                    const next = { ...prev };
+                    if (cid === "none") delete next[item.id];
+                    else next[item.id] = cid as OrganiserColor;
+                    return next;
+                  }),
+              },
+            });
+          }}
         />
       </Split>
       <Menu menu={heldMenu} close={closeHeldMenu} />

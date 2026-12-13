@@ -18,6 +18,7 @@ mod fuzz_cmd;
 mod history_export;
 mod import_cmd;
 mod jobs_cmd;
+mod js_cmd;
 mod mcp;
 mod oob_cmd;
 mod organiser_cmd;
@@ -109,6 +110,10 @@ enum Cmd {
     /// Per-project Organiser collections, saved items, status/colors, and notes in the project file.
     #[command(subcommand)]
     Organiser(organiser_cmd::OrganiserCmd),
+
+    /// JavaScript recon and static analysis (LinkFinder + GAP endpoints/params/words + JS Miner secrets + DOM/postMessage sinks).
+    #[command(subcommand)]
+    Js(js_cmd::JsCmd),
 
     /// Manage the project file.
     #[command(subcommand)]
@@ -608,6 +613,9 @@ fn command_name(cmd: &Cmd) -> String {
             project_cmd::ProjectCmd::Info => "project info",
             project_cmd::ProjectCmd::Save { .. } => "project save",
             project_cmd::ProjectCmd::Stop => "project stop",
+            project_cmd::ProjectCmd::Backup { .. } => "project backup",
+            project_cmd::ProjectCmd::BackupConfig { .. } => "project backup-config",
+            project_cmd::ProjectCmd::State { .. } => "project state",
         },
         Cmd::Send(_) => "send",
         Cmd::Replay(replay_cmd::ReplayCmd::Tabs(c)) => match c {
@@ -723,6 +731,20 @@ fn command_name(cmd: &Cmd) -> String {
             organiser_cmd::OrganiserCmd::Show => "organiser show",
             organiser_cmd::OrganiserCmd::Save => "organiser save",
         },
+        Cmd::Js(c) => match c {
+            js_cmd::JsCmd::Scan { .. } => "js scan",
+            js_cmd::JsCmd::Summary { .. } => "js summary",
+            js_cmd::JsCmd::Endpoints { .. } => "js endpoints",
+            js_cmd::JsCmd::Params { .. } => "js params",
+            js_cmd::JsCmd::Words { .. } => "js words",
+            js_cmd::JsCmd::Findings { .. } => "js findings",
+            js_cmd::JsCmd::Context { .. } => "js context",
+            js_cmd::JsCmd::Sourcemap { .. } => "js sourcemap",
+            js_cmd::JsCmd::Dump { .. } => "js dump",
+            js_cmd::JsCmd::Analyze { .. } => "js analyze",
+            js_cmd::JsCmd::Config(js_cmd::JsConfigCmd::Get) => "js config get",
+            js_cmd::JsCmd::Config(js_cmd::JsConfigCmd::Set) => "js config set",
+        },
         Cmd::Job(_) => "job",
         Cmd::Oob(c) => match c {
             oob_cmd::OobCmd::Start(_) => "oob start",
@@ -830,6 +852,7 @@ fn run(cli: Cli, out: &Out) -> Result<(), Error> {
         Cmd::Authz(cmd) => authz_cmd::authz(&cli.project, &proxy_cmd::resolve_home(cli.home), cmd, out)?,
         Cmd::AuthAnalyzer(cmd) => auth_analyzer_cmd::auth_analyzer(&cli.project, cmd, out)?,
         Cmd::Organiser(cmd) => organiser_cmd::organiser(&cli.project, cmd, out)?,
+        Cmd::Js(cmd) => js_cmd::js(&cli.project, cmd, out)?,
         Cmd::Findings(cmd) => scan_cmd::findings(&cli.project, cmd, out)?,
         Cmd::Report(args) => report_cmd::report(&cli.project, args, out)?,
         Cmd::ReportProfile(cmd) => report_cmd::profile(&cli.project, cmd, out)?,

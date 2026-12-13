@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ALL_TOKEN_LOCATIONS,
   DEFAULT_AUTO_EXTRACT_LOCATIONS,
@@ -811,6 +811,17 @@ export function EndpointVaultModal({
   const [activeTab, setActiveTab] = useState<string>("original-req");
   const [confirmClear, setConfirmClear] = useState(false);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   const filtered = vault.filter((item) => {
     if (!filter.trim()) return true;
     const f = filter.toLowerCase();
@@ -824,16 +835,31 @@ export function EndpointVaultModal({
   const selectedItem = vault.find((v) => v.id === selectedId) ?? filtered[0] ?? null;
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Endpoint Baseline Vault" onMouseDown={onClose}>
+    <div
+      className="aa-vault-slider-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Endpoint Baseline Vault"
+      onMouseDown={onClose}
+    >
       <div
-        className="modal-box aa-vault-modal"
+        className="aa-vault-slider-panel"
         onMouseDown={(e) => e.stopPropagation()}
-        style={{ width: "92vw", maxWidth: 1100, height: "85vh", display: "flex", flexDirection: "column" }}
       >
-        <div className="modal-head">
+        <div className="modal-head aa-vault-slider-head">
           <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span>📦 Endpoint Baseline Vault</span>
-            <span className="tag">{vault.length} stored</span>
+            <button
+              type="button"
+              className="btn small"
+              onClick={onClose}
+              title="Back to Auth Analyzer (Esc)"
+            >
+              ← Back
+            </button>
+            <span style={{ fontWeight: 600 }}>Endpoint Baseline Vault</span>
+            <span className="muted small" style={{ fontVariantNumeric: "tabular-nums" }}>
+              · {vault.length} stored
+            </span>
           </span>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
         </div>

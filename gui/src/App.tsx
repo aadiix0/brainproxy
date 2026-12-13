@@ -24,7 +24,6 @@ import { Icon } from "./ui/Icons";
 import { WindowControls } from "./ui/WindowControls.tsx";
 import { SideBrand } from "./ui/Brand";
 import { Boundary } from "./ui/Boundary";
-import { Menu, useMenu } from "./ui/Menu";
 import { ConfirmHost, confirm } from "./ui/Confirm";
 import { FILTERS, Welcome, recent, remember, saveTempAs } from "./views/Welcome";
 import { NAV, SETTINGS_NAV, type NavItem } from "./nav";
@@ -280,7 +279,6 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
   useEffect(() => {
     run<{ browsers?: { id: string; name: string; kind: string }[] }>(["browser", "list"]).then((d) => setBrowsers(d.browsers ?? []), () => {});
   }, []);
-  const browserMenu = useMenu();
 
   // Starts the proxy if needed, then a browser in this project's profile.
   const openBrowser = async (id: string) => {
@@ -346,8 +344,9 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
 
   const tempRef = useRef(app.temp ? app.project : null);
   tempRef.current = app.temp ? app.project : null;
-  // Stable for the project's lifetime, so the close handler below can keep it.
-  const { flushReplayTabs } = app;
+  // Keep the latest clean-shutdown handler in a ref so the Tauri close listener always flushes all views and removes backups if configured.
+  const cleanupOnQuitRef = useRef(app.cleanupBackupOnQuit);
+  cleanupOnQuitRef.current = app.cleanupBackupOnQuit;
   useEffect(() => {
     if (!inTauri) return;
     // Registering is async: a shell unmounted before it finishes (StrictMode's double mount, a
@@ -366,9 +365,12 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
             askDiscard: () => confirm(DISCARD_TITLE, DISCARD, "Discard and quit", "Keep open"),
             stopSends: () => stopAllCalls(cancelCli),
             // Discarding stops its proxy too. If it fails, it is kept and offered on the next launch.
-            // Otherwise Replay's last edits are saved, which would otherwise happen a moment later.
+            // Otherwise flush all project state (Replay, Organiser, Auth Analyzer, Site map notes, Feed, Comparer)
+            // and remove the .backup file if "Delete backup file on clean shutdown" is enabled.
             leave: () =>
-              tempProject ? tempProjects.discard(tempProject).catch(() => {}) : Promise.all([flushReplayTabs().catch(() => {}), stopOnClose()]).then(() => {}),
+              tempProject
+                ? tempProjects.discard(tempProject).catch(() => {})
+                : Promise.all([cleanupOnQuitRef.current().catch(() => {}), stopOnClose()]).then(() => {}),
             destroy: () => getCurrentWindow().destroy(),
           });
         }),
@@ -396,11 +398,14 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         temp: !!app.temp,
         // Closing stops Replay's sends still running (the provider's cleanup).
         sends: () => stopSends("Stop and close"),
-        flush: app.flushReplayTabs,
+        flush: async () => {
+          await app.flushReplayTabs();
+          await app.cleanupBackupOnQuit();
+        },
         ask: (e) =>
           confirm(
-            "Close without saving Replay's tabs?",
-            `They couldn't be saved to the project: ${e.message}. Changes since the last save are lost if it closes.`,
+            "Close without saving project changes?",
+            `Pending project changes couldn't be saved: ${e.message}. Changes since the last save are lost if it closes.`,
             "Close anyway",
             "Keep open",
           ),
@@ -581,19 +586,6 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
               Intercept on{status.pending_intercepts ? ` · ${status.pending_intercepts} held` : ""}
             </button>
           )}
-          {browsers.length > 0 && (
-            <button
-              className="pill"
-              onClick={(e) => {
-                const r = e.currentTarget.getBoundingClientRect();
-                browserMenu.open({ clientX: r.left, clientY: r.bottom + 4 }, browsers.map((b) => ({ label: `${b.name}${b.kind === "firefox" ? " (import the CA once)" : ""}`, action: () => openBrowser(b.id) })));
-              }}
-              title="Open a browser that goes through the proxy, in its own profile for this project"
-            >
-              <Icon name="globe" size={14} />
-              Open browser
-            </button>
-          )}
           <button
             className={`pill ${status?.running ? "live" : ""} ${exposed ? "exposed" : ""}`}
             onClick={proxyToggle}
@@ -683,7 +675,7 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
           <Boundary><TargetView active={app.tab === "target"} /></Boundary>
         </div>
         <div hidden={app.tab !== "proxy"} className="view-slot">
-          <Boundary><ProxyView /></Boundary>
+          <Boundary><ProxyView browsers={browsers} onOpenBrowser={openBrowser} /></Boundary>
         </div>
         <div hidden={app.tab !== "repeater"} className="view-slot">
           <Boundary><RepeaterView /></Boundary>
@@ -723,7 +715,6 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         </div>
       </main>
       </div>
-      <Menu menu={browserMenu.menu} close={browserMenu.close} />
       {palette && <Palette view={app.tab} mac={MAC} close={() => setPalette(false)} />}
       {app.feedOpen && (
         <FeedOverlay
@@ -736,6 +727,22 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
           onMarkAllRead={markFeedRead}
           onClose={closeFeed}
         />
+      )}
+      {app.backupProgressVisible && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Automatic backup in progress">
+          <div className="modal-box backup-progress-modal">
+            <div className="modal-head">
+              <strong>Automatic backup</strong>
+            </div>
+            <div className="backup-progress-body">
+              <div className="backup-progress-bar">
+                <div className="backup-progress-indeterminate" />
+              </div>
+              <p className="small">Backing up project file…</p>
+              {app.backupPath && <p className="muted small mono backup-progress-path">{app.backupPath}</p>}
+            </div>
+          </div>
+        </div>
       )}
       <EngageHost />
       <div className="toasts">

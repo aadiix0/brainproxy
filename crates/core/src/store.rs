@@ -18,7 +18,7 @@ use crate::http::{Exchange, Target};
 
 /// The schema this build writes. A proxy records it when it starts, so `proxy status` can tell
 /// one started by an older build.
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 
 /// The most history rows [`Store::prune_unreferenced`] deletes in one transaction.
 pub const PRUNE_CHUNK: usize = 500;
@@ -671,6 +671,81 @@ impl Store {
         Ok(())
     }
 
+    /// Writes an atomic consistent backup snapshot of the project to `dest` (replacing any prior
+    /// backup at `dest`). When `in_scope_only` is true, out-of-scope history rows are pruned from
+    /// the backup copy without touching the live project.
+    pub fn backup_to(&self, dest: &Path, in_scope_only: bool) -> Result<u64> {
+        make_project_dir(dest)?;
+        let file_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error::InvalidInput(format!("{} isn't a valid backup path", dest.display())))?;
+        let tmp = dest.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+        if tmp.exists() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        let res = (|| -> Result<u64> {
+            let target =
+                tmp.to_str().ok_or_else(|| Error::InvalidInput(format!("{} isn't valid UTF-8", tmp.display())))?;
+            self.conn.execute("VACUUM INTO ?1", [target])?;
+            let copy = Connection::open(&tmp)?;
+            copy.execute("DELETE FROM meta WHERE key IN (?1, ?2)", [crate::proxy::STATE_KEY, crate::oob::STATE_KEY])?;
+            copy.execute_batch(
+                "UPDATE jobs SET state = 'failed', error = 'still running when the backup was taken',
+                     finished_time = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE state IN ('queued', 'running', 'stopping');
+                 UPDATE fuzz_runs SET state = 'failed', error = 'still running when the backup was taken',
+                     finished_time = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE state IN ('queued', 'running', 'stopping');
+                 UPDATE ws_connections SET state = 'closed', error = COALESCE(error, 'still open when the backup was taken'),
+                     closed_time = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE state = 'open';
+                 UPDATE sse_streams SET state = 'closed', ended = 'stopped',
+                     error = COALESCE(error, 'still open when the backup was taken'),
+                     closed_time = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE state = 'open';",
+            )?;
+            if in_scope_only {
+                let scope: crate::proxy::config::Scope = self.setting(crate::proxy::config::SCOPE_KEY)?;
+                let compiled = scope.compile()?;
+                copy.execute("DELETE FROM history WHERE error LIKE 'out of scope%'", [])?;
+                if !scope.include.is_empty() || !scope.exclude.is_empty() {
+                    let hosts: Vec<String> = {
+                        let mut stmt = copy.prepare("SELECT DISTINCT host FROM history")?;
+                        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                        let mut out = Vec::new();
+                        for h in rows {
+                            out.push(h?);
+                        }
+                        out
+                    };
+                    for host in hosts {
+                        if !compiled.allows(&host) {
+                            copy.execute("DELETE FROM history WHERE host = ?1", [&host])?;
+                        }
+                    }
+                }
+                copy.execute_batch("VACUUM;")?;
+            }
+            drop(copy);
+            owner_only(&tmp);
+            if let Err(e) = std::fs::rename(&tmp, dest) {
+                if dest.exists() {
+                    std::fs::remove_file(dest)?;
+                    std::fs::rename(&tmp, dest)?;
+                } else {
+                    return Err(e.into());
+                }
+            }
+            owner_only(dest);
+            Ok(std::fs::metadata(dest)?.len())
+        })();
+        if res.is_err() && tmp.exists() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         // SQLite only says "unable to open database file" here; name the folder instead, resolved,
         // since a relative path depends on the directory the CLI was started from.
@@ -850,6 +925,9 @@ impl Store {
         }
         if version < 26 {
             add_missing_columns(&self.conn, SCHEMA_V26)?;
+        }
+        if version < 27 {
+            self.conn.execute_batch(crate::js_recon::SCHEMA)?;
         }
         if version < SCHEMA_VERSION {
             self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -3385,5 +3463,44 @@ mod tests {
         // A revision is short, and tells records apart.
         assert_eq!(revision(&[1]).len(), 16);
         assert_ne!(revision(&[1]), revision(&[2]));
+    }
+
+    #[test]
+    fn backup_to_writes_consistent_copy_and_respects_in_scope_only() {
+        let dir = std::env::temp_dir().join(format!("bp-store-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.bpdb");
+        let backup = dir.join("p.bpdb.backup");
+        let store = Store::open(&path).unwrap();
+        let in_scope_target = Target::from_url("https://app.example.com").unwrap();
+        let out_scope_target = Target::from_url("https://cdn.other.test").unwrap();
+        store
+            .record(&Capture::new("proxy", &in_scope_target, b"GET /in HTTP/1.1\r\nHost: app.example.com\r\n\r\n", None, None, None))
+            .unwrap();
+        store
+            .record(&Capture::new("proxy", &out_scope_target, b"GET /out HTTP/1.1\r\nHost: cdn.other.test\r\n\r\n", None, None, None))
+            .unwrap();
+        let scope = crate::proxy::config::Scope { include: vec!["^app\\.example\\.com$".into()], ..Default::default() };
+        store.set_setting(crate::proxy::config::SCOPE_KEY, &scope).unwrap();
+        store.meta_set(crate::proxy::STATE_KEY, Some("{\"pid\":999}")).unwrap();
+
+        let bytes = store.backup_to(&backup, false).unwrap();
+        assert!(bytes > 0 && backup.exists());
+        {
+            let copy = Store::open(&backup).unwrap();
+            assert_eq!(copy.count().unwrap(), 2);
+            assert_eq!(copy.meta_get(crate::proxy::STATE_KEY).unwrap(), None);
+        }
+
+        let bytes_scoped = store.backup_to(&backup, true).unwrap();
+        assert!(bytes_scoped > 0 && backup.exists());
+        {
+            let copy = Store::open(&backup).unwrap();
+            assert_eq!(copy.count().unwrap(), 1);
+        }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

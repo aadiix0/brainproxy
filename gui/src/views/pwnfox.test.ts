@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_PWNFOX,
+  isColorTag,
+  nonColorTags,
   pwnfoxColor,
   pwnfoxColorFromTags,
   pwnfoxFrom,
@@ -29,12 +31,31 @@ test("pwnfoxSetArgs builds CLI arguments for partial and full updates", () => {
   ]);
 });
 
-test("pwnfoxColor and pwnfoxColorFromTags validate known colors", () => {
+test("pwnfoxColor and pwnfoxColorFromTags validate known colors and cyan/turquoise aliases", () => {
   assert.equal(pwnfoxColor("Blue"), "blue");
   assert.equal(pwnfoxColor(" turquoise "), "turquoise");
+  assert.equal(pwnfoxColor("cyan"), "cyan");
+  assert.equal(pwnfoxColor("teal"), "turquoise");
+  assert.equal(pwnfoxColor("aqua"), "turquoise");
+  assert.equal(pwnfoxColor("turqoise"), "turquoise");
   assert.equal(pwnfoxColor("evil-class"), null);
   assert.equal(pwnfoxColorFromTags(["highlight", "pwnfox:red"]), "red");
+  assert.equal(pwnfoxColorFromTags(["pwnfox:teal"]), "turquoise");
   assert.equal(pwnfoxColorFromTags(["pwnfox:unknown", "other"]), null);
+});
+
+test("isColorTag and nonColorTags strip pwnfox/highlight color tags while keeping operational tags", () => {
+  assert.equal(isColorTag("pwnfox:blue"), true);
+  assert.equal(isColorTag("pwnfox:orange"), true);
+  assert.equal(isColorTag("highlight"), true);
+  assert.equal(isColorTag("highlight:cyan"), true);
+  assert.equal(isColorTag("script-answer"), false);
+  assert.equal(isColorTag("idor"), false);
+  assert.deepEqual(
+    nonColorTags(["pwnfox:blue", "highlight", "highlight:orange", "script-answer", "idor"]),
+    ["script-answer", "idor"],
+  );
+  assert.deepEqual(nonColorTags(undefined), []);
 });
 
 test("pwnfoxRowClass and pwnfoxTagLabel format rows and tags", () => {

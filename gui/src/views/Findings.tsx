@@ -5,7 +5,9 @@ import { ask, confirm } from "../ui/Confirm";
 import { Menu, type MenuItem, useMenu } from "../ui/Menu";
 import { chooseSave } from "../ui/chooseSave.ts";
 import { saveFailure } from "../ui/savePath.ts";
+import { copyAsCurl } from "../ui/CurlDialog";
 import { HttpView } from "../ui/HttpView";
+import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
 import { useActions } from "../ui/useActions.ts";
@@ -838,6 +840,36 @@ export function FindingsView({ active }: { active: boolean }) {
     return s;
   };
 
+  const findingMsgContext = (isResponse: boolean) => {
+    if (!finding || !entry) return [];
+    const reqText = bodyText(entry.request);
+    const reqBin = isBinary(entry.request);
+    const target = originOf(entry.url);
+    return buildMessageContextMenu({
+      isResponse,
+      onSendToReplay: () => void sendToReplay(),
+      onSendToAuthAnalyzer: () => app.sendToAuthAnalyzer(entry.id),
+      onSendToOrganiser: (collectionId) =>
+        app.sendToOrganiser({
+          rawRequest: reqText,
+          rawResponse: rawResponse(entry),
+          binary: reqBin,
+          target,
+          url: finding.url,
+          tool: "Findings",
+          statusCode: entry.response?.status ?? null,
+          notes: `${finding.name} (${finding.risk})`,
+          historyId: entry.id,
+          collectionId,
+        }),
+      organiserCollections: app.organiser.collections,
+      onSendToFuzzer: () => app.sendToFuzzer({ raw: reqText, binary: reqBin, target }),
+      onSendToAccess: () => app.sendToAccess([{ id: entry.id, method: finding.method || "GET", url: finding.url }]),
+      onCopyUrl: () => navigator.clipboard?.writeText(finding.url).then(() => app.toast("URL copied")),
+      onCopyAsCurl: () => copyAsCurl(reqText, target, reqBin, app.toast),
+    });
+  };
+
   return (
     <div className="col fill">
       <div className="toolbar">
@@ -1376,10 +1408,26 @@ export function FindingsView({ active }: { active: boolean }) {
                 title={reqRanges.marked ? `Request · ${reqRanges.marked} marked` : "Request"}
                 value={entry ? bodyText(entry.request) : ""}
                 binary={isBinary(entry?.request)}
+                target={entry ? originOf(entry.url) : originOf(finding.url)}
                 placeholder="No recorded request"
                 ranges={reqRanges.ranges}
+                onSendToDecoder={app.sendToDecoder}
+                onSendToComparer={app.sendToComparer}
+                contextMenu={() => findingMsgContext(false)}
+                onToast={app.toast}
               />
-              <HttpView title="Response" value={entry ? rawResponse(entry) : ""} binary={isBinary(entry?.response?.body)} placeholder="" highlight={finding.evidence} />
+              <HttpView
+                title="Response"
+                isResponse
+                value={entry ? rawResponse(entry) : ""}
+                binary={isBinary(entry?.response?.body)}
+                placeholder=""
+                highlight={finding.evidence}
+                onSendToDecoder={app.sendToDecoder}
+                onSendToComparer={app.sendToComparer}
+                contextMenu={() => findingMsgContext(true)}
+                onToast={app.toast}
+              />
             </Split>
           </Split>
         ) : (

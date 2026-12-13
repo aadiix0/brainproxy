@@ -16,8 +16,10 @@ import {
   type Risk,
 } from "../api";
 import { originOf, useApp } from "../store";
+import { copyAsCurl } from "../ui/CurlDialog";
 import { DataTable, type Column } from "../ui/DataTable";
 import { HttpView } from "../ui/HttpView";
+import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
 import { Icon } from "../ui/Icons";
 import { Split } from "../ui/Split";
 import { eventText, trailLine, type Trail } from "./findingsFilter.ts";
@@ -262,12 +264,11 @@ export function FeedOverlay({
           finding: f.id,
           origin: { view: "findings", label: `Finding #${f.id}` },
         });
-        onClose();
       })
       .catch((e) => app.toast(e.message, "error"));
   };
 
-  const sendIssueToOrganiser = () => {
+  const sendIssueToOrganiser = (collectionId?: string) => {
     const f = detail ?? selectedSummary;
     if (!f) return;
     if (f.history_id == null) {
@@ -286,9 +287,38 @@ export function FeedOverlay({
           statusCode: h.entry.response?.status ?? null,
           notes: `${f.name} (${f.risk})`,
           historyId: f.history_id ?? undefined,
+          collectionId,
         });
       })
       .catch((e) => app.toast(e.message, "error"));
+  };
+
+  const issueMsgContext = (isResponse: boolean) => {
+    const f = detail ?? selectedSummary;
+    if (!f) return [];
+    const hasHist = f.history_id != null;
+    const rawReq = entry ? bodyText(entry.request) : "";
+    const binReq = isBinary(entry?.request);
+    const target = entry ? originOf(entry.url) : originOf(f.url);
+    return buildMessageContextMenu({
+      isResponse,
+      onSendToReplay: hasHist ? sendIssueToReplay : undefined,
+      onSendToOrganiser: hasHist ? (colId) => sendIssueToOrganiser(colId) : undefined,
+      organiserCollections: app.organiser.collections,
+      onSendToAuthAnalyzer: hasHist ? () => app.sendToAuthAnalyzer(f.history_id!) : undefined,
+      onSendToFuzzer:
+        hasHist && entry
+          ? () => app.sendToFuzzer({ raw: rawReq, binary: binReq, target })
+          : undefined,
+      onSendToAccess: hasHist
+        ? () => app.sendToAccess([{ id: f.history_id!, method: f.method || "GET", url: f.url }])
+        : undefined,
+      onCopyUrl: () => navigator.clipboard?.writeText(f.url).then(() => app.toast("URL copied")),
+      onCopyAsCurl:
+        hasHist && entry
+          ? () => copyAsCurl(rawReq, target, binReq, app.toast)
+          : undefined,
+    });
   };
 
   const copyAdvisory = () => {
@@ -380,11 +410,6 @@ export function FeedOverlay({
     [],
   );
 
-  const errorEventCount = useMemo(
-    () => app.feedEvents.filter((e) => e.level === "error" || e.level === "warning").length,
-    [app.feedEvents],
-  );
-
   return (
     <div
       className="feed-overlay-backdrop"
@@ -395,7 +420,7 @@ export function FeedOverlay({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="feed-overlay-panel">
+      <div className="feed-overlay-panel feed-drawer">
         <header className="feed-overlay-head">
           <div className="feed-overlay-title-group">
             <span className="feed-overlay-icon" aria-hidden="true">
@@ -406,8 +431,8 @@ export function FeedOverlay({
             </h2>
             <span className="feed-overlay-subtitle muted">
               {activeTab === "issues"
-                ? "All issues found by the scanner and manual triage"
-                : "Errors, proxy warnings, failed jobs, and operational events"}
+                ? `Showing ${filteredIssues.length} of ${findings.length} issues`
+                : `Showing ${filteredEvents.length} of ${app.feedEvents.length} events`}
             </span>
           </div>
           <div className="feed-overlay-head-actions">
@@ -586,7 +611,7 @@ export function FeedOverlay({
                           type="button"
                           className="btn small"
                           disabled={selectedSummary.history_id == null}
-                          onClick={sendIssueToOrganiser}
+                          onClick={() => sendIssueToOrganiser()}
                           title="Save this finding's request to Organiser"
                         >
                           Organiser
@@ -700,8 +725,12 @@ export function FeedOverlay({
                       title={`Request${selectedSummary.history_id != null ? ` #${selectedSummary.history_id}` : ""}`}
                       value={entry ? bodyText(entry.request) : ""}
                       binary={isBinary(entry?.request)}
+                      target={entry ? originOf(entry.url) : originOf(selectedSummary.url)}
                       highlight={detail?.attack || selectedSummary.param || undefined}
                       placeholder={selectedSummary.history_id == null ? "No recorded request for this finding." : "Loading request…"}
+                      onSendToDecoder={app.sendToDecoder}
+                      onSendToComparer={app.sendToComparer}
+                      contextMenu={() => issueMsgContext(false)}
                       onToast={app.toast}
                     />
                   ) : detailTab === "response" ? (
@@ -712,6 +741,9 @@ export function FeedOverlay({
                       binary={isBinary(entry?.response?.body)}
                       highlight={detail?.evidence || selectedSummary.evidence || undefined}
                       placeholder={selectedSummary.history_id == null ? "No recorded response for this finding." : "Loading response…"}
+                      onSendToDecoder={app.sendToDecoder}
+                      onSendToComparer={app.sendToComparer}
+                      contextMenu={() => issueMsgContext(true)}
                       onToast={app.toast}
                     />
                   ) : (
@@ -907,31 +939,6 @@ export function FeedOverlay({
             </div>
           </>
         )}
-
-        <footer className="feed-overlay-foot">
-          <button
-            type="button"
-            className={`feed-foot-tab${activeTab === "events" ? " on" : ""}`}
-            onClick={() => setActiveTab("events")}
-          >
-            Event log ({errorEventCount > 0 ? errorEventCount : app.feedEvents.length})
-            {unreadErrors > 0 && <span className="feed-tab-dot err" />}
-          </button>
-          <button
-            type="button"
-            className={`feed-foot-tab${activeTab === "issues" ? " on" : ""}`}
-            onClick={() => setActiveTab("issues")}
-          >
-            All issues ({findings.length})
-            {unreadIssues > 0 && <span className="feed-tab-dot" />}
-          </button>
-          <span className="grow" />
-          <span className="muted small">
-            {activeTab === "issues"
-              ? `Showing ${filteredIssues.length} of ${findings.length} issues`
-              : `Showing ${filteredEvents.length} of ${app.feedEvents.length} events`}
-          </span>
-        </footer>
       </div>
     </div>
   );

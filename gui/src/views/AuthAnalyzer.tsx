@@ -6,6 +6,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { bodyText, hostOf, MAX_BODY, pathOf, rawResponse, run, type Body, type HistoryEntry, type HistoryItem } from "../api";
 import { originOf, organiserMenuItems, useApp } from "../store";
 import { HttpView } from "../ui/HttpView";
+import { buildMessageContextMenu } from "../ui/httpContextMenu";
 import { Menu, useMenu, type MenuItem } from "../ui/Menu";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
@@ -298,6 +299,34 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
       }
     };
   }, [dbLoaded, project, rows, processedHistoryIds]);
+
+  // Immediately flush any pending debounced Auth Analyzer writes before backups or project close.
+  useEffect(() => {
+    const onFlush = (e: Event) => {
+      const ce = e as CustomEvent<{ project?: string; promises?: Promise<unknown>[] }>;
+      if (ce.detail?.project && ce.detail.project !== project) return;
+      if (rowsSaveTimerRef.current) {
+        clearTimeout(rowsSaveTimerRef.current);
+        rowsSaveTimerRef.current = null;
+      }
+      if (configDirtyRef.current && latestConfigJsonRef.current) {
+        configDirtyRef.current = false;
+        const p = run(["auth-analyzer", "save"], { project, stdin: latestConfigJsonRef.current })
+          .then(() => {})
+          .catch(() => {});
+        ce.detail?.promises?.push(p);
+      }
+      if (rowsDirtyRef.current && latestRowsJsonRef.current) {
+        rowsDirtyRef.current = false;
+        const p = run(["auth-analyzer", "save-rows"], { project, stdin: latestRowsJsonRef.current })
+          .then(() => {})
+          .catch(() => {});
+        ce.detail?.promises?.push(p);
+      }
+    };
+    window.addEventListener("brainproxy:flush-project", onFlush);
+    return () => window.removeEventListener("brainproxy:flush-project", onFlush);
+  }, [project]);
 
   const askForTokenInput = useCallback((sessionName: string, tokenName: string): Promise<string | null> => {
     return new Promise((resolve) => {
@@ -701,7 +730,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
       .then((entry) => {
         if (entry?.entry) {
           enqueueAnalysis(entry.entry, true);
-          app.toast(`Sent request #${entry.id} to Auth Analyzer`);
+          app.toast(`Sent request #${entry.id} to Auth Analyzer`, "info", () => app.setTab("authAnalyzer"));
         }
       })
       .catch((e) => {
@@ -2665,6 +2694,7 @@ function MessageTabsPane({
   onSendToDecoder: (text: string) => void;
   onSendToComparer: (text: string) => void;
 }) {
+  const app = useApp();
   const validTab =
     activeSessionTab === "original" || sessions.some((s) => s.id === activeSessionTab)
       ? activeSessionTab
@@ -2673,6 +2703,8 @@ function MessageTabsPane({
   const sessResult = validTab !== "original" ? row.responses[validTab] : undefined;
   const sessObj = validTab !== "original" ? sessions.find((s) => s.id === validTab) : undefined;
   const rawText = getPaneText(row, validTab, activeSubTab);
+  const reqRaw = getPaneText(row, validTab, "request");
+  const respRaw = getPaneText(row, validTab, "response");
   const infoNotice =
     validTab === "original"
       ? activeSubTab === "response" && row.infoText
@@ -2740,6 +2772,47 @@ function MessageTabsPane({
           onToast={onToast}
           onSendToDecoder={onSendToDecoder}
           onSendToComparer={onSendToComparer}
+          contextMenu={({ isResponse }) =>
+            buildMessageContextMenu({
+              isResponse,
+              onSendToReplay: reqRaw
+                ? () =>
+                    app.sendToRepeater({
+                      title: `${row.method} ${pathOf(row.url)}${sessObj ? ` (${sessObj.name})` : ""}`,
+                      target: originOf(row.url),
+                      raw: reqRaw,
+                    })
+                : undefined,
+              onSendToOrganiser: reqRaw
+                ? (collectionId) =>
+                    app.sendToOrganiser({
+                      rawRequest: reqRaw,
+                      rawResponse: respRaw,
+                      target: originOf(row.url),
+                      url: row.url,
+                      tool: "Auth Analyzer",
+                      statusCode: validTab === "original" ? row.originalStatus : sessResult?.status ?? null,
+                      historyId: row.historyId ?? undefined,
+                      collectionId,
+                    })
+                : undefined,
+              organiserCollections: app.organiser.collections,
+              onSendToFuzzer: reqRaw
+                ? () => app.sendToFuzzer({ target: originOf(row.url), raw: reqRaw })
+                : undefined,
+              onSendToAccess:
+                row.historyId != null
+                  ? () => app.sendToAccess([{ id: row.historyId!, method: row.method, url: row.url }])
+                  : undefined,
+              onCreateFinding: () =>
+                app.newFinding({
+                  method: row.method,
+                  url: row.url,
+                  history: row.historyId != null ? [row.historyId] : [],
+                }),
+              onCopyUrl: () => navigator.clipboard.writeText(row.url),
+            })
+          }
         />
       ) : (
         <div className="empty">No {activeSubTab} captured for this session.</div>

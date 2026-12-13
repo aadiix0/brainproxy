@@ -39,59 +39,229 @@ export function reorderTabs<T extends { key: number }>(tabs: T[], fromKey: numbe
   return next;
 }
 
-/** Reorders `tabs` consistently with visual group clustering in the strip. */
-export function reorderTabsInStrip<T extends { key: number; group?: string; color?: string }>(
+export const REPLAY_INBOX_ID = "inbox";
+
+export function tabFolderId(t: { folder?: string }): string {
+  const f = t.folder?.trim();
+  return f || REPLAY_INBOX_ID;
+}
+
+export function tabsInFolder<T extends { folder?: string }>(tabs: T[], folderId: string): T[] {
+  const want = folderId?.trim() || REPLAY_INBOX_ID;
+  return tabs.filter((t) => tabFolderId(t) === want);
+}
+
+/** Reorders `tabs` consistently with visual group clustering in the strip, with optional explicit before/after side. */
+export function reorderTabsInStrip<T extends { key: number; group?: string; color?: string; folder?: string }>(
   tabs: T[],
   fromKey: number,
   toKey: number,
+  side?: "before" | "after",
 ): T[] {
   if (fromKey === toKey) return tabs;
   const fromTab = tabs.find((t) => t.key === fromKey);
   const toTab = tabs.find((t) => t.key === toKey);
   if (!fromTab || !toTab) return tabs;
 
-  // Normalize underlying list to the visual group-clustered order first so splicing lands accurately.
+  const targetFolder = tabFolderId(toTab);
+  // Normalize underlying list to the visual group-clustered order within each folder so splicing lands accurately.
   const visual = flattenStripOrder(tabs);
   const fromIdx = visual.findIndex((t) => t.key === fromKey);
   const toIdx = visual.findIndex((t) => t.key === toKey);
   if (fromIdx < 0 || toIdx < 0) return tabs;
 
-  const updatedMoved: T = (fromTab.group?.trim() || "") !== (toTab.group?.trim() || "")
-    ? { ...fromTab, group: toTab.group?.trim() || undefined }
-    : fromTab;
+  const targetGroup = toTab.group?.trim() || undefined;
+  const updatedMoved: T = {
+    ...fromTab,
+    group: targetGroup,
+    folder: targetFolder === REPLAY_INBOX_ID ? undefined : targetFolder,
+  };
 
   const next = [...visual];
   next.splice(fromIdx, 1);
   const insertIdx = next.findIndex((t) => t.key === toKey);
-  const targetPos = fromIdx < toIdx ? insertIdx + 1 : insertIdx;
+  const targetPos = side ? (side === "after" ? insertIdx + 1 : insertIdx) : fromIdx < toIdx ? insertIdx + 1 : insertIdx;
   next.splice(Math.max(0, targetPos), 0, updatedMoved);
   return next;
 }
 
-export function moveTabToGroup<T extends { key: number; group?: string }>(
+/** Moves a tab to the end of its folder (or another folder), optionally ungrouping it (e.g., dragging out of a group). */
+export function moveTabToEndOfFolder<T extends { key: number; group?: string; folder?: string }>(
+  tabs: T[],
+  tabKey: number,
+  folderId: string,
+  ungroup = true,
+): T[] {
+  const target = tabs.find((t) => t.key === tabKey);
+  if (!target) return tabs;
+  const cleanFolder = folderId.trim() || REPLAY_INBOX_ID;
+  const updated: T = {
+    ...target,
+    folder: cleanFolder === REPLAY_INBOX_ID ? undefined : cleanFolder,
+    ...(ungroup ? { group: undefined } : {}),
+  };
+  const without = flattenStripOrder(tabs).filter((t) => t.key !== tabKey);
+  return [...without, updated];
+}
+
+export function moveTabToGroup<T extends { key: number; group?: string; folder?: string }>(
   tabs: T[],
   tabKey: number,
   groupName: string | undefined,
+  folderId?: string,
 ): T[] {
   const cleanGroup = groupName?.trim() || undefined;
   const target = tabs.find((t) => t.key === tabKey);
   if (!target) return tabs;
-  const updated: T = { ...target, group: cleanGroup };
+  const effectiveFolder = folderId ? (folderId.trim() || REPLAY_INBOX_ID) : tabFolderId(target);
+  const updated: T = {
+    ...target,
+    group: cleanGroup,
+    folder: effectiveFolder === REPLAY_INBOX_ID ? undefined : effectiveFolder,
+  };
   const without = tabs.filter((t) => t.key !== tabKey);
   if (!cleanGroup) return [...without, updated];
   let lastIdx = -1;
   without.forEach((t, i) => {
-    if (t.group?.trim() === cleanGroup) lastIdx = i;
+    if (t.group?.trim() === cleanGroup && tabFolderId(t) === effectiveFolder) lastIdx = i;
   });
   if (lastIdx >= 0) {
     const next = [...without];
     next.splice(lastIdx + 1, 0, updated);
     return next;
   }
-  return tabs.map((t) => (t.key === tabKey ? updated : t));
+  return [...without, updated];
 }
 
-function flattenStripOrder<T extends { key: number; group?: string }>(tabs: T[]): T[] {
+/** Moves a single tab into a folder (and optionally a group inside it). */
+export function moveTabToFolder<T extends { key: number; group?: string; folder?: string }>(
+  tabs: T[],
+  tabKey: number,
+  folderId: string,
+  groupName?: string | null,
+): T[] {
+  const target = tabs.find((t) => t.key === tabKey);
+  if (!target) return tabs;
+  const nextGroup = groupName === undefined ? target.group : groupName?.trim() || undefined;
+  return moveTabToGroup(tabs, tabKey, nextGroup, folderId);
+}
+
+/** Moves every tab of `groupName` inside `fromFolderId` into `toFolderId` (appended after existing tabs). */
+export function moveGroupToFolder<T extends { key: number; group?: string; folder?: string }>(
+  tabs: T[],
+  groupName: string,
+  fromFolderId: string,
+  toFolderId: string,
+): T[] {
+  const cleanGroup = groupName.trim();
+  const fromF = fromFolderId.trim() || REPLAY_INBOX_ID;
+  const toF = toFolderId.trim() || REPLAY_INBOX_ID;
+  if (!cleanGroup || fromF === toF) return tabs;
+  const normTo = toF === REPLAY_INBOX_ID ? undefined : toF;
+  const moving: T[] = [];
+  const rest: T[] = [];
+  for (const t of tabs) {
+    if (t.group?.trim() === cleanGroup && tabFolderId(t) === fromF) {
+      moving.push({ ...t, folder: normTo });
+    } else {
+      rest.push(t);
+    }
+  }
+  if (moving.length === 0) return tabs;
+  return [...rest, ...moving];
+}
+
+/** Reorders a whole group cluster in `folderId` before or after `targetKey` or `targetGroup`. */
+export function reorderGroupInStrip<T extends { key: number; group?: string; folder?: string }>(
+  tabs: T[],
+  folderId: string,
+  fromGroupName: string,
+  target: { tabKey?: number; groupName?: string; toEnd?: boolean },
+  side: "before" | "after" = "before",
+): T[] {
+  const cleanFrom = fromGroupName.trim();
+  const fId = folderId.trim() || REPLAY_INBOX_ID;
+  if (!cleanFrom) return tabs;
+  if (target.groupName && target.groupName.trim() === cleanFrom) return tabs;
+
+  const visual = flattenStripOrder(tabs);
+  const moving = visual.filter((t) => tabFolderId(t) === fId && t.group?.trim() === cleanFrom);
+  if (moving.length === 0) return tabs;
+  const movingKeys = new Set(moving.map((t) => t.key));
+  const rest = visual.filter((t) => !movingKeys.has(t.key));
+
+  if (target.toEnd) {
+    return [...rest, ...moving];
+  }
+  let idx = -1;
+  if (target.groupName) {
+    const tg = target.groupName.trim();
+    if (side === "after") {
+      rest.forEach((t, i) => {
+        if (tabFolderId(t) === fId && t.group?.trim() === tg) idx = i;
+      });
+      if (idx >= 0) idx += 1;
+    } else {
+      idx = rest.findIndex((t) => tabFolderId(t) === fId && t.group?.trim() === tg);
+    }
+  } else if (target.tabKey != null) {
+    idx = rest.findIndex((t) => t.key === target.tabKey);
+    if (idx >= 0 && side === "after") idx += 1;
+  }
+  if (idx < 0) return [...rest, ...moving];
+  const next = [...rest];
+  next.splice(idx, 0, ...moving);
+  return next;
+}
+
+export interface FolderTreeGroup<T> {
+  name: string;
+  colorCss: string;
+  bgCss: string;
+  tabs: T[];
+}
+
+export interface FolderTreeView<T> {
+  groups: FolderTreeGroup<T>[];
+  ungrouped: T[];
+  totalCount: number;
+}
+
+/** Builds a tree of groups (with their member tabs) and standalone tabs inside a single folder. */
+export function buildFolderTree<T extends { key: number; group?: string; color?: string; folder?: string }>(
+  tabs: T[],
+  folderId: string,
+  emptyGroups: string[] = [],
+): FolderTreeView<T> {
+  const scoped = tabsInFolder(tabs, folderId);
+  const groups: FolderTreeGroup<T>[] = [];
+  const emitted = new Set<string>();
+  const ungrouped: T[] = [];
+
+  for (const t of scoped) {
+    const g = t.group?.trim();
+    if (!g) {
+      ungrouped.push(t);
+      continue;
+    }
+    if (emitted.has(g)) continue;
+    emitted.add(g);
+    const members = scoped.filter((x) => x.group?.trim() === g);
+    const explicit = members.map((m) => m.color).find(Boolean);
+    const pal = groupColorPalette(g, explicit);
+    groups.push({ name: g, colorCss: pal.css, bgCss: pal.bg, tabs: members });
+  }
+  for (const raw of emptyGroups) {
+    const g = raw.trim();
+    if (!g || emitted.has(g)) continue;
+    emitted.add(g);
+    const pal = groupColorPalette(g);
+    groups.push({ name: g, colorCss: pal.css, bgCss: pal.bg, tabs: [] });
+  }
+  return { groups, ungrouped, totalCount: scoped.length };
+}
+
+function flattenStripOrder<T extends { key: number; group?: string; folder?: string }>(tabs: T[]): T[] {
   const out: T[] = [];
   const emitted = new Set<string>();
   for (const t of tabs) {
@@ -100,10 +270,11 @@ function flattenStripOrder<T extends { key: number; group?: string }>(tabs: T[])
       out.push(t);
       continue;
     }
-    if (emitted.has(g)) continue;
-    emitted.add(g);
+    const key = `${tabFolderId(t)}\0${g}`;
+    if (emitted.has(key)) continue;
+    emitted.add(key);
     for (const m of tabs) {
-      if (m.group?.trim() === g) out.push(m);
+      if (m.group?.trim() === g && tabFolderId(m) === tabFolderId(t)) out.push(m);
     }
   }
   return out;
@@ -163,19 +334,19 @@ export function distinctGroups<T extends { group?: string }>(tabs: T[], emptyGro
 }
 
 export const GROUP_PALETTE = [
-  { id: "purple", css: "oklch(0.65 0.20 290)", bg: "color-mix(in srgb, oklch(0.65 0.20 290) 24%, transparent)" },
-  { id: "pink",   css: "oklch(0.68 0.22 350)", bg: "color-mix(in srgb, oklch(0.68 0.22 350) 24%, transparent)" },
-  { id: "red",    css: "oklch(0.65 0.22 25)",  bg: "color-mix(in srgb, oklch(0.65 0.22 25) 24%, transparent)" },
-  { id: "teal",   css: "oklch(0.70 0.16 185)", bg: "color-mix(in srgb, oklch(0.70 0.16 185) 24%, transparent)" },
-  { id: "amber",  css: "oklch(0.76 0.18 75)",  bg: "color-mix(in srgb, oklch(0.76 0.18 75) 24%, transparent)" },
-  { id: "blue",   css: "oklch(0.68 0.18 245)", bg: "color-mix(in srgb, oklch(0.68 0.18 245) 24%, transparent)" },
-  { id: "cyan",   css: "oklch(0.72 0.15 210)", bg: "color-mix(in srgb, oklch(0.72 0.15 210) 24%, transparent)" },
+  { id: "purple", css: "#7c5cff", bg: "color-mix(in srgb, #7c5cff 30%, var(--panel))" },
+  { id: "pink",   css: "#d9468f", bg: "color-mix(in srgb, #d9468f 30%, var(--panel))" },
+  { id: "red",    css: "#e11d48", bg: "color-mix(in srgb, #e11d48 30%, var(--panel))" },
+  { id: "teal",   css: "#0d9488", bg: "color-mix(in srgb, #0d9488 30%, var(--panel))" },
+  { id: "amber",  css: "#d97706", bg: "color-mix(in srgb, #d97706 30%, var(--panel))" },
+  { id: "blue",   css: "#3b82f6", bg: "color-mix(in srgb, #3b82f6 30%, var(--panel))" },
+  { id: "gray",   css: "#64748b", bg: "color-mix(in srgb, #64748b 28%, var(--panel))" },
 ];
 
 export function groupColorPalette(groupName: string, explicitColor?: string): { css: string; bg: string } {
   if (explicitColor) {
     const css = tabColorCss(explicitColor) || explicitColor;
-    return { css, bg: `color-mix(in srgb, ${css} 24%, transparent)` };
+    return { css, bg: `color-mix(in srgb, ${css} 30%, var(--panel))` };
   }
   let hash = 0;
   for (let i = 0; i < groupName.length; i++) {
@@ -330,6 +501,8 @@ export interface RepeaterLayoutPrefs {
   drawerPanel: DrawerPanel;
   drawerWidth: number;
   headerCollapsed: boolean;
+  tabsExpanded: boolean;
+  sidebarOpen: boolean;
   collapsedGroups: Record<string, boolean>;
   emptyGroups: string[];
 }
@@ -340,6 +513,8 @@ export const DEFAULT_REPEATER_LAYOUT: RepeaterLayoutPrefs = {
   drawerPanel: "inspector",
   drawerWidth: 360,
   headerCollapsed: false,
+  tabsExpanded: false,
+  sidebarOpen: false,
   collapsedGroups: {},
   emptyGroups: [],
 };
@@ -363,7 +538,9 @@ export function loadRepeaterLayout(): RepeaterLayoutPrefs {
       drawerDock: p.drawerDock === "tabs" || p.drawerDock === "stacked" ? p.drawerDock : "closed",
       drawerPanel: p.drawerPanel === "notes" || p.drawerPanel === "actions" ? p.drawerPanel : "inspector",
       drawerWidth: typeof p.drawerWidth === "number" ? clampDrawerWidth(p.drawerWidth) : 360,
-      headerCollapsed: Boolean(p.headerCollapsed),
+      headerCollapsed: false,
+      tabsExpanded: Boolean(p.tabsExpanded),
+      sidebarOpen: Boolean(p.sidebarOpen),
       collapsedGroups,
       emptyGroups,
     };

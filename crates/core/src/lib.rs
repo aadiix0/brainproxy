@@ -24,6 +24,7 @@ pub mod har_export;
 pub mod hooks;
 pub mod http;
 pub mod jobs;
+pub mod js_recon;
 pub mod oauth;
 pub mod oob;
 pub mod poc;

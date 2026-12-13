@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { requestFileArg, withRequestFile } from "./src/requestFiles.ts";
+import { handleBridgeJsCli } from "./src/jsBridgeStore.ts";
 
 // Dev-only bridge so the UI also runs in a plain browser (`npm run dev`): POST /api/cli runs
 // the brainproxy CLI the same way the Tauri `cli` command does. It answers only requests
@@ -953,6 +954,41 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
         return { ok: false, command: cmd, error: { kind: "invalid_input", message: String(e) } };
       }
     }
+  }
+
+  if (sub === "js") {
+    const store = mockHistory.get(project) ?? { nextId: 1, entries: [] };
+    mockHistory.set(project, store);
+    const recordManual = (url: string, referer: string | null, body: string) => {
+      const id = store.nextId++;
+      let host = "example.test";
+      let path = "/";
+      try {
+        const u = new URL(url);
+        host = u.hostname;
+        path = `${u.pathname}${u.search}` || "/";
+      } catch {}
+      const reqHeaders = [`GET ${path} HTTP/1.1`, `Host: ${host}`, ...(referer ? [`Referer: ${referer}`] : [])];
+      store.entries.unshift({
+        id,
+        time: new Date().toISOString(),
+        host,
+        method: "GET",
+        url,
+        status: 200,
+        resp_content_type: "application/javascript; charset=utf-8",
+        resp_body_length: Buffer.byteLength(body, "utf8"),
+        title: null,
+        duration_ms: 0,
+        error: null,
+        note: null,
+        tags: [],
+        requestRaw: `${reqHeaders.join("\r\n")}\r\n\r\n`,
+        responseRaw: `HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`,
+      });
+      return id;
+    };
+    return handleBridgeJsCli(args, project, stdinText, store.entries, recordManual);
   }
 
   if (sub === "auth" && sub2 === "list") return { ok: true, command: cmd, data: { profiles: [] } };

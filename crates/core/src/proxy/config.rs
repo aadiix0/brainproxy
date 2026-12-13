@@ -23,13 +23,16 @@ pub const INTERCEPT_KEY: &str = "intercept";
 pub const AUTHZ_KEY: &str = "authz";
 pub const PWNFOX_KEY: &str = "pwnfox";
 pub const PWNFOX_HEADER: &str = "X-Pwnfox-Color";
+/// All recognized PwnFox/PwnFoxy container color request headers (case-insensitive).
+pub const PWNFOX_HEADERS: &[&str] = &[PWNFOX_HEADER, "X-PwnFoxy-Color"];
 
 fn default_true() -> bool {
     true
 }
 
-/// PwnFox browser container highlighting (`X-Pwnfox-Color`): reads the header on incoming proxy
-/// requests to color-code Traffic and Intercept rows, and optionally removes it before forwarding.
+/// PwnFox browser container highlighting (`X-Pwnfox-Color` / `X-PwnFoxy-Color`): reads the header
+/// on incoming proxy requests to color-code Traffic and Intercept rows, and optionally removes it
+/// before forwarding.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PwnFoxSettings {
     #[serde(default)]
@@ -47,10 +50,25 @@ impl Default for PwnFoxSettings {
 const PWNFOX_COLORS: &[&str] =
     &["blue", "turquoise", "cyan", "green", "yellow", "orange", "red", "pink", "purple", "magenta", "gray", "grey"];
 
-/// Extracts and normalizes the PwnFox container color from `X-Pwnfox-Color`, if recognized.
+/// True if `name` is any recognized PwnFox color header (`X-Pwnfox-Color` or `X-PwnFoxy-Color`).
+pub fn is_pwnfox_header(name: &str) -> bool {
+    PWNFOX_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
+/// Extracts and normalizes the PwnFox container color from `X-Pwnfox-Color` / `X-PwnFoxy-Color`,
+/// mapping common turquoise/cyan aliases (`teal`, `aqua`, `turqoise`) cleanly.
 pub fn pwnfox_color(headers: &[(String, String)]) -> Option<&'static str> {
-    let raw = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(PWNFOX_HEADER)).map(|(_, v)| v.trim())?;
-    PWNFOX_COLORS.iter().copied().find(|c| raw.eq_ignore_ascii_case(c))
+    let raw = headers.iter().find(|(k, _)| is_pwnfox_header(k)).map(|(_, v)| v.trim())?;
+    if let Some(exact) = PWNFOX_COLORS.iter().copied().find(|c| raw.eq_ignore_ascii_case(c)) {
+        return Some(exact);
+    }
+    if raw.eq_ignore_ascii_case("teal")
+        || raw.eq_ignore_ascii_case("aqua")
+        || raw.eq_ignore_ascii_case("turqoise")
+    {
+        return Some("turquoise");
+    }
+    None
 }
 
 /// Tag recorded on `history` rows for a PwnFox container color.
@@ -445,7 +463,15 @@ mod tests {
         let headers = |v: &str| vec![("Host".into(), "a.test".into()), ("x-pwnfox-color".into(), v.into())];
         assert_eq!(pwnfox_color(&headers("Blue")), Some("blue"));
         assert_eq!(pwnfox_color(&headers(" turquoise ")), Some("turquoise"));
+        assert_eq!(pwnfox_color(&headers("cyan")), Some("cyan"));
+        assert_eq!(pwnfox_color(&headers("teal")), Some("turquoise"));
+        assert_eq!(pwnfox_color(&headers("aqua")), Some("turquoise"));
+        assert_eq!(pwnfox_color(&headers("turqoise")), Some("turquoise"));
         assert_eq!(pwnfox_color(&headers("RED")), Some("red"));
+        assert_eq!(
+            pwnfox_color(&[("Host".into(), "a.test".into()), ("X-PwnFoxy-Color".into(), "turquoise".into())]),
+            Some("turquoise")
+        );
         assert_eq!(pwnfox_color(&headers("unknown")), None);
         assert_eq!(pwnfox_color(&[("Host".into(), "a.test".into())]), None);
         assert_eq!(pwnfox_tag("blue"), "pwnfox:blue");

@@ -46,7 +46,9 @@ export function pwnfoxSetArgs(patch: Partial<PwnFoxSettings>): string[] {
 export function pwnfoxColor(color: string | null | undefined): string | null {
   if (!color) return null;
   const c = color.trim().toLowerCase();
-  return COLOR_SET.has(c) ? c : null;
+  if (COLOR_SET.has(c)) return c;
+  if (c === "teal" || c === "aqua" || c === "turqoise") return "turquoise";
+  return null;
 }
 
 /** Extracts the PwnFox color from a history row's `tags` (`pwnfox:<color>`), if present. */
@@ -60,6 +62,20 @@ export function pwnfoxColorFromTags(tags: string[] | null | undefined): string |
   return null;
 }
 
+/** True for tags that solely represent row highlight, custom highlight title, or PwnFox container colors. */
+export function isColorTag(tag: string): boolean {
+  if (tag === "highlight") return true;
+  if (tag.startsWith("hl-title:")) return true;
+  if (tag.startsWith("pwnfox:")) return pwnfoxColor(tag.slice(7)) !== null;
+  if (tag.startsWith("highlight:")) return pwnfoxColor(tag.slice(10)) !== null;
+  return false;
+}
+
+/** Filters out row-color tags so the Traffic Notes column stays dedicated to user notes and operational tags. */
+export function nonColorTags(tags: string[] | null | undefined): string[] {
+  return (tags ?? []).filter((t) => !isColorTag(t));
+}
+
 /** Row CSS class combining manual highlight (`hl`) and PwnFox container tint (`pwnfox-<color>`). */
 export function pwnfoxRowClass(color: string | null | undefined, highlighted = false): string | undefined {
   const c = pwnfoxColor(color);
@@ -69,7 +85,7 @@ export function pwnfoxRowClass(color: string | null | undefined, highlighted = f
   return parts.length ? parts.join(" ") : undefined;
 }
 
-/** Formats a history tag for display in the Notes column. */
+/** Formats a history tag for display when tags are rendered explicitly. */
 export function pwnfoxTagLabel(tag: string): { text: string; color: string | null; title?: string } {
   if (tag.startsWith("pwnfox:")) {
     const color = pwnfoxColor(tag.slice(7));

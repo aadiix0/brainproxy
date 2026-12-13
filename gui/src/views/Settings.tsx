@@ -1820,18 +1820,43 @@ interface Engagement {
   rule: string;
 }
 
+function formatBackupBytes(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 function Project() {
   const [auto, setAuto] = useState(autoProxy);
   const app = useApp();
   const exec = useRunner();
   const [info, setInfo] = useState<{ path: string; history_count: number } | null>(null);
   const [eng, setEng] = useState<Engagement | null>(null);
+  const [minutesInput, setMinutesInput] = useState(String(app.backupConfig.intervalMinutes));
+  useEffect(() => {
+    setMinutesInput(String(app.backupConfig.intervalMinutes));
+  }, [app.backupConfig.intervalMinutes]);
   useEffect(() => {
     exec<{ path: string; history_count: number }>(["project", "info"]).then((d) => d && setInfo(d));
     exec<Engagement>(["engagement", "show"]).then((d) => d && setEng(d));
   }, []);
 
+  const commitMinutes = () => {
+    const parsed = Math.max(1, Math.min(1440, Math.round(Number(minutesInput) || app.backupConfig.intervalMinutes)));
+    setMinutesInput(String(parsed));
+    if (parsed !== app.backupConfig.intervalMinutes) {
+      void app.updateBackupConfig({ intervalMinutes: parsed });
+    }
+  };
+
   const e = eng?.engagement;
+  const backupCfg = app.backupConfig;
+  const lastWhen = backupCfg.lastBackupAt
+    ? new Date(backupCfg.lastBackupAt).toLocaleString()
+    : null;
+  const lastSize = formatBackupBytes(backupCfg.lastBackupBytes);
+
   return (
     <div className="detail">
       <div className="detail-head">
@@ -1872,6 +1897,107 @@ function Project() {
         <dt>History</dt>
         <dd>{info ? `${info.history_count} requests` : "…"}</dd>
       </dl>
+
+      <section className="backup-card">
+        <div className="backup-card-head">
+          <div>
+            <h3>Automatic backup</h3>
+            <p className="muted small">
+              Automatic project backup periodically saves a snapshot copy right beside your project file in the background.
+              All changes are saved directly to your project file continuously, while the backup file protects against unexpected crashes.
+            </p>
+          </div>
+          <button
+            className="btn primary"
+            disabled={!!app.temp || app.backupRunning}
+            onClick={() => void app.runBackupNow({ showDialog: backupCfg.showProgressDialog })}
+          >
+            {app.backupRunning ? "Backing up…" : "Back up now"}
+          </button>
+        </div>
+
+        {app.temp && (
+          <p className="muted small backup-temp-note">
+            Save this temporary engagement as a project file first to enable automatic backups.
+          </p>
+        )}
+
+        <div className={`backup-controls${app.temp ? " disabled" : ""}`}>
+          <label className="check backup-interval-row">
+            <input
+              type="checkbox"
+              disabled={!!app.temp}
+              checked={backupCfg.enabled}
+              onChange={(ev) => void app.updateBackupConfig({ enabled: ev.target.checked })}
+            />
+            <span>Automatically back up the project every</span>
+            <input
+              type="number"
+              className="backup-minutes-input"
+              min={1}
+              max={1440}
+              disabled={!!app.temp}
+              value={minutesInput}
+              onChange={(ev) => setMinutesInput(ev.target.value)}
+              onBlur={commitMinutes}
+              onKeyDown={(ev) => {
+                if (ev.key === "Enter") {
+                  ev.currentTarget.blur();
+                }
+              }}
+            />
+            <span>minutes</span>
+          </label>
+
+          <div className="backup-sub-checks">
+            <label className="check">
+              <input
+                type="checkbox"
+                disabled={!!app.temp}
+                checked={backupCfg.inScopeOnly}
+                onChange={(ev) => void app.updateBackupConfig({ inScopeOnly: ev.target.checked })}
+              />
+              <span>Include in-scope items only</span>
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                disabled={!!app.temp}
+                checked={backupCfg.showProgressDialog}
+                onChange={(ev) => void app.updateBackupConfig({ showProgressDialog: ev.target.checked })}
+              />
+              <span>Show progress dialog during backups</span>
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                disabled={!!app.temp}
+                checked={backupCfg.deleteOnCleanShutdown}
+                onChange={(ev) => void app.updateBackupConfig({ deleteOnCleanShutdown: ev.target.checked })}
+              />
+              <span>Delete backup file on clean shutdown of brainproxy</span>
+            </label>
+          </div>
+        </div>
+
+        {!app.temp && (
+          <dl className="facts backup-meta">
+            <dt>Backup file</dt>
+            <dd className="mono">{app.backupPath || `${info?.path ?? app.project}.backup`}</dd>
+            <dt>Status</dt>
+            <dd>
+              {app.backupRunning
+                ? "Writing backup snapshot…"
+                : lastWhen
+                  ? `Last backup ${lastWhen}${lastSize ? ` (${lastSize})` : ""}${app.backupExists ? " — file present on disk" : " — cleaned up"}`
+                  : app.backupExists
+                    ? "Backup file present on disk"
+                    : "No backup created yet"}
+            </dd>
+          </dl>
+        )}
+      </section>
+
       <h3>Engagement (read-only)</h3>
       {eng && (
         <dl className="facts">

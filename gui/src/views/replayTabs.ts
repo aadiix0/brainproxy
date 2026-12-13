@@ -10,6 +10,35 @@ import { marksFromSaved, type Mark } from "./payloadMarks.ts";
 import { optionsFromSaved, savedOptions, type SavedOptions } from "./replayOptions.ts";
 import { isWsOut, type WsOut } from "./ws.ts";
 
+export const INBOX_FOLDER_ID = "inbox";
+
+export interface ReplayFolder {
+  id: string;
+  name: string;
+  system?: boolean;
+}
+
+export function defaultReplayFolders(): ReplayFolder[] {
+  return [{ id: INBOX_FOLDER_ID, name: "Inbox", system: true }];
+}
+
+export function normalizeReplayFolders(raw: unknown): ReplayFolder[] {
+  const out: ReplayFolder[] = [{ id: INBOX_FOLDER_ID, name: "Inbox", system: true }];
+  const seen = new Set<string>([INBOX_FOLDER_ID]);
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const o = item as { id?: unknown; name?: unknown };
+      const id = cleanMeta(o.id, 64);
+      const name = cleanMeta(o.name, 100);
+      if (!id || !name || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ id, name });
+    }
+  }
+  return out;
+}
+
 /** One tab as `replay tabs save` takes it. */
 export interface SavedTab {
   /** Stays the same wherever the tab is open; the CLI makes one when a save leaves it out. */
@@ -33,6 +62,8 @@ export interface SavedTab {
   color?: string;
   /** Optional collapsible tab group name (at most 100 non-control chars). */
   group?: string;
+  /** Optional folder id (defaults to "inbox"; omitted when "inbox"). */
+  folder?: string;
   /** Per-tab notes written in Replay's Notes panel (at most 65536 chars). */
   notes?: string;
 }
@@ -41,6 +72,10 @@ export interface SavedTabs {
   tabs: SavedTab[];
   /** Index of the tab shown. */
   active?: number;
+  /** Custom folders (excluding built-in Inbox). */
+  folders?: { id: string; name: string }[];
+  /** Currently selected folder id. */
+  activeFolder?: string;
   /** As listed: the set's revision (0 before the first save) and format. */
   rev?: number;
   v?: number;
@@ -111,10 +146,13 @@ export function savedTab(t: RepeaterTab): SavedTab {
   const opts = (o: SavedOptions | undefined) => (o ? { options: o } : {});
   const color = cleanMeta(t.color, 32);
   const group = cleanMeta(t.group, 100);
+  const rawFolder = cleanMeta(t.folder, 64);
+  const folder = rawFolder && rawFolder !== INBOX_FOLDER_ID ? rawFolder : undefined;
   const notes = cleanNotes(t.notes);
   const meta = {
     ...(color ? { color } : {}),
     ...(group ? { group } : {}),
+    ...(folder ? { folder } : {}),
     ...(notes ? { notes } : {}),
   };
   if (t.ws)
@@ -141,10 +179,24 @@ export function savedTab(t: RepeaterTab): SavedTab {
 }
 
 /** The open tabs as saved: no keys, no responses. */
-export function toSaved(tabs: RepeaterTab[], activeKey: number): SavedTabs {
+export function toSaved(
+  tabs: RepeaterTab[],
+  activeKey: number,
+  folders?: ReplayFolder[],
+  activeFolder?: string,
+): SavedTabs {
   const saved = tabs.map(savedTab);
   const active = tabs.findIndex((t) => t.key === activeKey);
-  return active >= 0 ? { tabs: saved, active } : { tabs: saved };
+  const customFolders = (folders ?? [])
+    .filter((f) => f.id && f.id !== INBOX_FOLDER_ID && f.name.trim())
+    .map((f) => ({ id: f.id, name: f.name.trim() }));
+  const cleanActiveFolder = cleanMeta(activeFolder, 64);
+  return {
+    tabs: saved,
+    ...(active >= 0 ? { active } : {}),
+    ...(customFolders.length > 0 ? { folders: customFolders } : {}),
+    ...(cleanActiveFolder && cleanActiveFolder !== INBOX_FOLDER_ID ? { activeFolder: cleanActiveFolder } : {}),
+  };
 }
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
@@ -154,9 +206,15 @@ const str = (v: unknown): string => (typeof v === "string" ? v : "");
  * Anything that isn't a tab is skipped, so a set saved by a newer version still opens.
  * `activeKey` is null when none was saved.
  */
-export function fromSaved(data: unknown, nextKey: () => number, firstNumber = 1): { tabs: RepeaterTab[]; activeKey: number | null } {
-  const d = (data ?? {}) as { tabs?: unknown; active?: unknown };
+export function fromSaved(
+  data: unknown,
+  nextKey: () => number,
+  firstNumber = 1,
+): { tabs: RepeaterTab[]; activeKey: number | null; folders: ReplayFolder[]; activeFolder: string } {
+  const d = (data ?? {}) as { tabs?: unknown; active?: unknown; folders?: unknown; activeFolder?: unknown };
   const list = Array.isArray(d.tabs) ? d.tabs : [];
+  const folders = normalizeReplayFolders(d.folders);
+  const folderIds = new Set(folders.map((f) => f.id));
   const tabs: RepeaterTab[] = [];
   let activeKey: number | null = null;
   list.forEach((item, i) => {
@@ -184,12 +242,18 @@ export function fromSaved(data: unknown, nextKey: () => number, firstNumber = 1)
     if (color) tab.color = color;
     const group = cleanMeta(t.group, 100);
     if (group) tab.group = group;
+    const folder = cleanMeta(t.folder, 64);
+    if (folder && folder !== INBOX_FOLDER_ID && folderIds.has(folder)) {
+      tab.folder = folder;
+    }
     const notes = cleanNotes(t.notes);
     if (notes) tab.notes = notes;
     tabs.push(tab);
     if (i === d.active) activeKey = key;
   });
-  return { tabs, activeKey };
+  const rawAf = cleanMeta(d.activeFolder, 64);
+  const activeFolder = rawAf && folderIds.has(rawAf) ? rawAf : INBOX_FOLDER_ID;
+  return { tabs, activeKey, folders, activeFolder };
 }
 
 /** `v` as JSON with every object's keys sorted, so the CLI's order and the app's compare equal. */

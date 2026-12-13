@@ -31,6 +31,66 @@ pub enum ProjectCmd {
         them, if any are still running. A proxy restart under way is called off. Whatever fails to stop, the \
         rest is still stopped, and the error names every failure. Nothing is deleted.")]
     Stop,
+    /// Write or clean up the project's automatic backup file (<project>.backup) beside the project.
+    Backup {
+        /// Omit out-of-scope history entries from the backup copy.
+        #[arg(long)]
+        in_scope_only: bool,
+        /// Remove the backup file beside this project (used on clean shutdown).
+        #[arg(long)]
+        cleanup: bool,
+    },
+    /// Show or save the project's automatic backup configuration.
+    BackupConfig {
+        /// Save the backup configuration JSON from stdin into the project file.
+        #[arg(long)]
+        set: bool,
+    },
+    /// Show or save per-project GUI workspace state (feed_events, replay_history, comparer, target_import_job, sitemap_prefs).
+    State {
+        /// Workspace state key.
+        #[arg(value_name = "KEY")]
+        key: String,
+        /// Save the JSON payload from stdin for this key.
+        #[arg(long)]
+        set: bool,
+    },
+}
+
+const BACKUP_CONFIG_KEY: &str = "project.backup_config";
+const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+const ALLOWED_STATE_KEYS: &[&str] =
+    &["feed_events", "replay_history", "comparer", "target_import_job", "sitemap_prefs"];
+
+fn backup_file_for(project: &Path) -> Result<PathBuf, Error> {
+    let canonical = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::InvalidInput(format!("{} isn't a valid project file path", project.display())))?;
+    Ok(canonical.with_file_name(format!("{name}.backup")))
+}
+
+fn read_stdin_json(limit: usize, label: &str) -> Result<Value, Error> {
+    use std::io::Read;
+    let mut input = Vec::new();
+    std::io::stdin().take(limit as u64 + 1).read_to_end(&mut input)?;
+    if input.len() > limit {
+        return Err(Error::InvalidInput(format!("{label} exceeds {} MiB limit", limit / (1024 * 1024))));
+    }
+    serde_json::from_slice(&input).map_err(|e| Error::InvalidInput(format!("{label}: invalid JSON ({e})")))
+}
+
+fn default_backup_config() -> Value {
+    json!({
+        "enabled": false,
+        "intervalMinutes": 30,
+        "inScopeOnly": false,
+        "showProgressDialog": true,
+        "deleteOnCleanShutdown": true,
+        "lastBackupAt": null,
+        "lastBackupBytes": null
+    })
 }
 
 pub fn project(path: &Path, cmd: ProjectCmd, out: &Out) -> Result<(), Error> {
@@ -58,6 +118,117 @@ pub fn project(path: &Path, cmd: ProjectCmd, out: &Out) -> Result<(), Error> {
                 return Err(e);
             }
             out.ok(stopped.clone(), || format!("stopped: {stopped}"));
+        }
+        ProjectCmd::Backup { in_scope_only, cleanup } => {
+            if crate::mcp::in_tool_call() {
+                return Err(Error::InvalidInput(
+                    "project backup is for the desktop app or a terminal, not MCP tool calls".into(),
+                ));
+            }
+            let backup_path = backup_file_for(path)?;
+            if cleanup {
+                let removed = if backup_path.exists() {
+                    std::fs::remove_file(&backup_path)?;
+                    true
+                } else {
+                    false
+                };
+                out.ok(
+                    json!({"path": backup_path, "removed": removed}),
+                    || if removed { format!("removed backup {}", backup_path.display()) } else { "no backup file to remove".into() },
+                );
+                return Ok(());
+            }
+            let store = Store::open(path)?;
+            let bytes = store.backup_to(&backup_path, in_scope_only)?;
+            let now = brainproxy_core::ws::now_iso();
+            // Update lastBackupAt/lastBackupBytes in stored backup_config if present.
+            let mut cfg: Value = store
+                .meta_get(BACKUP_CONFIG_KEY)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(default_backup_config);
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.insert("lastBackupAt".into(), json!(now));
+                obj.insert("lastBackupBytes".into(), json!(bytes));
+            }
+            let _ = store.meta_set(BACKUP_CONFIG_KEY, Some(&cfg.to_string()));
+            out.ok(
+                json!({"path": backup_path, "bytes": bytes, "in_scope_only": in_scope_only, "time": now}),
+                || format!("backed up to {} ({bytes} bytes)", backup_path.display()),
+            );
+        }
+        ProjectCmd::BackupConfig { set } => {
+            if crate::mcp::in_tool_call() {
+                return Err(Error::InvalidInput(
+                    "project backup-config is for the desktop app or a terminal, not MCP tool calls".into(),
+                ));
+            }
+            let store = Store::open(path)?;
+            let backup_path = backup_file_for(path)?;
+            if set {
+                let val = read_stdin_json(64 * 1024, "backup config")?;
+                let obj = val
+                    .as_object()
+                    .ok_or_else(|| Error::InvalidInput("backup config must be a JSON object".into()))?;
+                let interval = obj.get("intervalMinutes").and_then(Value::as_u64).unwrap_or(30).clamp(1, 1440);
+                let normalized = json!({
+                    "enabled": obj.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                    "intervalMinutes": interval,
+                    "inScopeOnly": obj.get("inScopeOnly").and_then(Value::as_bool).unwrap_or(false),
+                    "showProgressDialog": obj.get("showProgressDialog").and_then(Value::as_bool).unwrap_or(true),
+                    "deleteOnCleanShutdown": obj.get("deleteOnCleanShutdown").and_then(Value::as_bool).unwrap_or(true),
+                    "lastBackupAt": obj.get("lastBackupAt").and_then(Value::as_str),
+                    "lastBackupBytes": obj.get("lastBackupBytes").and_then(Value::as_u64),
+                });
+                let text = serde_json::to_string(&normalized)
+                    .map_err(|e| Error::InvalidInput(format!("backup config: {e}")))?;
+                store.meta_set(BACKUP_CONFIG_KEY, Some(&text))?;
+                out.ok(
+                    json!({"saved": true, "config": normalized, "backupPath": backup_path, "backupExists": backup_path.exists()}),
+                    || "saved automatic backup settings".into(),
+                );
+            } else {
+                let cfg: Value = store
+                    .meta_get(BACKUP_CONFIG_KEY)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(default_backup_config);
+                out.ok(
+                    json!({"config": cfg, "backupPath": backup_path, "backupExists": backup_path.exists()}),
+                    || format!("automatic backup config: {cfg}"),
+                );
+            }
+        }
+        ProjectCmd::State { key, set } => {
+            if crate::mcp::in_tool_call() {
+                return Err(Error::InvalidInput(
+                    "project state is for the desktop app, not MCP tool calls".into(),
+                ));
+            }
+            if !ALLOWED_STATE_KEYS.contains(&key.as_str()) {
+                return Err(Error::InvalidInput(format!(
+                    "unknown workspace state key {key:?}; allowed: {}",
+                    ALLOWED_STATE_KEYS.join(", ")
+                )));
+            }
+            let meta_key = format!("workspace.{key}");
+            let store = Store::open(path)?;
+            if set {
+                let val = read_stdin_json(MAX_STATE_BYTES, &meta_key)?;
+                let text = serde_json::to_string(&val)
+                    .map_err(|e| Error::InvalidInput(format!("{meta_key}: {e}")))?;
+                let bytes = text.len();
+                store.meta_set(&meta_key, Some(&text))?;
+                out.ok(json!({"saved": true, "key": key, "bytes": bytes}), || {
+                    format!("saved workspace state {key} ({bytes} bytes)")
+                });
+            } else {
+                let raw = store.meta_get(&meta_key)?;
+                let data: Option<Value> = raw.as_deref().and_then(|s| serde_json::from_str(s).ok());
+                let present = data.is_some();
+                out.ok(json!({"present": present, "key": key, "data": data}), || {
+                    if present { format!("workspace state {key} present") } else { format!("no workspace state for {key}") }
+                });
+            }
         }
     }
     Ok(())

@@ -5,6 +5,7 @@ import { AnchoredPopover } from "../ui/AnchoredPopover";
 import { copyAsCurl, CurlDialog } from "../ui/CurlDialog";
 import { DataTable, type Column } from "../ui/DataTable";
 import { HttpView, normalize, type SelectionInfo } from "../ui/HttpView";
+import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
 import { splitRaw } from "../ui/message";
 import { Menu, useMenu, type MenuItem } from "../ui/Menu";
 import { Split } from "../ui/Split";
@@ -65,6 +66,7 @@ import { RepeaterCustomActions, createScopedCliFetch } from "./RepeaterCustomAct
 import { loadCustomActions, runCustomActionHook } from "./customActions.ts";
 import {
   TAB_COLORS,
+  buildFolderTree,
   buildTabStrip,
   clampDrawerWidth,
   closeOtherKeys,
@@ -72,15 +74,22 @@ import {
   distinctGroups,
   duplicateTabTitle,
   loadRepeaterLayout,
+  moveGroupToFolder,
+  moveTabToEndOfFolder,
+  moveTabToFolder,
   moveTabToGroup,
+  reorderGroupInStrip,
   reorderTabsInStrip,
   saveRepeaterLayout,
   searchTabs,
   summarizeSnapshot,
   tabColorCss,
+  tabFolderId,
+  tabsInFolder,
   type DrawerPanel,
   type RepeaterLayoutPrefs,
 } from "./repeaterLayout.ts";
+import { INBOX_FOLDER_ID, type ReplayFolder } from "./replayTabs.ts";
 
 export interface RedirectHop {
   id: number | null;
@@ -136,10 +145,27 @@ function compactTargetLabel(target: string, raw: string): string {
   return eff || "Not specified";
 }
 
+type ReplayDragPayload =
+  | { kind: "tab"; key: number }
+  | { kind: "group"; name: string; folderId: string };
+
+type ReplayDropHint =
+  | { kind: "tab"; key: number; side: "before" | "after" }
+  | { kind: "group"; name: string; folderId: string; side?: "before" | "after" }
+  | { kind: "folder"; folderId: string }
+  | { kind: "strip-end" };
+
 export function RepeaterView() {
   const app = useApp();
   const tabs = app.repeater;
-  const active = tabs.find((t) => t.key === app.repeaterActive) ?? tabs[tabs.length - 1];
+  const folders = app.replayFolders;
+  const activeFolderId = app.replayActiveFolder || INBOX_FOLDER_ID;
+  const activeFolderObj = folders.find((f) => f.id === activeFolderId) ?? folders[0] ?? { id: INBOX_FOLDER_ID, name: "Inbox" };
+  const folderTabs = useMemo(() => tabsInFolder(tabs, activeFolderObj.id), [tabs, activeFolderObj.id]);
+  const active = useMemo(
+    () => folderTabs.find((t) => t.key === app.repeaterActive) ?? folderTabs[folderTabs.length - 1],
+    [folderTabs, app.repeaterActive],
+  );
   // The other HTTP tabs selected for Race / Send in order.
   const [grouped, setGrouped] = useState<number[]>([]);
   const manualBatchRef = useRef(false);
@@ -148,20 +174,38 @@ export function RepeaterView() {
   const [layoutPrefs, setLayoutPrefs] = useState<RepeaterLayoutPrefs>(loadRepeaterLayout);
   const [renamingKey, setRenamingKey] = useState<number | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const [dragKey, setDragKey] = useState<number | null>(null);
-  const [dragOverKey, setDragOverKey] = useState<number | null>(null);
-  const [dragOverGroup, setDragOverGroup] = useState<string | null>(null);
+  const [dragPayload, setDragPayload] = useState<ReplayDragPayload | null>(null);
+  const [dropHint, setDropHint] = useState<ReplayDropHint | null>(null);
 
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [tabSearchOpen, setTabSearchOpen] = useState(false);
   const [tabSearchQuery, setTabSearchQuery] = useState("");
-  const [groupDialog, setGroupDialog] = useState<{ keys: number[]; initial: string } | null>(null);
+  const [treeSearch, setTreeSearch] = useState("");
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+  const [collapsedTreeGroups, setCollapsedTreeGroups] = useState<Record<string, boolean>>({});
+  const [folderDialog, setFolderDialog] = useState<{ mode: "create" | "rename"; id?: string; draft: string } | null>(null);
+  const [groupDialog, setGroupDialog] = useState<{ keys: number[]; initial: string; folderId?: string } | null>(null);
   const [groupDraft, setGroupDraft] = useState("");
 
   const curlButton = useRef<HTMLButtonElement>(null);
   const tabSearchBtnRef = useRef<HTMLButtonElement>(null);
+  const tabStripRef = useRef<HTMLDivElement>(null);
   const commitActiveRef = useRef<(() => void) | null>(null);
   const { menu: tabMenu, open: openTabMenu, close: closeTabMenu } = useMenu();
+
+  // Keep the active tab scrolled into view when the tab strip is in single-row scroll mode.
+  useEffect(() => {
+    if (layoutPrefs.tabsExpanded || !active || !tabStripRef.current) return;
+    const btn = tabStripRef.current.querySelector<HTMLElement>(`[data-tab-key="${active.key}"]`);
+    btn?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+  }, [active?.key, layoutPrefs.tabsExpanded]);
+
+  // Keep repeaterActive pointing inside the selected folder when switching folders.
+  useEffect(() => {
+    if (active && app.repeaterActive !== active.key) {
+      app.setRepeaterActive(active.key);
+    }
+  }, [active?.key, activeFolderObj.id]);
 
   useEffect(() => {
     setGrouped([]);
@@ -182,7 +226,7 @@ export function RepeaterView() {
     };
   }, [app.project, app.tab]);
 
-  // Keep auto-batch synced with named tab group unless manually overridden via checklist.
+  // Keep auto-batch synced with named tab group within the active folder unless manually overridden.
   useEffect(() => {
     if (manualBatchRef.current || !active) return;
     if (active.ws) {
@@ -194,9 +238,9 @@ export function RepeaterView() {
       setGrouped([]);
       return;
     }
-    const peers = tabs.filter((t) => !t.ws && t.key !== active.key && t.group?.trim() === g).map((t) => t.key);
+    const peers = folderTabs.filter((t) => !t.ws && t.key !== active.key && t.group?.trim() === g).map((t) => t.key);
     setGrouped(peers);
-  }, [active?.key, active?.group, active?.ws, tabs]);
+  }, [active?.key, active?.group, active?.ws, folderTabs]);
 
   const updateLayout = useCallback((patch: Partial<RepeaterLayoutPrefs>) => {
     setLayoutPrefs((prev) => {
@@ -215,8 +259,60 @@ export function RepeaterView() {
     });
   };
 
-  const newTab = () => app.sendToRepeater({ raw: BLANK, target: "" });
-  const newWsTab = () => app.sendToRepeater({ raw: BLANK_HANDSHAKE, target: "", ws: [], title: `WS ${tabs.length + 1}` });
+  const selectFolder = (folderId: string) => {
+    commitActiveRef.current?.();
+    app.setReplayActiveFolder(folderId);
+    const inFolder = tabsInFolder(tabs, folderId);
+    if (inFolder.length > 0 && !inFolder.some((t) => t.key === app.repeaterActive)) {
+      app.setRepeaterActive(inFolder[0].key);
+    }
+  };
+
+  const createFolder = (rawName: string) => {
+    const clean = rawName.trim();
+    if (!clean) return;
+    const id = `fld-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    app.setReplayFolders((prev) => [...prev, { id, name: clean }]);
+    app.setReplayActiveFolder(id);
+    setCollapsedFolders((cur) => ({ ...cur, [id]: false }));
+  };
+
+  const renameFolder = (id: string, rawName: string) => {
+    const clean = rawName.trim();
+    if (!clean || id === INBOX_FOLDER_ID) return;
+    app.setReplayFolders((prev) => prev.map((f) => (f.id === id ? { ...f, name: clean } : f)));
+  };
+
+  const deleteFolder = async (folder: ReplayFolder) => {
+    if (folder.id === INBOX_FOLDER_ID) return;
+    const inside = tabsInFolder(tabs, folder.id);
+    if (inside.length > 0) {
+      const ok = await confirm(
+        `Delete folder "${folder.name}"?`,
+        `${inside.length} tab${inside.length === 1 ? "" : "s"} inside this folder will be moved to Inbox.`,
+        "Delete folder",
+        "Cancel",
+      );
+      if (!ok) return;
+      app.setRepeater((ts) => ts.map((t) => (tabFolderId(t) === folder.id ? { ...t, folder: undefined } : t)));
+    }
+    app.setReplayFolders((prev) => prev.filter((f) => f.id !== folder.id));
+    if (activeFolderObj.id === folder.id) {
+      app.setReplayActiveFolder(INBOX_FOLDER_ID);
+    }
+  };
+
+  const newTabIn = (folderId = activeFolderObj.id) =>
+    app.sendToRepeater({ raw: BLANK, target: "", folder: folderId === INBOX_FOLDER_ID ? undefined : folderId });
+  const newTab = () => newTabIn(activeFolderObj.id);
+  const newWsTab = (folderId = activeFolderObj.id) =>
+    app.sendToRepeater({
+      raw: BLANK_HANDSHAKE,
+      target: "",
+      ws: [],
+      title: `WS ${tabs.length + 1}`,
+      folder: folderId === INBOX_FOLDER_ID ? undefined : folderId,
+    });
 
   const sendTabToOrganiser = (src: RepeaterTab, collectionId?: string) => {
     if (active && src.key === active.key) commitActiveRef.current?.();
@@ -250,6 +346,7 @@ export function RepeaterView() {
       options: latest.options ? { ...latest.options } : undefined,
       color: cleanClone ? undefined : latest.color,
       group: cleanClone ? undefined : latest.group,
+      folder: latest.folder,
       notes: cleanClone ? "" : latest.notes,
     });
   };
@@ -266,7 +363,8 @@ export function RepeaterView() {
     app.setRepeater((ts) => {
       const rest = ts.filter((t) => !killSet.has(t.key));
       if (active && killSet.has(active.key)) {
-        app.setRepeaterActive(rest[rest.length - 1]?.key ?? 0);
+        const sameFolder = tabsInFolder(rest, activeFolderObj.id);
+        app.setRepeaterActive(sameFolder[sameFolder.length - 1]?.key ?? rest[rest.length - 1]?.key ?? 0);
       }
       return rest;
     });
@@ -290,7 +388,7 @@ export function RepeaterView() {
     setRenamingKey(null);
   };
 
-  const updateTabMeta = (keys: number[], patch: Partial<Pick<RepeaterTab, "color" | "group">>) => {
+  const updateTabMeta = (keys: number[], patch: Partial<Pick<RepeaterTab, "color" | "group" | "folder">>) => {
     const keySet = new Set(keys);
     app.setRepeater((ts) => ts.map((t) => (keySet.has(t.key) ? { ...t, ...patch } : t)));
     if (typeof patch.group === "string" && patch.group.trim()) {
@@ -301,35 +399,129 @@ export function RepeaterView() {
     }
   };
 
-  // Next and previous tab, round the ends.
+  // Next and previous tab within the active folder, round the ends.
   const step = (d: number) => {
-    const i = tabs.findIndex((t) => t.key === active?.key);
-    if (tabs.length > 1) app.setRepeaterActive(tabs[(i + d + tabs.length) % tabs.length].key);
+    const i = folderTabs.findIndex((t) => t.key === active?.key);
+    if (folderTabs.length > 1) app.setRepeaterActive(folderTabs[(i + d + folderTabs.length) % folderTabs.length].key);
   };
-  const noTabs = tabs.length > 1 ? false : "Only one tab is open";
+  const noTabs = folderTabs.length > 1 ? false : "Only one tab is open";
   const inReplay = (f: () => void) => () => {
     app.setTab("repeater");
     f();
   };
   useActions([
     { id: "replay.new", title: "New Replay tab", group: "Replay", keywords: "blank request", run: inReplay(newTab) },
-    { id: "replay.newWs", title: "New WebSocket tab in Replay", group: "Replay", keywords: "ws websocket", run: inReplay(newWsTab) },
+    { id: "replay.newWs", title: "New WebSocket tab in Replay", group: "Replay", keywords: "ws websocket", run: inReplay(() => newWsTab()) },
     { id: "replay.curl", title: "New Replay tab from a cURL command…", group: "Replay", keywords: "paste curl import", run: inReplay(() => setPasting(true)) },
     { id: "replay.close", title: "Close this Replay tab", group: "Replay", where: "repeater", disabled: active ? false : "No tab is open", run: () => active && closeTab(active.key) },
     { id: "replay.next", title: "Next Replay tab", group: "Replay", where: "repeater", keys: "Mod+PageDown", disabled: noTabs, run: () => step(1) },
     { id: "replay.previous", title: "Previous Replay tab", group: "Replay", where: "repeater", keys: "Mod+PageUp", disabled: noTabs, run: () => step(-1) },
   ]);
 
-  const existingGroups = useMemo(() => distinctGroups(tabs, layoutPrefs.emptyGroups), [tabs, layoutPrefs.emptyGroups]);
   const stripItems = useMemo(
-    () => buildTabStrip(tabs, layoutPrefs.collapsedGroups, layoutPrefs.emptyGroups),
-    [tabs, layoutPrefs.collapsedGroups, layoutPrefs.emptyGroups],
+    () => buildTabStrip(folderTabs, layoutPrefs.collapsedGroups, layoutPrefs.emptyGroups),
+    [folderTabs, layoutPrefs.collapsedGroups, layoutPrefs.emptyGroups],
   );
   const filteredTabs = useMemo(() => searchTabs(tabs, tabSearchQuery), [tabs, tabSearchQuery]);
+
+  const clearDrag = () => {
+    setDragPayload(null);
+    setDropHint(null);
+  };
+
+  const handleDropOnTab = (targetTab: RepeaterTab, side: "before" | "after") => {
+    if (!dragPayload) return;
+    if (dragPayload.kind === "tab") {
+      if (dragPayload.key !== targetTab.key) {
+        app.setRepeater((ts) => reorderTabsInStrip(ts, dragPayload.key, targetTab.key, side));
+      }
+    } else {
+      const targetFolder = tabFolderId(targetTab);
+      app.setRepeater((ts) => {
+        let next = dragPayload.folderId !== targetFolder
+          ? moveGroupToFolder(ts, dragPayload.name, dragPayload.folderId, targetFolder)
+          : ts;
+        next = reorderGroupInStrip(next, targetFolder, dragPayload.name, { tabKey: targetTab.key }, side);
+        return next;
+      });
+    }
+    clearDrag();
+  };
+
+  const handleDropOnGroup = (groupName: string, folderId: string, side: "before" | "after" = "before") => {
+    if (!dragPayload) return;
+    if (dragPayload.kind === "tab") {
+      app.setRepeater((ts) => moveTabToGroup(ts, dragPayload.key, groupName, folderId));
+      if (layoutPrefs.emptyGroups.includes(groupName)) {
+        updateLayout({ emptyGroups: layoutPrefs.emptyGroups.filter((g) => g !== groupName) });
+      }
+    } else if (dragPayload.name !== groupName || dragPayload.folderId !== folderId) {
+      app.setRepeater((ts) => {
+        let next = dragPayload.folderId !== folderId
+          ? moveGroupToFolder(ts, dragPayload.name, dragPayload.folderId, folderId)
+          : ts;
+        next = reorderGroupInStrip(next, folderId, dragPayload.name, { groupName }, side);
+        return next;
+      });
+    }
+    clearDrag();
+  };
+
+  const handleDropOnFolder = (folderId: string) => {
+    if (!dragPayload) return;
+    if (dragPayload.kind === "tab") {
+      app.setRepeater((ts) => moveTabToFolder(ts, dragPayload.key, folderId, null));
+    } else {
+      app.setRepeater((ts) => moveGroupToFolder(ts, dragPayload.name, dragPayload.folderId, folderId));
+    }
+    clearDrag();
+  };
+
+  const handleDropOnStripEnd = () => {
+    if (!dragPayload) return;
+    if (dragPayload.kind === "tab") {
+      app.setRepeater((ts) => moveTabToEndOfFolder(ts, dragPayload.key, activeFolderObj.id, true));
+    } else {
+      app.setRepeater((ts) => {
+        let next = dragPayload.folderId !== activeFolderObj.id
+          ? moveGroupToFolder(ts, dragPayload.name, dragPayload.folderId, activeFolderObj.id)
+          : ts;
+        next = reorderGroupInStrip(next, activeFolderObj.id, dragPayload.name, { toEnd: true });
+        return next;
+      });
+    }
+    clearDrag();
+  };
+
+  const openContextForFolder = (e: React.MouseEvent, folder: ReplayFolder) => {
+    e.preventDefault();
+    const isInbox = folder.id === INBOX_FOLDER_ID;
+    openTabMenu(e, [
+      { label: `New HTTP request in "${folder.name}"`, action: () => newTabIn(folder.id) },
+      { label: `New WebSocket tab in "${folder.name}"`, action: () => newWsTab(folder.id) },
+      {
+        label: "New Tab Group…",
+        action: () => {
+          app.setReplayActiveFolder(folder.id);
+          setGroupDraft("");
+          setGroupDialog({ keys: [], initial: "", folderId: folder.id });
+        },
+      },
+      ...(!isInbox
+        ? [
+            "-" as const,
+            { label: "Rename folder…", action: () => setFolderDialog({ mode: "rename", id: folder.id, draft: folder.name }) },
+            { label: "Delete folder", action: () => void deleteFolder(folder) },
+          ]
+        : []),
+    ]);
+  };
 
   const openContextForTab = (e: React.MouseEvent, t: RepeaterTab) => {
     e.preventDefault();
     const isGrouped = grouped.includes(t.key);
+    const curFolder = tabFolderId(t);
+    const sameFolderGroups = distinctGroups(tabsInFolder(tabs, curFolder), curFolder === activeFolderObj.id ? layoutPrefs.emptyGroups : []);
     const items: (MenuItem | "-")[] = [
       { label: "Rename tab", action: () => startRename(t) },
       { label: "Duplicate tab", action: () => duplicateTab(t, false) },
@@ -351,18 +543,32 @@ export function RepeaterView() {
         })),
       },
       {
+        label: "Move to folder",
+        children: [
+          ...folders.map((f) => ({
+            label: curFolder === f.id ? `✓ ${f.name}` : f.name,
+            action: () => app.setRepeater((ts) => moveTabToFolder(ts, t.key, f.id, t.group)),
+          })),
+          "-",
+          {
+            label: "+ New folder…",
+            action: () => setFolderDialog({ mode: "create", draft: "" }),
+          },
+        ],
+      },
+      {
         label: "Group",
         children: [
-          ...existingGroups.map((g) => ({
+          ...sameFolderGroups.map((g) => ({
             label: t.group === g ? `✓ ${g}` : `Move to "${g}"`,
-            action: () => updateTabMeta([t.key], { group: g }),
+            action: () => app.setRepeater((ts) => moveTabToGroup(ts, t.key, g, curFolder)),
           })),
-          ...(existingGroups.length > 0 ? ["-" as const] : []),
+          ...(sameFolderGroups.length > 0 ? ["-" as const] : []),
           {
             label: "New group…",
             action: () => {
               setGroupDraft(t.group ?? "");
-              setGroupDialog({ keys: [t.key], initial: t.group ?? "" });
+              setGroupDialog({ keys: [t.key], initial: t.group ?? "", folderId: curFolder });
             },
           },
           ...(t.group
@@ -370,7 +576,7 @@ export function RepeaterView() {
             : []),
         ],
       },
-      ...(!t.ws && active && t.key !== active.key
+      ...(!t.ws && active && t.key !== active.key && curFolder === activeFolderObj.id
         ? [{
             label: isGrouped ? "✓ Include in Race / Order group" : "Include in Race / Order group",
             action: () => {
@@ -382,20 +588,20 @@ export function RepeaterView() {
       "-",
       { label: "Close tab", action: () => void closeTab(t.key) },
       {
-        label: "Close other tabs",
-        disabled: tabs.length <= 1,
-        action: () => void closeManyTabs(closeOtherKeys(tabs, t.key)),
+        label: "Close other tabs in folder",
+        disabled: folderTabs.length <= 1,
+        action: () => void closeManyTabs(closeOtherKeys(folderTabs, t.key)),
       },
       {
         label: "Close tabs to the right",
-        disabled: closeRightKeys(tabs, t.key).length === 0,
-        action: () => void closeManyTabs(closeRightKeys(tabs, t.key)),
+        disabled: closeRightKeys(folderTabs, t.key).length === 0,
+        action: () => void closeManyTabs(closeRightKeys(folderTabs, t.key)),
       },
     ];
     openTabMenu(e, items);
   };
 
-  const openContextForGroup = (e: React.MouseEvent, groupName: string, keys: number[]) => {
+  const openContextForGroup = (e: React.MouseEvent, groupName: string, keys: number[], folderId = activeFolderObj.id) => {
     e.preventDefault();
     const httpKeys = tabs.filter((t) => keys.includes(t.key) && !t.ws).map((t) => t.key);
     openTabMenu(e, [
@@ -408,6 +614,7 @@ export function RepeaterView() {
         disabled: httpKeys.length === 0,
         action: () => {
           if (httpKeys.length === 0) return;
+          app.setReplayActiveFolder(folderId);
           manualBatchRef.current = false;
           const nextActive = active && httpKeys.includes(active.key) ? active.key : httpKeys[0];
           if (!active || active.key !== nextActive) app.setRepeaterActive(nextActive);
@@ -416,6 +623,13 @@ export function RepeaterView() {
       },
       ...(keys.length > 0
         ? [
+            {
+              label: "Move group to folder",
+              children: folders.map((f) => ({
+                label: folderId === f.id ? `✓ ${f.name}` : f.name,
+                action: () => app.setRepeater((ts) => moveGroupToFolder(ts, groupName, folderId, f.id)),
+              })),
+            },
             {
               label: "Group color",
               children: TAB_COLORS.map((c) => ({
@@ -429,7 +643,7 @@ export function RepeaterView() {
         label: "Rename group…",
         action: () => {
           setGroupDraft(groupName);
-          setGroupDialog({ keys, initial: groupName });
+          setGroupDialog({ keys, initial: groupName, folderId });
         },
       },
       "-",
@@ -450,357 +664,732 @@ export function RepeaterView() {
     ]);
   };
 
+  const treeQuery = treeSearch.trim().toLowerCase();
+
   return (
-    <div className="col fill">
-      <div className="subtabs repeater-subtabs">
-        <div className="subtabs-scroll">
-          {stripItems.map((entry) => {
-            if (entry.kind === "group") {
-              return (
-                <button
-                  key={`grp-${entry.name}`}
-                  type="button"
-                  className={`subtab-group${entry.collapsed ? " collapsed" : ""}${dragOverGroup === entry.name ? " drag-over" : ""}`}
-                  style={{
-                    borderColor: entry.colorCss || undefined,
-                    background: entry.bgCss || undefined,
-                  }}
-                  onClick={() => toggleGroupCollapsed(entry.name)}
-                  onContextMenu={(e) => openContextForGroup(e, entry.name, entry.keys)}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    if (dragOverGroup !== entry.name) setDragOverGroup(entry.name);
-                  }}
-                  onDragLeave={() => setDragOverGroup((cur) => (cur === entry.name ? null : cur))}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    if (dragKey != null) {
-                      app.setRepeater((ts) => moveTabToGroup(ts, dragKey, entry.name));
-                      if (layoutPrefs.emptyGroups.includes(entry.name)) {
-                        updateLayout({ emptyGroups: layoutPrefs.emptyGroups.filter((g) => g !== entry.name) });
-                      }
-                    }
-                    setDragKey(null);
-                    setDragOverKey(null);
-                    setDragOverGroup(null);
-                  }}
-                  title={`Group "${entry.name}" (${entry.keys.length} tabs) — click to ${entry.collapsed ? "expand" : "collapse"}, drop a tab here to add, right-click for actions`}
-                >
-                  <span className="group-folder-icon" aria-hidden>
-                    <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
-                      <path d="M1.5 3A1.5 1.5 0 0 0 0 4.5v7A1.5 1.5 0 0 0 1.5 13h13a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5H8.207l-1.5-1.5H1.5z" />
-                    </svg>
-                  </span>
-                  <span className="subtab-group-name">{entry.name}</span>
-                  <span
-                    className="subtab-group-count"
-                    style={{ background: `color-mix(in srgb, ${entry.colorCss} 60%, black)` }}
-                  >
-                    {entry.keys.length}
-                  </span>
-                  <span className="subtab-group-caret">{entry.collapsed ? "›" : "‹"}</span>
-                </button>
-              );
-            }
-            const t = entry.tab;
-            const dotColor = tabColorCss(t.color);
-            const inBatch = grouped.includes(t.key);
-            const isRenaming = renamingKey === t.key;
-            return (
-              <div
-                key={t.key}
-                className={`subtab-item${entry.inGroup ? " in-group" : ""}${dragOverKey === t.key && dragKey !== t.key ? " drag-over" : ""}`}
-                style={
-                  entry.inGroup && entry.groupColorCss
-                    ? ({
-                        "--group-border": entry.groupColorCss,
-                        "--group-bg": entry.groupBgCss,
-                      } as React.CSSProperties)
-                    : undefined
-                }
-                draggable={!isRenaming}
-                onDragStart={() => {
-                  if (active && active.key === t.key) commitActiveRef.current?.();
-                  setDragKey(t.key);
-                }}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  if (dragOverKey !== t.key) setDragOverKey(t.key);
-                }}
-                onDragLeave={() => setDragOverKey((cur) => (cur === t.key ? null : cur))}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  if (dragKey != null && dragKey !== t.key) {
-                    app.setRepeater((ts) => reorderTabsInStrip(ts, dragKey, t.key));
-                  }
-                  setDragKey(null);
-                  setDragOverKey(null);
-                  setDragOverGroup(null);
-                }}
-                onDragEnd={() => {
-                  setDragKey(null);
-                  setDragOverKey(null);
-                  setDragOverGroup(null);
-                }}
+    <div className="col fill replay-root">
+      <Split id="replay-folders" dir="row" initial={0.18} hideFirst={!layoutPrefs.sidebarOpen}>
+        {/* Left: Inbox & Folders Tree Sidebar */}
+        <aside className="org-sidebar replay-sidebar" aria-label="Replay Folders">
+          <div className="org-sidebar-head">
+            <span className="org-sidebar-title">Folders</span>
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => setFolderDialog({ mode: "create", draft: "" })}
+            >
+              + Folder
+            </button>
+          </div>
+          <div className="org-col-search-wrap">
+            <span className="org-search-icon" aria-hidden="true">⌕</span>
+            <input
+              className="input org-col-search"
+              placeholder="Filter folders & tabs"
+              aria-label="Filter Replay folders and tabs"
+              value={treeSearch}
+              onChange={(e) => setTreeSearch(e.target.value)}
+            />
+            {treeSearch && (
+              <button
+                type="button"
+                className="icon-btn tiny org-search-clear"
+                aria-label="Clear filter"
+                onClick={() => setTreeSearch("")}
               >
-                {isRenaming ? (
-                  <input
-                    className="subtab-rename-input"
-                    autoFocus
-                    value={renameDraft}
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                    onBlur={commitRename}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") commitRename();
-                      if (e.key === "Escape") setRenamingKey(null);
+                ×
+              </button>
+            )}
+          </div>
+          <div className="org-col-list replay-tree-list" role="tree" aria-label="Replay folders and tabs">
+            {folders.map((folder) => {
+              const isInbox = folder.id === INBOX_FOLDER_ID;
+              const tree = buildFolderTree(
+                tabs,
+                folder.id,
+                folder.id === activeFolderObj.id ? layoutPrefs.emptyGroups : [],
+              );
+              const folderMatches = !treeQuery || folder.name.toLowerCase().includes(treeQuery);
+              const visibleGroups = tree.groups
+                .map((g) => ({
+                  ...g,
+                  tabs: treeQuery && !folderMatches && !g.name.toLowerCase().includes(treeQuery)
+                    ? g.tabs.filter((t) => t.title.toLowerCase().includes(treeQuery) || t.target.toLowerCase().includes(treeQuery))
+                    : g.tabs,
+                }))
+                .filter((g) => folderMatches || g.name.toLowerCase().includes(treeQuery) || g.tabs.length > 0);
+              const visibleUngrouped = treeQuery && !folderMatches
+                ? tree.ungrouped.filter((t) => t.title.toLowerCase().includes(treeQuery) || t.target.toLowerCase().includes(treeQuery))
+                : tree.ungrouped;
+              if (treeQuery && !folderMatches && visibleGroups.length === 0 && visibleUngrouped.length === 0) {
+                return null;
+              }
+              const expanded = treeQuery ? true : !collapsedFolders[folder.id];
+              const isActiveFolder = folder.id === activeFolderObj.id;
+              const isFolderDrop = dropHint?.kind === "folder" && dropHint.folderId === folder.id;
+
+              return (
+                <div key={folder.id} className="replay-tree-folder-block" role="treeitem" aria-expanded={expanded}>
+                  <div
+                    className={`org-col-item replay-tree-folder${isActiveFolder ? " active" : ""}${isFolderDrop ? " drag-over" : ""}`}
+                    onClick={() => selectFolder(folder.id)}
+                    onContextMenu={(e) => openContextForFolder(e, folder)}
+                    onDragOver={(e) => {
+                      if (!dragPayload) return;
+                      e.preventDefault();
+                      if (dropHint?.kind !== "folder" || dropHint.folderId !== folder.id) {
+                        setDropHint({ kind: "folder", folderId: folder.id });
+                      }
                     }}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    className={`${t.key === active?.key ? "on" : ""}${inBatch ? " in-batch" : ""}`}
-                    style={
-                      t.key === active?.key && (dotColor || entry.groupColorCss)
-                        ? { borderBottomColor: dotColor || entry.groupColorCss }
-                        : undefined
-                    }
-                    title={[activeLabels(t.options, t.ws ? "ws" : "http").join(", "), t.group ? `Group: ${t.group}` : ""].filter(Boolean).join(" · ") || "Double-click to rename, right-click for actions"}
-                    onClick={() => app.setRepeaterActive(t.key)}
-                    onDoubleClick={() => startRename(t)}
-                    onAuxClick={(e) => e.button === 1 && void closeTab(t.key)}
-                    onContextMenu={(e) => openContextForTab(e, t)}
+                    onDragLeave={() => {
+                      if (dropHint?.kind === "folder" && dropHint.folderId === folder.id) setDropHint(null);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      handleDropOnFolder(folder.id);
+                    }}
+                    title={`${folder.name} (${tree.totalCount} tab${tree.totalCount === 1 ? "" : "s"}) — drop a tab or group here to move`}
                   >
-                    {dotColor && <span className="tab-color-dot" style={{ background: dotColor }} />}
-                    {inBatch && <span className="tab-batch-dot" title="Included in Race / Order group" />}
-                    {t.title}
-                    <span
-                      className="x"
-                      title="Close"
+                    <button
+                      type="button"
+                      className="replay-tree-chevron"
+                      aria-label={expanded ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        void closeTab(t.key);
+                        setCollapsedFolders((cur) => ({ ...cur, [folder.id]: !cur[folder.id] }));
                       }}
                     >
-                      ×
+                      {expanded ? "▾" : "▸"}
+                    </button>
+                    <span className="org-col-icon" aria-hidden="true">
+                      {isInbox ? (
+                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                          <path d="M2 9.5L4 3.5h8l2 6v3.5H2V9.5z" />
+                          <path d="M2 9.5h3.5l1 1.8h3l1-1.8H14" />
+                        </svg>
+                      ) : (
+                        <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+                          <path d="M1.5 3A1.5 1.5 0 0 0 0 4.5v7A1.5 1.5 0 0 0 1.5 13h13a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5H8.207l-1.5-1.5H1.5z" />
+                        </svg>
+                      )}
                     </span>
-                  </button>
-                )}
-              </div>
-            );
-          })}
+                    <span className="org-col-name">{folder.name}</span>
+                    <span className="org-col-count">{tree.totalCount}</span>
+                  </div>
 
-          <div className="popover-anchor">
-            <button
-              ref={curlButton}
-              type="button"
-              className={`subtab-plus${newMenuOpen ? " on" : ""}`}
-              onClick={() => setNewMenuOpen((v) => !v)}
-              title="New Replay tab (HTTP Request, WebSocket, cURL, or Group)"
-              aria-expanded={newMenuOpen}
-            >
-              + ▾
-            </button>
-            <AnchoredPopover
-              open={newMenuOpen}
-              anchorRef={curlButton}
-              onClose={() => setNewMenuOpen(false)}
-              className="new-tab-popover"
-              role="menu"
-              ariaLabel="New tab options"
-            >
-              <button
-                type="button"
-                className="menu-item"
-                onClick={() => {
-                  newTab();
-                  setNewMenuOpen(false);
-                }}
-              >
-                New HTTP Request
-              </button>
-              <button
-                type="button"
-                className="menu-item"
-                onClick={() => {
-                  newWsTab();
-                  setNewMenuOpen(false);
-                }}
-              >
-                New WebSocket Tab
-              </button>
-              <button
-                type="button"
-                className="menu-item"
-                onClick={() => {
-                  setPasting(true);
-                  setNewMenuOpen(false);
-                }}
-              >
-                Paste cURL Command…
-              </button>
-              <div className="menu-sep" />
-              <button
-                type="button"
-                className="menu-item"
-                onClick={() => {
-                  setNewMenuOpen(false);
-                  setGroupDraft("");
-                  setGroupDialog({ keys: [], initial: "" });
-                }}
-              >
-                New Tab Group…
-              </button>
-            </AnchoredPopover>
+                  {expanded && (
+                    <div className="replay-tree-children" role="group">
+                      {visibleGroups.map((grp) => {
+                        const grpKey = `${folder.id}::${grp.name}`;
+                        const grpOpen = treeQuery ? true : !collapsedTreeGroups[grpKey];
+                        const isGrpDrop = dropHint?.kind === "group" && dropHint.folderId === folder.id && dropHint.name === grp.name;
+                        return (
+                          <div key={grpKey} className="replay-tree-group-block">
+                            <div
+                              className={`replay-tree-group${isGrpDrop ? " drag-over" : ""}`}
+                              draggable
+                              onDragStart={(e) => {
+                                e.stopPropagation();
+                                commitActiveRef.current?.();
+                                setDragPayload({ kind: "group", name: grp.name, folderId: folder.id });
+                              }}
+                              onDragOver={(e) => {
+                                if (!dragPayload) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                const side = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+                                setDropHint({ kind: "group", name: grp.name, folderId: folder.id, side });
+                              }}
+                              onDragLeave={() => {
+                                if (dropHint?.kind === "group" && dropHint.name === grp.name && dropHint.folderId === folder.id) setDropHint(null);
+                              }}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const side = dropHint?.kind === "group" && dropHint.side ? dropHint.side : "before";
+                                handleDropOnGroup(grp.name, folder.id, side);
+                              }}
+                              onDragEnd={clearDrag}
+                              onClick={() => {
+                                app.setReplayActiveFolder(folder.id);
+                                setCollapsedTreeGroups((cur) => ({ ...cur, [grpKey]: !cur[grpKey] }));
+                              }}
+                              onContextMenu={(e) => openContextForGroup(e, grp.name, grp.tabs.map((x) => x.key), folder.id)}
+                              title={`Group "${grp.name}" (${grp.tabs.length}) — drag to reorder or move across folders`}
+                            >
+                              <span className="replay-tree-chevron">{grpOpen ? "▾" : "▸"}</span>
+                              <span className="replay-tree-group-dot" style={{ background: grp.colorCss }} />
+                              <span className="replay-tree-group-name">{grp.name}</span>
+                              <span className="org-col-count">{grp.tabs.length}</span>
+                            </div>
+
+                            {grpOpen && (
+                              <div className="replay-tree-group-tabs">
+                                {grp.tabs.map((t) => {
+                                  const dot = tabColorCss(t.color);
+                                  const isTabDrop = dropHint?.kind === "tab" && dropHint.key === t.key;
+                                  return (
+                                    <div
+                                      key={t.key}
+                                      className={`replay-tree-tab${active?.key === t.key ? " active" : ""}${isTabDrop ? (dropHint.side === "after" ? " drag-after-y" : " drag-before-y") : ""}`}
+                                      draggable
+                                      onDragStart={(e) => {
+                                        e.stopPropagation();
+                                        if (active && active.key === t.key) commitActiveRef.current?.();
+                                        setDragPayload({ kind: "tab", key: t.key });
+                                      }}
+                                      onDragOver={(e) => {
+                                        if (!dragPayload || (dragPayload.kind === "tab" && dragPayload.key === t.key)) return;
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        const rect = e.currentTarget.getBoundingClientRect();
+                                        const side = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+                                        setDropHint({ kind: "tab", key: t.key, side });
+                                      }}
+                                      onDrop={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        const side = dropHint?.kind === "tab" && dropHint.key === t.key ? dropHint.side : "before";
+                                        handleDropOnTab(t, side);
+                                      }}
+                                      onDragEnd={clearDrag}
+                                      onClick={() => {
+                                        commitActiveRef.current?.();
+                                        app.setReplayActiveFolder(folder.id);
+                                        app.setRepeaterActive(t.key);
+                                      }}
+                                      onContextMenu={(e) => openContextForTab(e, t)}
+                                      title={t.target ? `${t.title} — ${t.target}` : t.title}
+                                    >
+                                      {dot && <span className="tab-color-dot" style={{ background: dot }} />}
+                                      <span className="replay-tree-tab-title">{t.title}</span>
+                                      {t.ws && <span className="replay-tree-ws">WS</span>}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      {visibleUngrouped.map((t) => {
+                        const dot = tabColorCss(t.color);
+                        const isTabDrop = dropHint?.kind === "tab" && dropHint.key === t.key;
+                        return (
+                          <div
+                            key={t.key}
+                            className={`replay-tree-tab standalone${active?.key === t.key ? " active" : ""}${isTabDrop ? (dropHint.side === "after" ? " drag-after-y" : " drag-before-y") : ""}`}
+                            draggable
+                            onDragStart={(e) => {
+                              e.stopPropagation();
+                              if (active && active.key === t.key) commitActiveRef.current?.();
+                              setDragPayload({ kind: "tab", key: t.key });
+                            }}
+                            onDragOver={(e) => {
+                              if (!dragPayload || (dragPayload.kind === "tab" && dragPayload.key === t.key)) return;
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const side = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+                              setDropHint({ kind: "tab", key: t.key, side });
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const side = dropHint?.kind === "tab" && dropHint.key === t.key ? dropHint.side : "before";
+                              handleDropOnTab(t, side);
+                            }}
+                            onDragEnd={clearDrag}
+                            onClick={() => {
+                              commitActiveRef.current?.();
+                              app.setReplayActiveFolder(folder.id);
+                              app.setRepeaterActive(t.key);
+                            }}
+                            onContextMenu={(e) => openContextForTab(e, t)}
+                            title={t.target ? `${t.title} — ${t.target}` : t.title}
+                          >
+                            {dot && <span className="tab-color-dot" style={{ background: dot }} />}
+                            <span className="replay-tree-tab-title">{t.title}</span>
+                            {t.ws && <span className="replay-tree-ws">WS</span>}
+                          </div>
+                        );
+                      })}
+
+                      {visibleGroups.length === 0 && visibleUngrouped.length === 0 && (
+                        <div className="replay-tree-empty muted small">Empty</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
-        </div>
+        </aside>
 
-        <div className="subtabs-tools">
-          {layoutPrefs.headerCollapsed && active && (
-            <>
-              {active.target && (
-                <span className="compact-target-chip" title={active.target}>
-                  {compactTargetLabel(active.target, active.raw)}
-                </span>
+        {/* Right: Active Folder Tab Strip + Request/Response Workspace */}
+        <div className="col fill replay-main">
+          <div className={`subtabs repeater-subtabs${layoutPrefs.tabsExpanded ? " expanded" : ""}`}>
+            <button
+              type="button"
+              className={`replay-sidebar-toggle${layoutPrefs.sidebarOpen ? " on" : ""}`}
+              onClick={() => updateLayout({ sidebarOpen: !layoutPrefs.sidebarOpen })}
+              title={layoutPrefs.sidebarOpen ? "Collapse folders & inbox sidebar" : `Expand folders & inbox (${activeFolderObj.name})`}
+              aria-label={layoutPrefs.sidebarOpen ? "Hide Replay folders sidebar" : "Show Replay folders sidebar"}
+              aria-expanded={layoutPrefs.sidebarOpen}
+            >
+              <span className="replay-sidebar-arrow" aria-hidden="true">{layoutPrefs.sidebarOpen ? "◂" : "▸"}</span>
+              {!layoutPrefs.sidebarOpen && activeFolderObj.id !== INBOX_FOLDER_ID && (
+                <span className="replay-active-folder-pill">{activeFolderObj.name}</span>
               )}
+            </button>
+
+            <div
+              ref={tabStripRef}
+              className={`subtabs-scroll${layoutPrefs.tabsExpanded ? " expanded" : ""}`}
+              onWheel={(e) => {
+                if (layoutPrefs.tabsExpanded) return;
+                const el = tabStripRef.current;
+                if (!el || el.scrollWidth <= el.clientWidth) return;
+                if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                  e.preventDefault();
+                  el.scrollLeft += e.deltaY;
+                }
+              }}
+            >
+              {stripItems.map((entry) => {
+                if (entry.kind === "group") {
+                  const isGrpOver = dropHint?.kind === "group" && dropHint.name === entry.name && dropHint.folderId === activeFolderObj.id;
+                  const grpSideClass = isGrpOver && dragPayload?.kind === "group"
+                    ? dropHint.side === "after" ? " drag-after" : " drag-before"
+                    : isGrpOver ? " drag-over" : "";
+                  return (
+                    <button
+                      key={`grp-${entry.name}`}
+                      type="button"
+                      draggable
+                      className={`subtab-group${entry.collapsed ? " collapsed" : ""}${grpSideClass}`}
+                      style={
+                        {
+                          "--group-accent": entry.colorCss || undefined,
+                          "--group-bg": entry.bgCss || undefined,
+                        } as React.CSSProperties
+                      }
+                      onClick={() => toggleGroupCollapsed(entry.name)}
+                      onContextMenu={(e) => openContextForGroup(e, entry.name, entry.keys, activeFolderObj.id)}
+                      onDragStart={(e) => {
+                        e.stopPropagation();
+                        commitActiveRef.current?.();
+                        setDragPayload({ kind: "group", name: entry.name, folderId: activeFolderObj.id });
+                      }}
+                      onDragOver={(e) => {
+                        if (!dragPayload) return;
+                        e.preventDefault();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const side = e.clientX < rect.left + rect.width / 2 ? "before" : "after";
+                        setDropHint({ kind: "group", name: entry.name, folderId: activeFolderObj.id, side });
+                      }}
+                      onDragLeave={() => {
+                        if (dropHint?.kind === "group" && dropHint.name === entry.name) setDropHint(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const side = dropHint?.kind === "group" && dropHint.side ? dropHint.side : "before";
+                        handleDropOnGroup(entry.name, activeFolderObj.id, side);
+                      }}
+                      onDragEnd={clearDrag}
+                      title={`Group "${entry.name}" (${entry.keys.length} tabs) — click to ${entry.collapsed ? "expand" : "collapse"}, drag to reorder or move to a folder, drop a tab here to add`}
+                    >
+                      <span className="group-folder-icon" aria-hidden="true">
+                        <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+                          <path d="M1.5 3A1.5 1.5 0 0 0 0 4.5v7A1.5 1.5 0 0 0 1.5 13h13a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5H8.207l-1.5-1.5H1.5z" />
+                        </svg>
+                      </span>
+                      <span className="subtab-group-name">{entry.name}</span>
+                      <span className="subtab-group-count">{entry.keys.length}</span>
+                      <span className="subtab-group-caret">{entry.collapsed ? "›" : "‹"}</span>
+                    </button>
+                  );
+                }
+                const t = entry.tab;
+                const dotColor = tabColorCss(t.color);
+                const inBatch = grouped.includes(t.key);
+                const isRenaming = renamingKey === t.key;
+                const isTabOver = dropHint?.kind === "tab" && dropHint.key === t.key;
+                const dragClass = isTabOver
+                  ? dropHint.side === "after" ? " drag-after" : " drag-before"
+                  : "";
+                return (
+                  <div
+                    key={t.key}
+                    data-tab-key={t.key}
+                    className={`subtab-item${entry.inGroup ? " in-group" : ""}${dragClass}`}
+                    style={
+                      entry.inGroup && entry.groupColorCss
+                        ? ({
+                            "--group-border": entry.groupColorCss,
+                            "--group-bg": entry.groupBgCss,
+                          } as React.CSSProperties)
+                        : undefined
+                    }
+                    draggable={!isRenaming}
+                    onDragStart={() => {
+                      if (active && active.key === t.key) commitActiveRef.current?.();
+                      setDragPayload({ kind: "tab", key: t.key });
+                    }}
+                    onDragOver={(e) => {
+                      if (!dragPayload || (dragPayload.kind === "tab" && dragPayload.key === t.key)) return;
+                      e.preventDefault();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const side = e.clientX < rect.left + rect.width / 2 ? "before" : "after";
+                      if (dropHint?.kind !== "tab" || dropHint.key !== t.key || dropHint.side !== side) {
+                        setDropHint({ kind: "tab", key: t.key, side });
+                      }
+                    }}
+                    onDragLeave={() => {
+                      if (dropHint?.kind === "tab" && dropHint.key === t.key) setDropHint(null);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const side = dropHint?.kind === "tab" && dropHint.key === t.key ? dropHint.side : "after";
+                      handleDropOnTab(t, side);
+                    }}
+                    onDragEnd={clearDrag}
+                  >
+                    {isRenaming ? (
+                      <input
+                        className="subtab-rename-input"
+                        autoFocus
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onBlur={commitRename}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") commitRename();
+                          if (e.key === "Escape") setRenamingKey(null);
+                        }}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        className={`${t.key === active?.key ? "on" : ""}${inBatch ? " in-batch" : ""}`}
+                        style={
+                          t.key === active?.key && (dotColor || entry.groupColorCss)
+                            ? { borderBottomColor: dotColor || entry.groupColorCss }
+                            : undefined
+                        }
+                        title={[t.title, activeLabels(t.options, t.ws ? "ws" : "http").join(", "), t.group ? `Group: ${t.group}` : ""].filter(Boolean).join(" · ")}
+                        onClick={() => app.setRepeaterActive(t.key)}
+                        onDoubleClick={() => startRename(t)}
+                        onAuxClick={(e) => e.button === 1 && void closeTab(t.key)}
+                        onContextMenu={(e) => openContextForTab(e, t)}
+                      >
+                        {dotColor && <span className="tab-color-dot" style={{ background: dotColor }} />}
+                        {inBatch && <span className="tab-batch-dot" title="Included in Race / Order group" />}
+                        <span className="subtab-title">{t.title}</span>
+                        <span
+                          className="x"
+                          title="Close"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void closeTab(t.key);
+                          }}
+                        >
+                          ×
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+
+              <div className="popover-anchor">
+                <button
+                  ref={curlButton}
+                  type="button"
+                  className={`subtab-plus${newMenuOpen ? " on" : ""}`}
+                  onClick={() => setNewMenuOpen((v) => !v)}
+                  title="New Replay tab (HTTP Request, WebSocket, cURL, or Group)"
+                  aria-expanded={newMenuOpen}
+                >
+                  + ▾
+                </button>
+                <AnchoredPopover
+                  open={newMenuOpen}
+                  anchorRef={curlButton}
+                  onClose={() => setNewMenuOpen(false)}
+                  className="new-tab-popover"
+                  role="menu"
+                  ariaLabel="New tab options"
+                >
+                  <button
+                    type="button"
+                    className="menu-item"
+                    onClick={() => {
+                      newTab();
+                      setNewMenuOpen(false);
+                    }}
+                  >
+                    New HTTP Request
+                  </button>
+                  <button
+                    type="button"
+                    className="menu-item"
+                    onClick={() => {
+                      newWsTab();
+                      setNewMenuOpen(false);
+                    }}
+                  >
+                    New WebSocket Tab
+                  </button>
+                  <button
+                    type="button"
+                    className="menu-item"
+                    onClick={() => {
+                      setPasting(true);
+                      setNewMenuOpen(false);
+                    }}
+                  >
+                    Paste cURL Command…
+                  </button>
+                  <div className="menu-sep" />
+                  <button
+                    type="button"
+                    className="menu-item"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      setGroupDraft("");
+                      setGroupDialog({ keys: [], initial: "", folderId: activeFolderObj.id });
+                    }}
+                  >
+                    New Tab Group…
+                  </button>
+                </AnchoredPopover>
+              </div>
+
+              {/* Trailing drop zone: drop a tab here to move it to the end and pull it out of any group */}
+              <div
+                className={`subtabs-end-drop${dropHint?.kind === "strip-end" ? " drag-over" : ""}`}
+                onDragOver={(e) => {
+                  if (!dragPayload) return;
+                  e.preventDefault();
+                  if (dropHint?.kind !== "strip-end") setDropHint({ kind: "strip-end" });
+                }}
+                onDragLeave={() => {
+                  if (dropHint?.kind === "strip-end") setDropHint(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  handleDropOnStripEnd();
+                }}
+                aria-hidden="true"
+              />
+            </div>
+
+            <div className="subtabs-tools">
+              {layoutPrefs.headerCollapsed && active && (
+                <>
+                  {active.target && (
+                    <span className="compact-target-chip" title={active.target}>
+                      {compactTargetLabel(active.target, active.raw)}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="btn primary tiny compact-send-btn"
+                    onClick={() => {
+                      commitActiveRef.current?.();
+                      window.dispatchEvent(new CustomEvent("brainproxy:replay:send"));
+                    }}
+                    title="Send active request (⌘/Ctrl+Enter)"
+                  >
+                    Send
+                  </button>
+                </>
+              )}
+
+              <div className="popover-anchor">
+                <button
+                  ref={tabSearchBtnRef}
+                  type="button"
+                  className={`icon-btn tiny${tabSearchOpen ? " active-accent" : ""}`}
+                  onClick={() => {
+                    if (!tabSearchOpen) commitActiveRef.current?.();
+                    setTabSearchOpen((v) => !v);
+                    setTabSearchQuery("");
+                  }}
+                  title="Search & switch open Replay tabs"
+                  aria-label="Search Replay tabs"
+                  aria-expanded={tabSearchOpen}
+                >
+                  ⌕
+                </button>
+                <AnchoredPopover
+                  open={tabSearchOpen}
+                  anchorRef={tabSearchBtnRef}
+                  onClose={() => setTabSearchOpen(false)}
+                  align="right"
+                  className="tab-search-popover"
+                  role="dialog"
+                  ariaLabel="Search Replay tabs"
+                >
+                  <input
+                    className="input tab-search-input"
+                    autoFocus
+                    placeholder="Filter tabs by title, target, group, notes, or request…"
+                    value={tabSearchQuery}
+                    onChange={(e) => setTabSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && filteredTabs.length > 0) {
+                        const hit = filteredTabs[0];
+                        app.setReplayActiveFolder(tabFolderId(hit));
+                        app.setRepeaterActive(hit.key);
+                        setTabSearchOpen(false);
+                      }
+                    }}
+                  />
+                  <div className="tab-search-list">
+                    {filteredTabs.length === 0 ? (
+                      <div className="muted small italic tab-search-empty">No matching tabs</div>
+                    ) : (
+                      filteredTabs.map((t) => {
+                        const dot = tabColorCss(t.color);
+                        const fName = folders.find((f) => f.id === tabFolderId(t))?.name ?? "Inbox";
+                        return (
+                          <button
+                            key={t.key}
+                            type="button"
+                            className={`tab-search-row${t.key === active?.key ? " active" : ""}`}
+                            onClick={() => {
+                              app.setReplayActiveFolder(tabFolderId(t));
+                              app.setRepeaterActive(t.key);
+                              setTabSearchOpen(false);
+                            }}
+                          >
+                            <div className="tab-search-row-top">
+                              {dot && <span className="tab-color-dot" style={{ background: dot }} />}
+                              <span className="tab-search-title">{t.title}</span>
+                              {fName !== "Inbox" && <span className="tag">{fName}</span>}
+                              {t.group && <span className="tag">{t.group}</span>}
+                              {t.ws && <span className="tag">WS</span>}
+                            </div>
+                            <div className="muted small mono tab-search-sub">{t.target || "(no target)"}</div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </AnchoredPopover>
+              </div>
+
               <button
                 type="button"
-                className="btn primary tiny compact-send-btn"
-                onClick={() => {
-                  commitActiveRef.current?.();
-                  window.dispatchEvent(new CustomEvent("brainproxy:replay:send"));
-                }}
-                title="Send active request (⌘/Ctrl+Enter)"
+                className={`icon-btn tiny${layoutPrefs.tabsExpanded ? " active-accent" : ""}`}
+                onClick={() => updateLayout({ tabsExpanded: !layoutPrefs.tabsExpanded })}
+                title={layoutPrefs.tabsExpanded ? "Collapse tabs to a single scrollable row" : "Expand all tabs across rows"}
+                aria-label={layoutPrefs.tabsExpanded ? "Collapse tabs" : "Expand tabs"}
+                aria-expanded={layoutPrefs.tabsExpanded}
               >
-                Send
+                {layoutPrefs.tabsExpanded ? "⌃" : "⌄"}
               </button>
-            </>
-          )}
-
-          <div className="popover-anchor">
-            <button
-              ref={tabSearchBtnRef}
-              type="button"
-              className={`icon-btn tiny${tabSearchOpen ? " active-accent" : ""}`}
-              onClick={() => {
-                if (!tabSearchOpen) commitActiveRef.current?.();
-                setTabSearchOpen((v) => !v);
-                setTabSearchQuery("");
-              }}
-              title="Search & switch open Replay tabs"
-              aria-label="Search Replay tabs"
-              aria-expanded={tabSearchOpen}
-            >
-              ⌕
-            </button>
-            <AnchoredPopover
-              open={tabSearchOpen}
-              anchorRef={tabSearchBtnRef}
-              onClose={() => setTabSearchOpen(false)}
-              align="right"
-              className="tab-search-popover"
-              role="dialog"
-              ariaLabel="Search Replay tabs"
-            >
-              <input
-                className="input tab-search-input"
-                autoFocus
-                placeholder="Filter tabs by title, target, group, notes, or request…"
-                value={tabSearchQuery}
-                onChange={(e) => setTabSearchQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && filteredTabs.length > 0) {
-                    app.setRepeaterActive(filteredTabs[0].key);
-                    setTabSearchOpen(false);
-                  }
-                }}
-              />
-              <div className="tab-search-list">
-                {filteredTabs.length === 0 ? (
-                  <div className="muted small italic tab-search-empty">No matching tabs</div>
-                ) : (
-                  filteredTabs.map((t) => {
-                    const dot = tabColorCss(t.color);
-                    return (
-                      <button
-                        key={t.key}
-                        type="button"
-                        className={`tab-search-row${t.key === active?.key ? " active" : ""}`}
-                        onClick={() => {
-                          app.setRepeaterActive(t.key);
-                          setTabSearchOpen(false);
-                        }}
-                      >
-                        <div className="tab-search-row-top">
-                          {dot && <span className="tab-color-dot" style={{ background: dot }} />}
-                          <span className="tab-search-title">{t.title}</span>
-                          {t.group && <span className="tag">{t.group}</span>}
-                          {t.ws && <span className="tag">WS</span>}
-                        </div>
-                        <div className="muted small mono tab-search-sub">{t.target || "(no target)"}</div>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </AnchoredPopover>
+            </div>
           </div>
 
-          <button
-            type="button"
-            className="icon-btn tiny"
-            onClick={() => updateLayout({ headerCollapsed: !layoutPrefs.headerCollapsed })}
-            title={layoutPrefs.headerCollapsed ? "Expand Replay toolbar" : "Collapse Replay toolbar to maximize editor height"}
-            aria-label={layoutPrefs.headerCollapsed ? "Expand toolbar" : "Collapse toolbar"}
-          >
-            {layoutPrefs.headerCollapsed ? "⌄" : "⌃"}
-          </button>
+          {active ? (
+            active.ws ? (
+              <WsReplayTab
+                key={active.key}
+                tab={active}
+                authProfiles={authProfiles}
+                layoutPrefs={layoutPrefs}
+                updateLayout={updateLayout}
+                registerCommit={(fn) => { commitActiveRef.current = fn; }}
+              />
+            ) : (
+              <RepeaterTabView
+                key={active.key}
+                tab={active}
+                grouped={grouped}
+                setGrouped={(next) => {
+                  manualBatchRef.current = true;
+                  setGrouped(next);
+                }}
+                resetManualBatch={() => {
+                  manualBatchRef.current = false;
+                }}
+                authProfiles={authProfiles}
+                layoutPrefs={layoutPrefs}
+                updateLayout={updateLayout}
+                registerCommit={(fn) => { commitActiveRef.current = fn; }}
+              />
+            )
+          ) : (
+            <div className="blank">
+              <p>
+                {activeFolderObj.id === INBOX_FOLDER_ID
+                  ? "Send a request here from Traffic (right-click → Send to Replay, or double-click), or"
+                  : `Folder "${activeFolderObj.name}" has no tabs yet. Drag tabs or groups into it from the sidebar, or`}
+              </p>
+              <button className="btn primary" onClick={newTab}>
+                Start a blank request
+              </button>
+              <button className="btn" onClick={() => newWsTab()}>
+                Start a WebSocket connection
+              </button>
+              <button className="btn" onClick={() => setPasting(true)}>
+                Paste a cURL command
+              </button>
+            </div>
+          )}
         </div>
-      </div>
-
-      {active ? (
-        active.ws ? (
-          <WsReplayTab
-            key={active.key}
-            tab={active}
-            authProfiles={authProfiles}
-            layoutPrefs={layoutPrefs}
-            updateLayout={updateLayout}
-            registerCommit={(fn) => { commitActiveRef.current = fn; }}
-          />
-        ) : (
-          <RepeaterTabView
-            key={active.key}
-            tab={active}
-            grouped={grouped}
-            setGrouped={(next) => {
-              manualBatchRef.current = true;
-              setGrouped(next);
-            }}
-            resetManualBatch={() => {
-              manualBatchRef.current = false;
-            }}
-            authProfiles={authProfiles}
-            layoutPrefs={layoutPrefs}
-            updateLayout={updateLayout}
-            registerCommit={(fn) => { commitActiveRef.current = fn; }}
-          />
-        )
-      ) : (
-        <div className="blank">
-          <p>Send a request here from Traffic (right-click → Send to Replay, or double-click), or</p>
-          <button className="btn primary" onClick={newTab}>
-            Start a blank request
-          </button>
-          <button className="btn" onClick={newWsTab}>
-            Start a WebSocket connection
-          </button>
-          <button className="btn" onClick={() => setPasting(true)}>
-            Paste a cURL command
-          </button>
-        </div>
-      )}
+      </Split>
 
       {pasting && <CurlDialog close={() => setPasting(false)} opener={curlButton} />}
+
+      {folderDialog && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label={folderDialog.mode === "create" ? "Create Replay folder" : "Rename Replay folder"} onMouseDown={() => setFolderDialog(null)}>
+          <div className="modal-box" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span>{folderDialog.mode === "create" ? "New Replay Folder" : "Rename Folder"}</span>
+              <button type="button" className="icon-btn tiny" onClick={() => setFolderDialog(null)} aria-label="Close">×</button>
+            </div>
+            <div className="modal-body">
+              <label className="label" htmlFor="replay-folder-name-input">Folder name</label>
+              <input
+                id="replay-folder-name-input"
+                className="input"
+                autoFocus
+                placeholder="e.g. Auth Flows, API v2, IDOR Checks…"
+                value={folderDialog.draft}
+                onChange={(e) => setFolderDialog({ ...folderDialog, draft: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    if (folderDialog.mode === "create") createFolder(folderDialog.draft);
+                    else if (folderDialog.id) renameFolder(folderDialog.id, folderDialog.draft);
+                    setFolderDialog(null);
+                  }
+                  if (e.key === "Escape") setFolderDialog(null);
+                }}
+              />
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn small" onClick={() => setFolderDialog(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn primary small"
+                disabled={!folderDialog.draft.trim()}
+                onClick={() => {
+                  if (folderDialog.mode === "create") createFolder(folderDialog.draft);
+                  else if (folderDialog.id) renameFolder(folderDialog.id, folderDialog.draft);
+                  setFolderDialog(null);
+                }}
+              >
+                {folderDialog.mode === "create" ? "Create Folder" : "Save Name"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {groupDialog && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Tab group" onMouseDown={() => setGroupDialog(null)}>
@@ -923,8 +1512,12 @@ interface SentHistoryState {
   draft: { raw: string; target: string } | null;
 }
 
-function historyStorageKey(project: string, tab: RepeaterTab): string {
+function legacyHistoryStorageKey(project: string, tab: RepeaterTab): string {
   return `brainproxy.repeater.history.v1:${project || "_default"}:${tab.id ?? tab.key}`;
+}
+
+function tabHistoryId(tab: RepeaterTab): string {
+  return String(tab.id ?? tab.key);
 }
 
 function compactSentForStorage(list: Sent[]): Sent[] {
@@ -949,31 +1542,102 @@ function compactSentForStorage(list: Sent[]): Sent[] {
   });
 }
 
-function loadPersistedHistory(project: string, tab: RepeaterTab): SentHistoryState | null {
+// Per-project cache of Replay send history backed by `.bpdb` (`project state replay_history`).
+type ReplayHistoryMap = Record<string, SentHistoryState>;
+const projectHistoryCache = new Map<string, ReplayHistoryMap>();
+const projectHistoryLoaded = new Map<string, Promise<ReplayHistoryMap>>();
+const projectHistoryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function parseHistoryEntry(raw: unknown): SentHistoryState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const p = raw as { list?: unknown; at?: unknown; draft?: { raw?: unknown; target?: unknown } | null };
+  if (!Array.isArray(p.list)) return null;
+  return {
+    list: p.list as Sent[],
+    at: typeof p.at === "number" ? Math.max(-1, Math.min(p.at, p.list.length)) : p.list.length - 1,
+    draft: p.draft && typeof p.draft.raw === "string" ? { raw: p.draft.raw, target: typeof p.draft.target === "string" ? p.draft.target : "" } : null,
+  };
+}
+
+function loadLegacyHistory(project: string, tab: RepeaterTab): SentHistoryState | null {
   try {
-    const raw = localStorage.getItem(historyStorageKey(project, tab));
+    const raw = localStorage.getItem(legacyHistoryStorageKey(project, tab));
     if (!raw) return null;
-    const p = JSON.parse(raw);
-    if (!p || !Array.isArray(p.list)) return null;
-    return {
-      list: p.list,
-      at: typeof p.at === "number" ? Math.max(-1, Math.min(p.at, p.list.length)) : p.list.length - 1,
-      draft: p.draft && typeof p.draft.raw === "string" ? p.draft : null,
-    };
+    return parseHistoryEntry(JSON.parse(raw));
   } catch {
     return null;
   }
 }
 
-function persistHistory(project: string, tab: RepeaterTab, state: SentHistoryState): void {
-  try {
-    const payload = {
-      list: compactSentForStorage(state.list),
-      at: state.at,
-      draft: state.draft,
-    };
-    localStorage.setItem(historyStorageKey(project, tab), JSON.stringify(payload));
-  } catch {}
+async function ensureProjectHistory(project: string): Promise<ReplayHistoryMap> {
+  if (projectHistoryCache.has(project)) return projectHistoryCache.get(project)!;
+  const inflight = projectHistoryLoaded.get(project);
+  if (inflight) return inflight;
+  const p = (async () => {
+    const out: ReplayHistoryMap = {};
+    if (project) {
+      try {
+        const res = await run<{ value?: Record<string, unknown> | null }>(["project", "state", "replay_history"], { project });
+        if (res.value && typeof res.value === "object") {
+          for (const [k, v] of Object.entries(res.value)) {
+            const parsed = parseHistoryEntry(v);
+            if (parsed) out[k] = parsed;
+          }
+        }
+      } catch {
+        /* fallback to empty map */
+      }
+    }
+    projectHistoryCache.set(project, out);
+    projectHistoryLoaded.delete(project);
+    return out;
+  })();
+  projectHistoryLoaded.set(project, p);
+  return p;
+}
+
+function flushProjectHistory(project: string): Promise<void> {
+  if (!project) return Promise.resolve();
+  const timer = projectHistoryTimers.get(project);
+  if (timer) {
+    clearTimeout(timer);
+    projectHistoryTimers.delete(project);
+  }
+  const map = projectHistoryCache.get(project);
+  if (!map) return Promise.resolve();
+  return run(["project", "state", "replay_history", "--set"], { project, stdin: JSON.stringify(map) })
+    .then(() => {})
+    .catch(() => {});
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("brainproxy:flush-project", ((e: CustomEvent<{ project?: string; promises?: Promise<unknown>[] }>) => {
+    const p = e.detail?.project;
+    if (p) {
+      const done = flushProjectHistory(p);
+      e.detail?.promises?.push(done);
+    }
+  }) as EventListener);
+}
+
+function persistHistoryToProject(project: string, tab: RepeaterTab, state: SentHistoryState): void {
+  if (!project) return;
+  const map = projectHistoryCache.get(project) ?? {};
+  map[tabHistoryId(tab)] = {
+    list: compactSentForStorage(state.list),
+    at: state.at,
+    draft: state.draft,
+  };
+  projectHistoryCache.set(project, map);
+  const existing = projectHistoryTimers.get(project);
+  if (existing) clearTimeout(existing);
+  projectHistoryTimers.set(
+    project,
+    setTimeout(() => {
+      projectHistoryTimers.delete(project);
+      flushProjectHistory(project);
+    }, 650),
+  );
 }
 
 // Send history survives switching tabs (the tab view remounts), keyed by tab; so does a send
@@ -1018,20 +1682,35 @@ function RepeaterTabView({
   const [actionsRevision, setActionsRevision] = useState(0);
   const [inspectedHop, setInspectedHop] = useState<{ hop: RedirectHop; entry: HistoryEntry } | null>(null);
 
-  // Hydrate persisted snapshot history once per tab session if empty.
+  // Hydrate persisted snapshot history from `.bpdb` (with one-time legacy localStorage import).
   useEffect(() => {
+    let live = true;
     const cur = sentByTab.get(tab.key);
     if (cur.list.length > 0) return;
-    const saved = loadPersistedHistory(project, tab);
-    if (saved && saved.list.length > 0) {
-      sentByTab.update(tab.key, () => saved);
-    }
+    ensureProjectHistory(project).then((map) => {
+      if (!live) return;
+      if (sentByTab.get(tab.key).list.length > 0) return;
+      const key = tabHistoryId(tab);
+      const fromProject = map[key];
+      if (fromProject && fromProject.list.length > 0) {
+        sentByTab.update(tab.key, () => fromProject);
+        return;
+      }
+      const legacy = loadLegacyHistory(project, tab);
+      if (legacy && legacy.list.length > 0) {
+        sentByTab.update(tab.key, () => legacy);
+        persistHistoryToProject(project, tab, legacy);
+      }
+    });
+    return () => {
+      live = false;
+    };
   }, [project, tab.key, tab.id]);
 
-  // Persist snapshot history when updated.
+  // Persist snapshot history into `.bpdb` when updated.
   useEffect(() => {
     if (sent.list.length > 0 || sent.draft) {
-      persistHistory(project, tab, sent);
+      persistHistoryToProject(project, tab, sent);
     }
   }, [project, tab.key, tab.id, sent]);
 
@@ -1580,6 +2259,45 @@ function RepeaterTabView({
     </div>
   );
 
+  const repeaterMsgContext = (isResponse: boolean) => {
+    const effTarget = withScheme(guessTarget(raw, target));
+    const hid = shownResult?.id ?? current?.result?.id ?? null;
+    const reqLine = raw.split(/\r?\n/, 1)[0] ?? "";
+    const reqParts = reqLine.trim().split(/\s+/);
+    const reqUrl = effTarget ? `${effTarget.replace(/\/$/, "")}${reqParts[1] || "/"}` : reqParts[1] || "";
+    return buildMessageContextMenu({
+      isResponse,
+      onSendToOrganiser: (collectionId) =>
+        app.sendToOrganiser({
+          rawRequest: current?.sent ?? raw,
+          rawResponse: respRawStr,
+          binary: tab.binary,
+          target: effTarget,
+          url: reqUrl || undefined,
+          tool: "Replay",
+          statusCode: shownResult?.response?.status ?? null,
+          length: (shownResult?.response as any)?.raw_length ?? null,
+          notes,
+          historyId: hid,
+          collectionId,
+        }),
+      organiserCollections: app.organiser.collections,
+      onSendToFuzzer: () => app.sendToFuzzer({ raw, binary: tab.binary, target: effTarget }),
+      onSendToAuthAnalyzer: () => {
+        if (hid) app.sendToAuthAnalyzer(hid);
+        else app.toast("Send the request first to test with Auth Analyzer", "error");
+      },
+      onCreateFinding: () =>
+        app.newFinding(
+          draftFromRequest(raw, effTarget, hid ?? undefined),
+        ),
+      onCsrfPoc: () => openPoc("csrf"),
+      onClickjackingPoc: () => openPoc("clickjacking"),
+      onCopyUrl: reqUrl ? () => navigator.clipboard?.writeText(reqUrl).then(() => app.toast("URL copied")) : undefined,
+      onCopyAsCurl: () => copyCurl(),
+    });
+  };
+
   const requestPane = (
     <HttpView
       title="Request"
@@ -1591,6 +2309,7 @@ function RepeaterTabView({
       onTargetFromUrl={(nextTarget) => setTarget(nextTarget)}
       onSendToDecoder={app.sendToDecoder}
       onSendToComparer={app.sendToComparer}
+      contextMenu={() => repeaterMsgContext(false)}
       allowRequestTools={true}
       onToast={app.toast}
       onSelectionChange={(info) =>
@@ -1634,6 +2353,7 @@ function RepeaterTabView({
       placeholder={current?.error ?? (busy ? "Waiting for the response…" : raced ? (raced.open != null ? "Loading the response…" : "Select a response above") : "Send the request to see the response")}
       onSendToDecoder={app.sendToDecoder}
       onSendToComparer={app.sendToComparer}
+      contextMenu={() => repeaterMsgContext(true)}
       allowRequestTools={false}
       onToast={app.toast}
       onSelectionChange={(info) =>

@@ -470,13 +470,28 @@ export function testedSides(r: TestResult): { id: "request" | "answer" | "respon
   return sides.filter((s): s is typeof s & { tested: Tested } => !!s.tested);
 }
 
-/** "Changed by match-and-replace rule 1, 2", from a row's `edited_by` or `response_edits`. */
-export function ruleEditNote(edits: { rule?: number | null; outcome?: string }[] | undefined): string {
-  const ids = (edits ?? []).filter((e) => !e.outcome).map((e) => e.rule).filter((id): id is number => id != null);
-  const changed = ids.length ? `Changed by match-and-replace rule ${ids.join(", ")}` : "Changed by a match-and-replace rule";
+/** "Changed by match-and-replace rule 1, 2" or "Edited in Intercept", from `edited_by` / `response_edits`. */
+export function ruleEditNote(edits: { by?: string | null; rule?: number | null; intercept?: number | null; outcome?: string }[] | undefined): string {
   const stop = scriptStop(edits);
-  if (!stop) return changed;
-  return ids.length ? `${changed}. ${stop.note}` : stop.note;
+  const list = edits ?? [];
+  const ids = list.filter((e) => !e.outcome).map((e) => e.rule).filter((id): id is number => id != null);
+  const hasIntercept = list.some((e) => !e.outcome && e.intercept != null);
+  if (stop && !ids.length && !hasIntercept) return stop.note;
+  const parts: string[] = [];
+  if (hasIntercept) parts.push("Edited in Intercept");
+  if (ids.length) parts.push(`Changed by match-and-replace rule ${ids.join(", ")}`);
+  else if (!hasIntercept) parts.push("Changed by a match-and-replace rule");
+  if (stop) parts.push(stop.note);
+  return parts.join(". ");
+}
+
+/** Label for the Burp-style Original vs Modified request dropdown in Proxy › Traffic. */
+export function modifiedRequestLabel(edits: { by?: string | null; rule?: number | null; intercept?: number | null; outcome?: string }[] | undefined): string {
+  const list = edits ?? [];
+  const hasRule = list.some((e) => !e.outcome && e.rule != null);
+  const hasIntercept = list.some((e) => !e.outcome && e.intercept != null);
+  if (hasIntercept && !hasRule) return "Edited request";
+  return "Auto-modified request";
 }
 
 /**

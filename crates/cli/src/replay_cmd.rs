@@ -133,9 +133,19 @@ struct Tab {
     /// Optional tab group name used to organize Replay tabs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     group: Option<String>,
+    /// Optional folder id (defaults to "inbox") organizing Replay tabs and groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
     /// Per-tab notes written in Replay's Notes panel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayFolder {
+    id: String,
+    name: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -280,6 +290,10 @@ struct Tabs {
     tabs: Vec<Tab>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<ReplayFolder>,
+    #[serde(default, rename = "activeFolder", skip_serializing_if = "Option::is_none")]
+    active_folder: Option<String>,
 }
 
 pub fn replay(project: &Path, cmd: ReplayCmd, out: &Out) -> Result<(), Error> {
@@ -344,7 +358,13 @@ pub fn replay(project: &Path, cmd: ReplayCmd, out: &Out) -> Result<(), Error> {
             } else {
                 tabs.clone()
             };
-            let data = json!({"count": tabs.len(), "active": saved["active"], "rev": rev, "v": v, "tabs": listed});
+            let mut data = json!({"count": tabs.len(), "active": saved["active"], "rev": rev, "v": v, "tabs": listed});
+            if let Some(f) = saved.get("folders").filter(|v| v.is_array()) {
+                data["folders"] = f.clone();
+            }
+            if let Some(af) = saved.get("activeFolder").filter(|v| v.is_string()) {
+                data["activeFolder"] = af.clone();
+            }
             out.ok(data, || {
                 if tabs.is_empty() {
                     return "no saved Replay tabs".into();
@@ -391,21 +411,26 @@ pub fn replay(project: &Path, cmd: ReplayCmd, out: &Out) -> Result<(), Error> {
             let given = set.tabs.len();
             let mut store = Store::open(project)?;
             let (count, bytes, rev) = store.meta_update(KEY, |old| {
-                let (rev, before, active) = current(old.as_deref(), append || if_revision.is_some())?;
+                let (rev, before, active, prev_folders, prev_active_folder) =
+                    current(old.as_deref(), append || if_revision.is_some())?;
                 if let Some(want) = if_revision.filter(|w| *w != rev) {
                     return Err(Error::Conflict(format!(
                         "the saved Replay tabs are at revision {rev}, not {want}: they were saved from elsewhere \
                          meanwhile; list them again"
                     )));
                 }
-                let (mut before, active) = if append { (before, active) } else { (Vec::new(), None) };
+                let (mut before, active, keep_folders, keep_active_folder) = if append {
+                    (before, active, prev_folders, prev_active_folder)
+                } else {
+                    (Vec::new(), None, Vec::new(), None)
+                };
                 for (i, b) in before.iter_mut().enumerate() {
                     if b.is_object() && !b["id"].is_string() {
                         // The id a listing showed it by, so an app that read it keeps knowing it.
                         b["id"] = json!(format!("i{i}"));
                     }
                 }
-                let (json, count) = build(set, before, active, rev + 1)?;
+                let (json, count) = build(set, before, active, keep_folders, keep_active_folder, rev + 1)?;
                 let len = json.len();
                 Ok((Some(json), (count, len, rev + 1)))
             })?;
@@ -441,13 +466,15 @@ fn load(store: &Store) -> Result<Value, Error> {
     }
 }
 
-/// The stored set's revision, tabs and active tab, for a save over it. Refuses a set of a newer
-/// format, and a broken one when it is to be kept (`keep`: appending or checking the revision).
-fn current(stored: Option<&str>, keep: bool) -> Result<(u64, Vec<Value>, Option<usize>), Error> {
-    let Some(s) = stored else { return Ok((0, Vec::new(), None)) };
+type CurrentTabs = (u64, Vec<Value>, Option<usize>, Vec<Value>, Option<String>);
+
+/// Reads the saved set's revision, raw tabs, active index, folders and active folder.
+/// Refuses a newer format, and a broken one when it is to be kept (`keep`: appending or checking the revision).
+fn current(stored: Option<&str>, keep: bool) -> Result<CurrentTabs, Error> {
+    let Some(s) = stored else { return Ok((0, Vec::new(), None, Vec::new(), None)) };
     let v: Value = match serde_json::from_str(s) {
         Ok(v) => v,
-        Err(_) if !keep => return Ok((0, Vec::new(), None)),
+        Err(_) if !keep => return Ok((0, Vec::new(), None, Vec::new(), None)),
         Err(e) => {
             return Err(Error::InvalidInput(format!(
                 "the saved Replay tabs are not valid JSON ({e}); save new ones without --append or --if-revision"
@@ -463,7 +490,9 @@ fn current(stored: Option<&str>, keep: bool) -> Result<(u64, Vec<Value>, Option<
     }
     let tabs = v["tabs"].as_array().cloned().unwrap_or_default();
     let active = v["active"].as_u64().map(|a| a as usize).filter(|a| *a < tabs.len());
-    Ok((v["rev"].as_u64().unwrap_or(0), tabs, active))
+    let folders = v["folders"].as_array().cloned().unwrap_or_default();
+    let active_folder = v["activeFolder"].as_str().map(str::to_string);
+    Ok((v["rev"].as_u64().unwrap_or(0), tabs, active, folders, active_folder))
 }
 
 /// Checks a set to save. Returns it as given; [`build`] makes what is stored.
@@ -541,10 +570,31 @@ fn parse(input: &[u8]) -> Result<Tabs, Error> {
                 return Err(bad("group must be at most 100 non-control characters".into()));
             }
         }
+        if let Some(folder) = &t.folder {
+            if folder.is_empty() || folder.chars().count() > 64 || folder.chars().any(char::is_control) {
+                return Err(bad("folder must be 1 to 64 non-control characters".into()));
+            }
+        }
         if let Some(notes) = &t.notes {
             if notes.chars().count() > 65536 {
                 return Err(bad("notes is longer than 65536 characters".into()));
             }
+        }
+    }
+    if set.folders.len() > 200 {
+        return Err(Error::InvalidInput("at most 200 Replay folders can be saved".into()));
+    }
+    for f in &set.folders {
+        if f.id.is_empty() || f.id.chars().count() > 64 || f.id.chars().any(char::is_control) {
+            return Err(Error::InvalidInput("Replay folder id must be 1 to 64 non-control characters".into()));
+        }
+        if f.name.trim().is_empty() || f.name.chars().count() > 100 || f.name.chars().any(char::is_control) {
+            return Err(Error::InvalidInput("Replay folder name must be 1 to 100 non-control characters".into()));
+        }
+    }
+    if let Some(af) = &set.active_folder {
+        if af.is_empty() || af.chars().count() > 64 || af.chars().any(char::is_control) {
+            return Err(Error::InvalidInput("activeFolder must be 1 to 64 non-control characters".into()));
         }
     }
     Ok(set)
@@ -553,7 +603,14 @@ fn parse(input: &[u8]) -> Result<Tabs, Error> {
 /// The set to store as compact JSON, with its tab count: `set` after the tabs `before` (kept
 /// by an append), at revision `rev`. `set.active` counts among its own tabs; without it
 /// `active` (among `before`) stays.
-fn build(set: Tabs, before: Vec<Value>, active: Option<usize>, rev: u64) -> Result<(String, usize), Error> {
+fn build(
+    set: Tabs,
+    before: Vec<Value>,
+    active: Option<usize>,
+    keep_folders: Vec<Value>,
+    keep_active_folder: Option<String>,
+    rev: u64,
+) -> Result<(String, usize), Error> {
     let count = before.len() + set.tabs.len();
     if count > MAX_TABS {
         return Err(Error::InvalidInput(format!(
@@ -569,6 +626,15 @@ fn build(set: Tabs, before: Vec<Value>, active: Option<usize>, rev: u64) -> Resu
     if let Some(id) = tabs.iter().filter_map(|t| t["id"].as_str()).find(|id| !ids.insert(*id)) {
         return Err(Error::InvalidInput(format!("two Replay tabs have the id {id:?}; ids are unique")));
     }
+    let mut folders = keep_folders;
+    let mut seen_folders: std::collections::HashSet<String> =
+        folders.iter().filter_map(|f| f["id"].as_str().map(str::to_string)).collect();
+    for f in set.folders {
+        if seen_folders.insert(f.id.clone()) {
+            folders.push(serde_json::to_value(f).map_err(|e| Error::InvalidInput(e.to_string()))?);
+        }
+    }
+    let active_folder = set.active_folder.or(keep_active_folder);
     // The lowest format that holds what the tabs need: a build that can't read binary messages,
     // or doesn't keep ids, won't save over them.
     let binary = tabs.iter().any(|t| t["messages"].as_array().is_some_and(|m| m.iter().any(|m| !m.is_string())));
@@ -582,6 +648,12 @@ fn build(set: Tabs, before: Vec<Value>, active: Option<usize>, rev: u64) -> Resu
     let mut stored = json!({"v": v, "rev": rev, "tabs": tabs});
     if let Some(a) = active {
         stored["active"] = json!(a);
+    }
+    if !folders.is_empty() {
+        stored["folders"] = json!(folders);
+    }
+    if let Some(af) = active_folder {
+        stored["activeFolder"] = json!(af);
     }
     let json = serde_json::to_string(&stored).map_err(|e| Error::InvalidInput(e.to_string()))?;
     if json.len() > MAX_BYTES {
@@ -603,7 +675,7 @@ mod tests {
 
     /// What a first save of `input` stores.
     fn save(input: &[u8]) -> Result<(String, usize), Error> {
-        build(parse(input)?, Vec::new(), None, 1)
+        build(parse(input)?, Vec::new(), None, Vec::new(), None, 1)
     }
 
     fn err(input: &str) -> String {
@@ -813,31 +885,50 @@ mod tests {
     #[test]
     fn append_keeps_the_saved_tabs_and_their_active_one() {
         let saved = json!({"v": 1, "rev": 4, "tabs": [{"kind": "http", "request": "a"}, {"request": "b", "later": 1}],
-            "active": 1})
+            "active": 1, "folders": [{"id": "auth", "name": "Auth"}], "activeFolder": "auth"})
         .to_string();
-        let (rev, before, active) = current(Some(&saved), true).unwrap();
-        assert_eq!((rev, before.len(), active), (4, 2, Some(1)));
+        let (rev, before, active, folders, active_folder) = current(Some(&saved), true).unwrap();
+        assert_eq!((rev, before.len(), active, folders.len(), active_folder.as_deref()), (4, 2, Some(1), 1, Some("auth")));
         // Kept as stored, a newer field included; the active tab stays unless the new set names one.
-        let (json, count) =
-            build(parse(br#"{"tabs": [{"request": "c"}]}"#).unwrap(), before.clone(), active, 5).unwrap();
+        let (json, count) = build(
+            parse(br#"{"tabs": [{"request": "c", "folder": "auth"}]}"#).unwrap(),
+            before.clone(),
+            active,
+            folders.clone(),
+            active_folder.clone(),
+            5,
+        )
+        .unwrap();
         let v: Value = serde_json::from_str(&json).unwrap();
         assert_eq!((count, &v["rev"], &v["active"]), (3, &json!(5), &json!(1)));
         assert_eq!(v["tabs"][1]["later"], 1);
         assert_eq!(v["tabs"][2]["request"], "c");
-        let (json, _) =
-            build(parse(br#"{"tabs": [{"request": "c"}], "active": 0}"#).unwrap(), before, active, 5).unwrap();
+        assert_eq!(v["tabs"][2]["folder"], "auth");
+        assert_eq!(v["folders"][0]["name"], "Auth");
+        assert_eq!(v["activeFolder"], "auth");
+        let (json, _) = build(
+            parse(br#"{"tabs": [{"request": "c"}], "active": 0}"#).unwrap(),
+            before,
+            active,
+            folders,
+            active_folder,
+            5,
+        )
+        .unwrap();
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap()["active"], 2);
         // The cap counts the saved tabs too.
         let full = vec![json!({"request": ""}); MAX_TABS];
-        let e = build(parse(br#"{"tabs": [{"request": ""}]}"#).unwrap(), full, None, 1).unwrap_err().to_string();
+        let e = build(parse(br#"{"tabs": [{"request": ""}]}"#).unwrap(), full, None, Vec::new(), None, 1)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("501 Replay tabs with the saved ones"), "{e}");
     }
 
     #[test]
     fn a_save_refuses_newer_and_broken_sets_it_would_lose() {
-        assert_eq!(current(None, true).unwrap(), (0, Vec::new(), None));
+        assert_eq!(current(None, true).unwrap(), (0, Vec::new(), None, Vec::new(), None));
         // Before revisions: revision 0; an active past the end is dropped.
-        let (rev, tabs, active) = current(Some(r#"{"tabs": [{"request": ""}], "active": 3}"#), true).unwrap();
+        let (rev, tabs, active, _, _) = current(Some(r#"{"tabs": [{"request": ""}], "active": 3}"#), true).unwrap();
         assert_eq!((rev, tabs.len(), active), (0, 1, None));
         let newer = json!({"v": 4, "rev": 9, "tabs": []}).to_string();
         let e = current(Some(&newer), false).unwrap_err();
@@ -848,7 +939,7 @@ mod tests {
         assert_eq!(current(Some(r#"{"v": 3, "rev": 3, "tabs": []}"#), true).unwrap().0, 3);
         assert_eq!(current(Some(r#"{"v": 4, "rev": 3, "tabs": []}"#), true).unwrap_err().kind(), "conflict");
         // A broken set can only be replaced outright.
-        assert_eq!(current(Some("{"), false).unwrap(), (0, Vec::new(), None));
+        assert_eq!(current(Some("{"), false).unwrap(), (0, Vec::new(), None, Vec::new(), None));
         assert!(current(Some("{"), true).unwrap_err().to_string().contains("without --append"));
     }
 
@@ -863,7 +954,8 @@ mod tests {
         }
         // An append can't bring an id the saved tabs have.
         let before = vec![json!({"id": "a", "request": ""})];
-        let e = build(parse(br#"{"tabs": [{"id": "a", "request": ""}]}"#).unwrap(), before, None, 2).unwrap_err();
+        let e = build(parse(br#"{"tabs": [{"id": "a", "request": ""}]}"#).unwrap(), before, None, Vec::new(), None, 2)
+            .unwrap_err();
         assert!(e.to_string().contains("unique"), "{e}");
         let id = new_id().unwrap();
         assert!(id.len() == 25 && id.starts_with('t') && id != new_id().unwrap(), "{id}");
@@ -882,8 +974,10 @@ mod tests {
         let (json, _) = save(br#"{"tabs": [{"kind": "ws", "request": "", "messages": ["a"]}]}"#).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap()["v"], 1);
         // An append of text tabs to a set holding a binary message keeps it at 2.
-        let (_, before, _) = current(Some(&json!({"v": 2, "rev": 1, "tabs": v["tabs"]}).to_string()), true).unwrap();
-        let (json, _) = build(parse(br#"{"tabs": [{"request": "x"}]}"#).unwrap(), before, None, 2).unwrap();
+        let (_, before, _, _, _) =
+            current(Some(&json!({"v": 2, "rev": 1, "tabs": v["tabs"]}).to_string()), true).unwrap();
+        let (json, _) = build(parse(br#"{"tabs": [{"request": "x"}]}"#).unwrap(), before, None, Vec::new(), None, 2)
+            .unwrap();
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap()["v"], 2);
     }
 }

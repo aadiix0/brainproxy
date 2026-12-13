@@ -9,7 +9,21 @@ import { proxyControl, type ProxyControl } from "./views/proxyPort";
 import { clearReplayTabs } from "./views/replayCalls";
 import type { ReplayOptions } from "./views/replayOptions";
 import type { WsOut } from "./views/ws";
-import { LIST_ARGS, NEWER, closingSaves, fromSaved, mergeNote, newerFormat, revisions, saver, toSaved, withIds } from "./views/replayTabs";
+import {
+  INBOX_FOLDER_ID,
+  LIST_ARGS,
+  NEWER,
+  closingSaves,
+  defaultReplayFolders,
+  fromSaved,
+  mergeNote,
+  newerFormat,
+  revisions,
+  saver,
+  toSaved,
+  withIds,
+  type ReplayFolder,
+} from "./views/replayTabs";
 import type { HistoryPick } from "./views/trafficActions";
 import type { MenuItem } from "./ui/Menu";
 import {
@@ -22,6 +36,26 @@ import {
   type OrganiserState,
 } from "./views/organiser.ts";
 import { appendFeedEvent, inferEventSource, type FeedEvent } from "./views/feedEvents.ts";
+
+export interface BackupConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  inScopeOnly: boolean;
+  showProgressDialog: boolean;
+  deleteOnCleanShutdown: boolean;
+  lastBackupAt: string | null;
+  lastBackupBytes: number | null;
+}
+
+export const DEFAULT_BACKUP_CONFIG: BackupConfig = {
+  enabled: false,
+  intervalMinutes: 30,
+  inScopeOnly: false,
+  showProgressDialog: true,
+  deleteOnCleanShutdown: true,
+  lastBackupAt: null,
+  lastBackupBytes: null,
+};
 
 export type Tab =
   | "dashboard"
@@ -62,8 +96,10 @@ export interface Handoff {
   options?: Partial<ReplayOptions>;
   /** Accent color preset or hex value shown on the Replay tab. */
   color?: string;
-  /** Group/folder name for organizing Replay tabs. */
+  /** Group name for organizing Replay tabs within a folder. */
   group?: string;
+  /** Folder id (defaults to "inbox") for organizing Replay tabs and groups. */
+  folder?: string;
   /** Per-tab persistent notes. */
   notes?: string;
   /** Session-only origin badge so Replay can jump back to where the request came from. */
@@ -101,16 +137,23 @@ interface State {
   /** Saves a temporary project to a file the user picks, then switches to it. */
   saveAs: () => Promise<void>;
   /**
-   * Saves Replay's tabs to the project now instead of after the usual pause (the project or the
-   * window is closing). Rejects if they couldn't be saved.
+   * Saves Replay's tabs (and folders) to the project now instead of after the usual pause.
    */
   flushReplayTabs: () => Promise<void>;
+  /** Flushes all pending project workspace saves (Replay, Organiser, Feed, Comparer) into .bpdb. */
+  flushAllProjectData: () => Promise<void>;
+  /** Removes the sibling .backup file on clean shutdown when configured. */
+  cleanupBackupOnQuit: () => Promise<void>;
   tab: Tab;
   setTab: (t: Tab) => void;
   dashboardSub: "dash" | "scan" | "findings";
   setDashboardSub: (sub: "dash" | "scan" | "findings") => void;
   repeater: RepeaterTab[];
   setRepeater: (f: (tabs: RepeaterTab[]) => RepeaterTab[]) => void;
+  replayFolders: ReplayFolder[];
+  setReplayFolders: (f: (folders: ReplayFolder[]) => ReplayFolder[]) => void;
+  replayActiveFolder: string;
+  setReplayActiveFolder: (folderId: string) => void;
   /**
    * An open Replay editor's way to pass its text up at once (it does so 300 ms after typing
    * otherwise), called before Replay's tabs are saved on close. Returns the undo.
@@ -164,6 +207,14 @@ interface State {
   feedEvents: FeedEvent[];
   recordFeedEvent: (event: Omit<FeedEvent, "id" | "time"> & { id?: string; time?: string }) => void;
   clearFeedEvents: () => void;
+  /** Project automatic backup configuration and actions. */
+  backupConfig: BackupConfig;
+  backupPath: string;
+  backupExists: boolean;
+  backupRunning: boolean;
+  backupProgressVisible: boolean;
+  updateBackupConfig: (patch: Partial<BackupConfig>) => Promise<void>;
+  runBackupNow: (opts?: { showDialog?: boolean; silent?: boolean }) => Promise<void>;
   /** The proxy the app started in this project (stopped when it closes); pass it to proxyPort.ts's helpers. */
   proxy: ProxyControl;
 }
@@ -212,13 +263,20 @@ export function AppProvider({
     }
   }, []);
   const tab = tabState;
+  const tabRef = useRef<Tab>(tab);
+  tabRef.current = tab;
   const [repeater, setRepeaterState] = useState<RepeaterTab[]>([]);
   const [repeaterActive, setRepeaterActiveState] = useState(0);
+  const [replayFolders, setReplayFoldersState] = useState<ReplayFolder[]>(() => defaultReplayFolders());
+  const [replayActiveFolder, setReplayActiveFolderState] = useState<string>(INBOX_FOLDER_ID);
   const [organiser, setOrganiserState] = useState<OrganiserState>(() => defaultOrganiserState());
   const [fuzzerInput, setFuzzerInput] = useState<Handoff | null>(null);
   const [accessInput, setAccessInput] = useState<HistoryPick[] | null>(null);
   const [jobFocus, setJobFocus] = useState<{ id: number } | null>(null);
-  const [comparer, setComparer] = useState<string[]>([]);
+  const [comparer, setComparerState] = useState<string[]>([]);
+  const comparerRef = useRef<string[]>([]);
+  const comparerLoadedRef = useRef(false);
+  const comparerSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [decoderInput, setDecoderInput] = useState<{ text: string; key: number } | null>(null);
   const [findingDraft, setFindingDraft] = useState<FindingDraft | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -229,16 +287,19 @@ export function AppProvider({
   const [feedOpen, setFeedOpen] = useState(false);
   const [feedTab, setFeedTab] = useState<"issues" | "events">("issues");
   const feedStorageKey = `brainproxy.feed.events.v1:${project || "_default"}`;
-  const [feedEvents, setFeedEvents] = useState<FeedEvent[]>(() => {
-    try {
-      const raw = sessionStorage.getItem(feedStorageKey);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
+  const [feedEvents, setFeedEvents] = useState<FeedEvent[]>([]);
+  const feedEventsRef = useRef<FeedEvent[]>([]);
+  const feedLoadedRef = useRef(false);
+  const feedSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [backupConfig, setBackupConfigState] = useState<BackupConfig>(() => ({ ...DEFAULT_BACKUP_CONFIG }));
+  const backupConfigRef = useRef<BackupConfig>(backupConfig);
+  backupConfigRef.current = backupConfig;
+  const [backupPath, setBackupPath] = useState<string>("");
+  const [backupExists, setBackupExists] = useState<boolean>(false);
+  const [backupRunning, setBackupRunning] = useState<boolean>(false);
+  const [backupProgressVisible, setBackupProgressVisible] = useState<boolean>(false);
+  const backupRunningRef = useRef(false);
   // Mutated in place: the views read it when they act, nothing renders from it.
   const proxy = useRef(proxyControl()).current;
   // Keys of tabs and toasts, from 1 in each project. Replay keeps sends in flight and results
@@ -248,6 +309,71 @@ export function AppProvider({
   const nextKey = useRef(1);
   const newKey = useRef(() => nextKey.current++).current;
   useEffect(() => () => clearReplayTabs(cancelCli), []);
+
+  const persistFeedNow = useCallback(
+    (list: FeedEvent[]) =>
+      run(["project", "state", "feed_events", "--set"], { project, stdin: JSON.stringify(list) }).catch(() => {}),
+    [project],
+  );
+
+  const scheduleFeedSave = useCallback(
+    (_list?: FeedEvent[]) => {
+      if (!feedLoadedRef.current) return;
+      if (feedSaveTimer.current) clearTimeout(feedSaveTimer.current);
+      feedSaveTimer.current = setTimeout(() => {
+        feedSaveTimer.current = null;
+        void persistFeedNow(feedEventsRef.current);
+      }, 600);
+    },
+    [persistFeedNow],
+  );
+
+  // Load persisted Feed Event Log from project .bpdb (migrating legacy sessionStorage once).
+  useEffect(() => {
+    let cancelled = false;
+    feedLoadedRef.current = false;
+    run<{ present?: boolean; data?: unknown }>(["project", "state", "feed_events"], { project })
+      .then((res) => {
+        if (cancelled) return;
+        let restored: FeedEvent[] = [];
+        if (res?.present && Array.isArray(res.data)) {
+          restored = res.data as FeedEvent[];
+        } else {
+          try {
+            const legacy = sessionStorage.getItem(feedStorageKey);
+            if (legacy) {
+              const parsed = JSON.parse(legacy);
+              if (Array.isArray(parsed)) restored = parsed as FeedEvent[];
+              sessionStorage.removeItem(feedStorageKey);
+            }
+          } catch {}
+        }
+        // Merge any events recorded before load finished.
+        let merged = restored;
+        for (const ev of [...feedEventsRef.current].reverse()) {
+          merged = appendFeedEvent(merged, ev);
+        }
+        feedEventsRef.current = merged;
+        setFeedEvents(merged);
+        feedLoadedRef.current = true;
+        if (merged.length > 0 && !res?.present) {
+          void persistFeedNow(merged);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) feedLoadedRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+      if (feedSaveTimer.current) {
+        clearTimeout(feedSaveTimer.current);
+        feedSaveTimer.current = null;
+      }
+      if (feedLoadedRef.current && !tempRef.current) {
+        void persistFeedNow(feedEventsRef.current);
+      }
+    };
+  }, [project, feedStorageKey, persistFeedNow]);
 
   const recordFeedEvent = useCallback(
     (event: Omit<FeedEvent, "id" | "time"> & { id?: string; time?: string }) => {
@@ -261,23 +387,78 @@ export function AppProvider({
         historyId: event.historyId,
         jobId: event.jobId,
       };
-      setFeedEvents((cur) => {
-        const next = appendFeedEvent(cur, full);
-        try {
-          sessionStorage.setItem(feedStorageKey, JSON.stringify(next));
-        } catch {}
-        return next;
-      });
+      const next = appendFeedEvent(feedEventsRef.current, full);
+      if (next === feedEventsRef.current) return;
+      feedEventsRef.current = next;
+      setFeedEvents(next);
+      scheduleFeedSave(next);
     },
-    [feedStorageKey],
+    [scheduleFeedSave],
   );
 
   const clearFeedEvents = useCallback(() => {
+    feedEventsRef.current = [];
     setFeedEvents([]);
+    if (feedSaveTimer.current) {
+      clearTimeout(feedSaveTimer.current);
+      feedSaveTimer.current = null;
+    }
+    void persistFeedNow([]);
     try {
       sessionStorage.removeItem(feedStorageKey);
     } catch {}
-  }, [feedStorageKey]);
+  }, [feedStorageKey, persistFeedNow]);
+
+  // Persist Comparer / Diff items per project in .bpdb.
+  const persistComparerNow = useCallback(
+    (items: string[]) =>
+      run(["project", "state", "comparer", "--set"], { project, stdin: JSON.stringify(items) }).catch(() => {}),
+    [project],
+  );
+
+  const setComparer = useCallback(
+    (items: string[]) => {
+      const capped = items.slice(-12);
+      comparerRef.current = capped;
+      setComparerState(capped);
+      if (!comparerLoadedRef.current) return;
+      if (comparerSaveTimer.current) clearTimeout(comparerSaveTimer.current);
+      comparerSaveTimer.current = setTimeout(() => {
+        comparerSaveTimer.current = null;
+        void persistComparerNow(comparerRef.current);
+      }, 400);
+    },
+    [persistComparerNow],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    comparerLoadedRef.current = false;
+    run<{ present?: boolean; data?: unknown }>(["project", "state", "comparer"], { project })
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.present && Array.isArray(res.data)) {
+          const restored = res.data.filter((x): x is string => typeof x === "string").slice(-12);
+          const merged = [...restored, ...comparerRef.current].slice(-12);
+          comparerRef.current = merged;
+          setComparerState(merged);
+        }
+        comparerLoadedRef.current = true;
+      })
+      .catch(() => {
+        if (!cancelled) comparerLoadedRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+      if (comparerSaveTimer.current) {
+        clearTimeout(comparerSaveTimer.current);
+        comparerSaveTimer.current = null;
+      }
+      if (comparerLoadedRef.current && !tempRef.current) {
+        void persistComparerNow(comparerRef.current);
+      }
+    };
+  }, [project, persistComparerNow]);
 
   const openFeed = useCallback((target?: "issues" | "events") => {
     if (target) setFeedTab(target);
@@ -307,10 +488,12 @@ export function AppProvider({
     }
   }, [notice, toast]);
 
-  // Replay's tabs as of the last change, before React renders it: a save on close reads them
+  // Replay's tabs & folders as of the last change, before React renders it: a save on close reads them
   // right after the editors pass their text up.
   const repeaterRef = useRef<RepeaterTab[]>([]);
   const activeRef = useRef(0);
+  const replayFoldersRef = useRef<ReplayFolder[]>(replayFolders);
+  const replayActiveFolderRef = useRef<string>(replayActiveFolder);
   const setRepeater = useCallback((f: (tabs: RepeaterTab[]) => RepeaterTab[]) => {
     repeaterRef.current = withIds(f(repeaterRef.current));
     setRepeaterState(repeaterRef.current);
@@ -318,6 +501,18 @@ export function AppProvider({
   const setRepeaterActive = useCallback((key: number) => {
     activeRef.current = key;
     setRepeaterActiveState(key);
+  }, []);
+  const setReplayFolders = useCallback((f: (folders: ReplayFolder[]) => ReplayFolder[]) => {
+    const next = f(replayFoldersRef.current);
+    const hasInbox = next.some((x) => x.id === INBOX_FOLDER_ID);
+    const normalized = hasInbox ? next : [{ id: INBOX_FOLDER_ID, name: "Inbox", system: true }, ...next];
+    replayFoldersRef.current = normalized;
+    setReplayFoldersState(normalized);
+  }, []);
+  const setReplayActiveFolder = useCallback((folderId: string) => {
+    const clean = folderId?.trim() || INBOX_FOLDER_ID;
+    replayActiveFolderRef.current = clean;
+    setReplayActiveFolderState(clean);
   }, []);
   const editors = useRef(new Set<() => void>());
   const addReplayEditor = useCallback((commit: () => void) => {
@@ -335,7 +530,10 @@ export function AppProvider({
   const toastRef = useRef(toast);
   toastRef.current = toast;
   // Made only when a save is due, not on every change: it can be large.
-  const tabsBody = useCallback(() => JSON.stringify(toSaved(repeaterRef.current, activeRef.current)), []);
+  const tabsBody = useCallback(
+    () => JSON.stringify(toSaved(repeaterRef.current, activeRef.current, replayFoldersRef.current, replayActiveFolderRef.current)),
+    [],
+  );
   const revsRef = useRef<ReturnType<typeof revisions> | null>(null);
   revsRef.current ??= revisions({
     cli: (args, stdin) => run(args, stdin == null ? { project } : { stdin, project }),
@@ -373,7 +571,11 @@ export function AppProvider({
       .then((data) => {
         if (cancelled) return;
         const saved = fromSaved(data, newKey);
-        tabSaver.loaded(JSON.stringify(toSaved(saved.tabs, saved.activeKey ?? 0)));
+        replayFoldersRef.current = saved.folders;
+        setReplayFoldersState(saved.folders);
+        replayActiveFolderRef.current = saved.activeFolder;
+        setReplayActiveFolderState(saved.activeFolder);
+        tabSaver.loaded(JSON.stringify(toSaved(saved.tabs, saved.activeKey ?? 0, saved.folders, saved.activeFolder)));
         tabRevs.loaded(data);
         // Tabs sent here while they loaded stay, after the saved ones.
         setRepeater((cur) => [...saved.tabs, ...cur]);
@@ -397,17 +599,13 @@ export function AppProvider({
   }, [project, tabSaver, tabRevs, setRepeater, setRepeaterActive, flushReplayTabs]);
   useEffect(() => {
     if (tabsLoaded) tabSaver.schedule(tabsBody);
-  }, [tabsLoaded, repeater, repeaterActive, tabSaver, tabsBody]);
+  }, [tabsLoaded, repeater, repeaterActive, replayFolders, replayActiveFolder, tabSaver, tabsBody]);
   // Back from the terminal where an agent saved tabs: they show up without waiting for a save.
   // A failure here is left to the next save, which reports it.
   useEffect(() => {
     if (!tabsLoaded) return;
     const check = () => void tabRevs.check().catch(() => {});
     window.addEventListener("focus", check);
-    // While Replay is shown, changes from elsewhere show up within 2 s.
-    // ponytail: the merge compares the tabs as the editors last passed them up (300 ms after
-    // typing stops), so a change from elsewhere to the very tab being typed in within that
-    // moment can win over the last keystrokes; revisit if editors pass text up at once.
     const poll = tab === "repeater" ? setInterval(() => document.visibilityState === "visible" && check(), REPLAY_POLL_MS) : null;
     return () => {
       window.removeEventListener("focus", check);
@@ -537,12 +735,145 @@ export function AppProvider({
     };
   }, [project, organiserStorageKey, persistOrganiserNow]);
 
+  const flushAllProjectData = useCallback(async () => {
+    if (tempRef.current) return;
+    const viewFlushes: Promise<unknown>[] = [];
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("brainproxy:flush-project", { detail: { project, promises: viewFlushes } }),
+      );
+    }
+    await Promise.all([
+      flushReplayTabs().catch(() => {}),
+      organiserLoadedRef.current ? persistOrganiserNow(organiserRef.current) : Promise.resolve(),
+      feedLoadedRef.current ? persistFeedNow(feedEventsRef.current) : Promise.resolve(),
+      comparerLoadedRef.current ? persistComparerNow(comparerRef.current) : Promise.resolve(),
+      ...viewFlushes.map((p) => Promise.resolve(p).catch(() => {})),
+    ]);
+  }, [project, flushReplayTabs, persistOrganiserNow, persistFeedNow, persistComparerNow]);
+
+  // Load Automatic Backup configuration for this project.
+  useEffect(() => {
+    let cancelled = false;
+    run<{ config?: Partial<BackupConfig>; backupPath?: string; backupExists?: boolean }>(
+      ["project", "backup-config"],
+      { project },
+    )
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.config) {
+          const next: BackupConfig = {
+            ...DEFAULT_BACKUP_CONFIG,
+            ...res.config,
+            intervalMinutes: Math.max(1, Math.min(1440, Number(res.config.intervalMinutes) || 30)),
+          };
+          backupConfigRef.current = next;
+          setBackupConfigState(next);
+        }
+        if (res?.backupPath) setBackupPath(res.backupPath);
+        if (typeof res?.backupExists === "boolean") setBackupExists(res.backupExists);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [project]);
+
+  const updateBackupConfig = useCallback(
+    async (patch: Partial<BackupConfig>) => {
+      const merged: BackupConfig = {
+        ...backupConfigRef.current,
+        ...patch,
+        intervalMinutes: Math.max(
+          1,
+          Math.min(1440, Number(patch.intervalMinutes ?? backupConfigRef.current.intervalMinutes) || 30),
+        ),
+      };
+      backupConfigRef.current = merged;
+      setBackupConfigState(merged);
+      try {
+        const res = await run<{ config?: BackupConfig; backupPath?: string; backupExists?: boolean }>(
+          ["project", "backup-config", "--set"],
+          { project, stdin: JSON.stringify(merged) },
+        );
+        if (res?.config) {
+          backupConfigRef.current = { ...DEFAULT_BACKUP_CONFIG, ...res.config };
+          setBackupConfigState(backupConfigRef.current);
+        }
+        if (res?.backupPath) setBackupPath(res.backupPath);
+        if (typeof res?.backupExists === "boolean") setBackupExists(res.backupExists);
+      } catch (e: any) {
+        toastRef.current(`Could not save backup settings: ${e?.message ?? e}`, "error");
+      }
+    },
+    [project],
+  );
+
+  const runBackupNow = useCallback(
+    async (opts?: { showDialog?: boolean; silent?: boolean }) => {
+      if (tempRef.current || backupRunningRef.current) return;
+      backupRunningRef.current = true;
+      setBackupRunning(true);
+      const cfg = backupConfigRef.current;
+      const showDlg = opts?.showDialog ?? cfg.showProgressDialog;
+      if (showDlg) setBackupProgressVisible(true);
+      try {
+        await flushAllProjectData();
+        const args = ["project", "backup", ...(cfg.inScopeOnly ? ["--in-scope-only"] : [])];
+        const res = await run<{ path: string; bytes: number; time: string }>(args, { project });
+        const nextCfg: BackupConfig = {
+          ...backupConfigRef.current,
+          lastBackupAt: res.time,
+          lastBackupBytes: res.bytes,
+        };
+        backupConfigRef.current = nextCfg;
+        setBackupConfigState(nextCfg);
+        setBackupPath(res.path);
+        setBackupExists(true);
+        if (!opts?.silent) {
+          toastRef.current(`Project backed up to ${res.path}`);
+        }
+      } catch (e: any) {
+        toastRef.current(`Automatic backup failed: ${e?.message ?? e}`, "error");
+      } finally {
+        backupRunningRef.current = false;
+        setBackupRunning(false);
+        setBackupProgressVisible(false);
+      }
+    },
+    [project, flushAllProjectData],
+  );
+
+  const cleanupBackupOnQuit = useCallback(async () => {
+    if (tempRef.current) return;
+    await flushAllProjectData();
+    if (backupConfigRef.current.deleteOnCleanShutdown) {
+      await run(["project", "backup", "--cleanup"], { project }).catch(() => {});
+    }
+  }, [project, flushAllProjectData]);
+
+  // Automatic backup interval timer (active for saved project files only).
+  useEffect(() => {
+    if (temp || !backupConfig.enabled) return;
+    const ms = Math.max(1, backupConfig.intervalMinutes) * 60_000;
+    const id = setInterval(() => {
+      void runBackupNow({ showDialog: backupConfigRef.current.showProgressDialog, silent: true });
+    }, ms);
+    return () => clearInterval(id);
+  }, [temp, backupConfig.enabled, backupConfig.intervalMinutes, runBackupNow]);
+
   const sendToRepeater = useCallback((h: Handoff) => {
     const key = newKey();
-    setRepeater((tabs) => [...tabs, { ...h, key, title: h.title ?? String(tabs.length + 1) }]);
+    const title = h.title ?? String(repeaterRef.current.length + 1);
+    const targetFolder = h.folder?.trim() || INBOX_FOLDER_ID;
+    const tabFolder = targetFolder === INBOX_FOLDER_ID ? undefined : targetFolder;
+    setRepeater((tabs) => [...tabs, { ...h, folder: tabFolder, key, title: h.title ?? String(tabs.length + 1) }]);
+    setReplayActiveFolder(targetFolder);
     setRepeaterActive(key);
-    setTab("repeater");
-  }, [setRepeater, setRepeaterActive]);
+    if (tabRef.current !== "repeater") {
+      toast(`Sent "${title}" to Replay`, "info", () => setTab("repeater"));
+    }
+  }, [setRepeater, setReplayActiveFolder, setRepeaterActive, setTab, toast]);
 
   const sendToOrganiser = useCallback(
     (h: OrganiserItemInput) => {
@@ -556,18 +887,22 @@ export function AppProvider({
       });
       toast(`Sent #${addedId} to Organiser (${colName})`, "info", () => setTab("organiser"));
     },
-    [setOrganiser, toast],
+    [setOrganiser, setTab, toast],
   );
 
   const sendToFuzzer = useCallback((h: Handoff) => {
     setFuzzerInput({ ...h });
-    setTab("fuzzer");
-  }, []);
+    if (tabRef.current !== "fuzzer") {
+      toast("Sent to Fuzzer", "info", () => setTab("fuzzer"));
+    }
+  }, [setTab, toast]);
 
   const sendToAccess = useCallback((picks: HistoryPick[]) => {
     setAccessInput([...picks]);
-    setTab("access");
-  }, []);
+    if (tabRef.current !== "access") {
+      toast(`Sent ${picks.length} request${picks.length === 1 ? "" : "s"} to Access`, "info", () => setTab("access"));
+    }
+  }, [setTab, toast]);
 
   const showJob = useCallback((id: number) => {
     setJobFocus({ id });
@@ -601,22 +936,25 @@ export function AppProvider({
 
   const sendToComparer = useCallback(
     (text: string) => {
-      setComparer((items) => [...items, text].slice(-12));
-      toast("Sent to Diff");
+      setComparer([...comparerRef.current, text].slice(-12));
+      if (tabRef.current !== "comparer") {
+        toast("Sent to Diff", "info", () => setTab("comparer"));
+      }
     },
-    [toast],
+    [setComparer, setTab, toast],
   );
 
   const sendToDecoder = useCallback((text: string) => {
     setDecoderInput({ text, key: newKey() });
-    setTab("decoder");
-  }, []);
+    if (tabRef.current !== "decoder") {
+      toast("Sent to Codec", "info", () => setTab("decoder"));
+    }
+  }, [setTab, toast]);
 
   const [authAnalyzerInput, setAuthAnalyzerInput] = useState<{ historyId: number; key: number } | null>(null);
   const sendToAuthAnalyzer = useCallback((historyId: number) => {
     setAuthAnalyzerInput({ historyId, key: newKey() });
-    setTab("authAnalyzer");
-  }, [setTab]);
+  }, []);
 
   const value = useMemo<State>(
     () => ({
@@ -624,10 +962,16 @@ export function AppProvider({
       temp,
       saveAs: saveAsWithTabs,
       flushReplayTabs,
+      flushAllProjectData,
+      cleanupBackupOnQuit,
       tab,
       setTab,
       repeater,
       setRepeater,
+      replayFolders,
+      setReplayFolders,
+      replayActiveFolder,
+      setReplayActiveFolder,
       addReplayEditor,
       repeaterActive,
       setRepeaterActive,
@@ -668,12 +1012,19 @@ export function AppProvider({
       feedEvents,
       recordFeedEvent,
       clearFeedEvents,
+      backupConfig,
+      backupPath,
+      backupExists,
+      backupRunning,
+      backupProgressVisible,
+      updateBackupConfig,
+      runBackupNow,
       proxy,
       dashboardSub,
       setDashboardSub,
     }),
-    [project, temp, saveAsWithTabs, flushReplayTabs, tab, dashboardSub,
-       repeater, setRepeater, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, decoderInput, sendToDecoder, authAnalyzerInput, sendToAuthAnalyzer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, focusFinding, openFinding, feedOpen, feedTab, openFeed, feedEvents, recordFeedEvent, clearFeedEvents, proxy],
+    [project, temp, saveAsWithTabs, flushReplayTabs, flushAllProjectData, cleanupBackupOnQuit, tab, dashboardSub,
+       repeater, setRepeater, replayFolders, setReplayFolders, replayActiveFolder, setReplayActiveFolder, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, setComparer, decoderInput, sendToDecoder, authAnalyzerInput, sendToAuthAnalyzer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, focusFinding, openFinding, feedOpen, feedTab, openFeed, feedEvents, recordFeedEvent, clearFeedEvents, backupConfig, backupPath, backupExists, backupRunning, backupProgressVisible, updateBackupConfig, runBackupNow, proxy],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

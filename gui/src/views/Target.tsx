@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bodyText, historyRequest, isBinary, MAX_BODY, pathOf, rawResponse, run, type HistoryEntry, type HistoryItem, type Risk } from "../api";
 import { originOf, organiserMenuItems, useApp } from "../store";
 import { copyAsCurl } from "../ui/CurlDialog";
 import { confirm } from "../ui/Confirm";
 import { DataTable, type Column } from "../ui/DataTable";
-import { HttpView } from "../ui/HttpView";
+import { HttpView, type SelectionInfo } from "../ui/HttpView";
+import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
 import { Menu, useMenu, type MenuItem } from "../ui/Menu";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
@@ -13,24 +14,54 @@ import { subTabActions } from "../nav";
 import { ApiWizard, ImportProgress, useImportJob } from "./ApiWizard";
 import type { Job } from "./Scanner";
 import { importLive, importRequest, readImportJob } from "./apiScan";
-import { isMutationRequest, scanConfirm, scanOptIns, siteMapScanArgs, type HistoryPick } from "./trafficActions";
+import { highlightColorFromTags, isMutationRequest, scanConfirm, scanOptIns, siteMapScanArgs, type HistoryPick, type TrafficHighlightColor } from "./trafficActions";
 import { byText, changeText, narrowedNotice, reviewCommands, sameFlagged, SHOW_SCOPE, type RecordingChange, reroutedNotice } from "./recording";
+import { JsRecon } from "./JsRecon";
+import { dispatchShowJsRecon, SHOW_JS_RECON } from "./jsRecon";
+import type { JsFileRecord, JsFindingItem } from "./jsReconEngine";
+import { ORGANISER_COLORS } from "./organiser.ts";
+import { pwnfoxRowClass } from "./pwnfox";
+import { RepeaterInspector } from "./RepeaterInspector.tsx";
+import { RepeaterNotes } from "./RepeaterNotes.tsx";
+import {
+  buildSiteMapIssues,
+  highlightTitleFromTags,
+  loadSiteMapPrefs,
+  MAX_HIGHLIGHT_TITLE,
+  saveSiteMapPrefs,
+  siteMapHighlightArgs,
+  siteMapHighlightBadge,
+  withSiteMapHighlight,
+  type RawAuthzRow,
+  type RawFindingRow,
+  type RawOobRow,
+  type SiteMapDrawerPanel,
+  type SiteMapIssue,
+  type SiteMapPrefs,
+  type SiteMapViewMode,
+} from "./siteMapHelpers.ts";
 
 export function TargetView({ active }: { active: boolean }) {
   const app = useApp();
-  const [sub, setSub] = useState<"map" | "scope">("map");
+  const [sub, setSub] = useState<"map" | "js" | "scope">("map");
+  const [jsUnread, setJsUnread] = useState(0);
   // Import API opened from elsewhere shows in the map.
   useEffect(() => {
     if (app.apiImport) setSub("map");
   }, [app.apiImport]);
   // The header's "Recording narrowed by an agent" opens the scope, where the changes are listed.
   useEffect(() => {
-    const show = () => setSub("scope");
-    window.addEventListener(SHOW_SCOPE, show);
-    return () => window.removeEventListener(SHOW_SCOPE, show);
+    const showScope = () => setSub("scope");
+    const showJs = () => setSub("js");
+    window.addEventListener(SHOW_SCOPE, showScope);
+    window.addEventListener(SHOW_JS_RECON, showJs);
+    return () => {
+      window.removeEventListener(SHOW_SCOPE, showScope);
+      window.removeEventListener(SHOW_JS_RECON, showJs);
+    };
   }, []);
   useActions(
-    subTabActions("target", "Site map", [["map", "Map"], ["scope", "Scope"]] as const, (s) => {
+    subTabActions("target", "Site map", [["map", "Map"], ["js", "JS"], ["scope", "Scope"]] as const, (s) => {
       app.setTab("target");
       setSub(s);
     }),
@@ -41,12 +72,18 @@ export function TargetView({ active }: { active: boolean }) {
         <button className={sub === "map" ? "on" : ""} onClick={() => setSub("map")}>
           Site map
         </button>
+        <button className={sub === "js" ? "on" : ""} onClick={() => setSub("js")}>
+          JS{jsUnread > 0 ? <span className="js-tab-unread"> ({jsUnread})</span> : null}
+        </button>
         <button className={sub === "scope" ? "on" : ""} onClick={() => setSub("scope")}>
           Scope
         </button>
       </div>
       <div className="fill" hidden={sub !== "map"}>
         <SiteMap active={active && sub === "map"} />
+      </div>
+      <div className="fill" hidden={sub !== "js"}>
+        <JsRecon active={active && sub === "js"} onUnreadChange={setJsUnread} />
       </div>
       <div className="fill" hidden={sub !== "scope"}>
         <Scope active={active && sub === "scope"} />
@@ -153,36 +190,40 @@ function whereFor(n: Node): string {
   return `scheme = ${q(n.scheme)} AND host = ${q(n.host)} AND port = ${n.port}${branch} AND source NOT IN ('scan', 'fuzz')`;
 }
 
-const COLUMNS: Column<HistoryItem>[] = [
-  { key: "id", label: "#", width: 56, value: (r) => r.id, align: "right" },
-  {
-    key: "highlight",
-    label: "",
-    width: 24,
-    value: (r) => ((r.tags ?? []).includes("highlight") ? "★" : ""),
-    render: (r) => ((r.tags ?? []).includes("highlight") ? <span title="Highlighted" style={{ color: "var(--accent, #f59e0b)" }}>★</span> : null),
-  },
-  { key: "method", label: "Method", width: 64, value: (r) => r.method, render: (r) => <span className="method">{r.method}</span> },
-  { key: "path", label: "URL", width: 320, value: (r) => pathOf(r.url) },
-  {
-    key: "status",
-    label: "Status",
-    width: 58,
-    value: (r) => r.status,
-    render: (r) => (r.error ? <span className="s5" title={r.error}>error</span> : <span className={statusClass(String(r.status ?? ""))}>{r.status ?? "—"}</span>),
-    align: "right",
-  },
-  { key: "length", label: "Length", width: 70, value: (r) => r.resp_body_length, align: "right" },
-  { key: "mime", label: "MIME", width: 110, value: (r) => (r.resp_content_type ?? "").split(";")[0] },
-  { key: "title", label: "Title", width: 160, value: (r) => r.title },
-  { key: "source", label: "Source", width: 70, value: (r) => r.source },
-];
+const FINDINGS_SQL = `SELECT f.id, f.source, f.alert_ref, f.name, f.risk, f.risk_level, f.confidence, f.cwe,
+  f.host, f.method, f.url, f.param, f.evidence, f.other_info, f.history_id, f.last_history_id,
+  f.hits, f.state, f.note, ft.description, ft.solution
+FROM findings f
+LEFT JOIN finding_types ft ON ft.alert_ref = f.alert_ref
+WHERE lower(f.host) = lower(?1) AND f.state NOT IN ('false_positive', 'removed')
+ORDER BY f.risk_level DESC, f.id DESC`;
+
+const AUTHZ_SQL = `SELECT run_id, idx, source_id, method, url, owner, identity, verdict, confidence, status, history_id, reason, evidence
+FROM authz_results
+WHERE lower(url) LIKE '%' || lower(?1) || '%'
+ORDER BY run_id DESC, idx ASC`;
+
+const OOB_SQL = `SELECT i.id, i.time, i.protocol, i.remote, i.token, i.summary,
+  p.source, p.alert_ref, p.param, p.attack, p.origin, p.history_id
+FROM oob_interactions i
+LEFT JOIN oob_payloads p ON p.token = i.token
+WHERE p.origin IS NOT NULL AND lower(p.origin) LIKE '%' || lower(?1) || '%'
+ORDER BY i.id DESC`;
 
 function SiteMap({ active }: { active: boolean }) {
   const app = useApp();
   const [withAttacks, setWithAttacks] = useState(false);
   // Hosts the engagement refused (browser background calls, stray links) aren't part of the target.
   const [inScope, setInScope] = useState(true);
+  const [prefs, setPrefs] = useState<SiteMapPrefs>(loadSiteMapPrefs);
+  const updatePrefs = useCallback((patch: Partial<SiteMapPrefs>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveSiteMapPrefs(next);
+      return next;
+    });
+  }, []);
+
   const [data] = usePoll<{ rows: TreeRow[] }>(
     () => run(["query", TREE_SQL, "-p", withAttacks ? "1" : "0", "-p", inScope ? "1" : "0", "--limit", "100000"]),
     4000,
@@ -193,46 +234,99 @@ function SiteMap({ active }: { active: boolean }) {
   const [rows, setRows] = useState<HistoryItem[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
   const [entry, setEntry] = useState<HistoryEntry | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+  const noteSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingNoteRef = useRef<{ id: number; text: string } | null>(null);
+  const [selState, setSelState] = useState<{ req: SelectionInfo; resp: SelectionInfo; active: "req" | "resp" }>({
+    req: { text: "", start: 0, end: 0, chars: 0, bytes: 0 },
+    resp: { text: "", start: 0, end: 0, chars: 0, bytes: 0 },
+    active: "req",
+  });
+
+  // Highlight color + custom title dialog state
+  const [hlDialog, setHlDialog] = useState<{
+    row: HistoryItem;
+    color: TrafficHighlightColor;
+    title: string;
+  } | null>(null);
+
+  // Unified Issues state for selected node
+  const [issues, setIssues] = useState<SiteMapIssue[]>([]);
+  const [issuesLoading, setIssuesLoading] = useState(false);
+  const [selectedIssueKey, setSelectedIssueKey] = useState<string | null>(null);
+  const [expandedIssueKeys, setExpandedIssueKeys] = useState<Record<string, boolean>>({});
+  const [issueTab, setIssueTab] = useState<"advisory" | "request" | "response">("advisory");
+  const [issueEntry, setIssueEntry] = useState<HistoryEntry | null>(null);
+  const [issueChildHistoryId, setIssueChildHistoryId] = useState<number | null>(null);
+
   const { menu, open, close } = useMenu();
-  // Import API: an API definition's operations, sent once each and recorded. The wizard, then its
-  // job's card, show in place of the map; the card can be hidden while the job runs. The job id is
-  // remembered per project, so the result is still there after a reload.
+  // Import API job id persisted inside `.bpdb` (`project state target_import_job`) with legacy localStorage fallback.
   const [importing, setImporting] = useState<{ source: string; graphql: boolean; key: number } | null>(null);
   const jobKey = `api-import-job:${app.project}`;
-  const [importJob, setImportJobState] = useState<number | null>(() => {
-    try {
-      return Number(localStorage.getItem(jobKey)) || null;
-    } catch {
-      return null;
-    }
-  });
+  const [importJob, setImportJobState] = useState<number | null>(null);
   const [jobShown, setJobShown] = useState(true);
-  // The wizard's start command is out: the card stays until it is answered, or its job would be lost.
   const [importStarting, setImportStarting] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    if (!app.project) {
+      setImportJobState(null);
+      return;
+    }
+    run<{ value?: number | null }>(["project", "state", "target_import_job"], { project: app.project })
+      .then((res) => {
+        if (!live) return;
+        if (typeof res.value === "number" && res.value > 0) {
+          setImportJobState(res.value);
+          return;
+        }
+        try {
+          const legacy = Number(localStorage.getItem(jobKey)) || null;
+          if (legacy) {
+            setImportJobState(legacy);
+            run(["project", "state", "target_import_job", "--set"], { project: app.project, stdin: JSON.stringify(legacy) }).catch(() => {});
+          } else {
+            setImportJobState(null);
+          }
+        } catch {
+          setImportJobState(null);
+        }
+      })
+      .catch(() => {
+        if (live) setImportJobState(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, [app.project, jobKey]);
+
   const setImportJob = (id: number | null) => {
     setImportJobState(id);
     setJobShown(true);
+    if (app.project) {
+      run(["project", "state", "target_import_job", "--set"], {
+        project: app.project,
+        stdin: JSON.stringify(id),
+      }).catch(() => {});
+    }
     try {
-      localStorage.setItem(jobKey, id == null ? "" : String(id));
+      localStorage.removeItem(jobKey);
     } catch {
-      /* storage unavailable */
+      /* ignore */
     }
   };
   const job = useImportJob(importJob, active, () => setImportJob(null));
   const importRunning = importLive(importJob, job?.state);
   const openImport = (next: { source: string; graphql: boolean; key: number }, jobLive = importRunning) => {
-    // A finished import's card makes way for the new one.
     if (importJob != null && !jobLive) setImportJob(null);
     setImporting(next);
   };
-  // Asked for from the guided API scan. A running import is never replaced, and one being set up only if the user agrees.
   useEffect(() => {
     const req = app.apiImport;
     if (!req) return;
     decide(req);
   }, [app.apiImport]);
   const decide = async (req: { source: string; graphql: boolean; key: number }) => {
-    // A remembered job that hasn't been read yet (the map not shown since a reload) is read first.
     let state: string | undefined = job?.state;
     if (importJob != null && state == null)
       state = await readImportJob(run<Job>(["job", "status", String(importJob)])).then(
@@ -252,6 +346,32 @@ function SiteMap({ active }: { active: boolean }) {
   };
 
   const tree = useMemo(() => buildTree(data?.rows ?? []), [data]);
+
+  // Flush any pending Site map note edit to `.bpdb` (`history note`).
+  const flushNote = useCallback((): Promise<void> => {
+    if (noteSaveTimerRef.current) {
+      clearTimeout(noteSaveTimerRef.current);
+      noteSaveTimerRef.current = null;
+    }
+    const pending = pendingNoteRef.current;
+    if (!pending) return Promise.resolve();
+    pendingNoteRef.current = null;
+    return run(["history", "note", String(pending.id), ...(pending.text ? ["--", pending.text] : [])])
+      .then(() => {})
+      .catch((e) => app.toast(e.message, "error"));
+  }, [app.toast]);
+
+  useEffect(() => {
+    const onFlush = (e: Event) => {
+      const ce = e as CustomEvent<{ project?: string; promises?: Promise<unknown>[] }>;
+      ce.detail?.promises?.push(flushNote());
+    };
+    window.addEventListener("brainproxy:flush-project", onFlush);
+    return () => {
+      window.removeEventListener("brainproxy:flush-project", onFlush);
+      void flushNote();
+    };
+  }, [flushNote]);
 
   // The node's requests; refreshed with the tree so new traffic shows up.
   useEffect(() => {
@@ -278,16 +398,166 @@ function SiteMap({ active }: { active: boolean }) {
     };
   }, [node, data, withAttacks, inScope, app.toast]);
 
+  // Load unified Issues for the selected Site map node (Findings, JS Recon/LinkFinder, Access Control, OOB).
   useEffect(() => {
-    if (selected == null) return setEntry(null);
+    if (!node) {
+      setIssues([]);
+      setSelectedIssueKey(null);
+      return;
+    }
+    let live = true;
+    setIssuesLoading(true);
+    Promise.all([
+      run<{ rows?: RawFindingRow[] }>(["query", FINDINGS_SQL, "--shape", "objects", "--limit", "2000", `--param=${node.host}`])
+        .then((d) => d.rows ?? [])
+        .catch(() => [] as RawFindingRow[]),
+      run<{ items?: JsFindingItem[] }>(["js", "findings", `--host=${node.host}`])
+        .then((d) => d.items ?? [])
+        .catch(() => [] as JsFindingItem[]),
+      run<{ files?: JsFileRecord[] }>(["js", "summary", "--include-inline=true"])
+        .then((d) => d.files ?? [])
+        .catch(() => [] as JsFileRecord[]),
+      run<{ rows?: RawAuthzRow[] }>(["query", AUTHZ_SQL, "--shape", "objects", "--limit", "500", `--param=${node.host}`])
+        .then((d) => d.rows ?? [])
+        .catch(() => [] as RawAuthzRow[]),
+      run<{ rows?: RawOobRow[] }>(["query", OOB_SQL, "--shape", "objects", "--limit", "500", `--param=${node.host}`])
+        .then((d) => d.rows ?? [])
+        .catch(() => [] as RawOobRow[]),
+    ]).then(([findings, jsFindings, jsFiles, authz, oob]) => {
+      if (!live) return;
+      const merged = buildSiteMapIssues({ node, findings, jsFindings, jsFiles, authz, oob });
+      setIssues(merged);
+      setSelectedIssueKey((cur) => (cur && merged.some((x) => x.key === cur) ? cur : merged[0]?.key ?? null));
+      setIssuesLoading(false);
+    });
+    return () => {
+      live = false;
+    };
+  }, [node, data]);
+
+  const activeIssue = useMemo(
+    () => issues.find((i) => i.key === selectedIssueKey) ?? issues[0] ?? null,
+    [issues, selectedIssueKey],
+  );
+
+  // Load request/response for the active Issue (or clicked child JS file) when viewing Issues.
+  const activeIssueHistoryId = issueChildHistoryId ?? activeIssue?.historyId ?? null;
+  useEffect(() => {
+    if (!activeIssueHistoryId || prefs.viewMode === "contents") {
+      setIssueEntry(null);
+      return;
+    }
+    let live = true;
+    run<HistoryEntry>(["history", "show", String(activeIssueHistoryId), MAX_BODY])
+      .then((e) => live && setIssueEntry(e))
+      .catch(() => live && setIssueEntry(null));
+    return () => {
+      live = false;
+    };
+  }, [activeIssueHistoryId, prefs.viewMode]);
+
+  useEffect(() => {
+    flushNote();
+    if (selected == null) {
+      setEntry(null);
+      setNoteDraft("");
+      return;
+    }
     let live = true;
     run<HistoryEntry>(["history", "show", String(selected), MAX_BODY])
-      .then((e) => live && setEntry(e))
+      .then((e) => {
+        if (!live) return;
+        setEntry(e);
+        setNoteDraft(e.entry?.note ?? "");
+      })
       .catch((e) => live && app.toast(e.message, "error"));
     return () => {
       live = false;
     };
-  }, [selected, app.toast]);
+  }, [selected, app.toast, flushNote]);
+
+  const selRow = rows.find((r) => r.id === selected) ?? entry?.entry ?? null;
+
+  const updateSelectedNote = (nextText: string) => {
+    setNoteDraft(nextText);
+    if (!selRow) return;
+    const id = selRow.id;
+    setRows((rs) => rs.map((r) => (r.id === id ? { ...r, note: nextText || null } : r)));
+    pendingNoteRef.current = { id, text: nextText };
+    if (noteSaveTimerRef.current) clearTimeout(noteSaveTimerRef.current);
+    noteSaveTimerRef.current = setTimeout(() => {
+      flushNote();
+    }, 550);
+  };
+
+  const applyHighlight = async (row: HistoryItem, color: TrafficHighlightColor, title?: string) => {
+    const args = siteMapHighlightArgs(row.id, row.tags, color, title);
+    const optimistic = withSiteMapHighlight(row.tags, color, title);
+    setRows((prev) => prev.map((r) => (r.id === row.id ? { ...r, tags: optimistic } : r)));
+    try {
+      await run(args);
+    } catch (e: any) {
+      app.toast(e.message, "error");
+    }
+  };
+
+  const openHighlightDialog = (row: HistoryItem) => {
+    const curColor = highlightColorFromTags(row.tags);
+    const curTitle = highlightTitleFromTags(row.tags);
+    setHlDialog({
+      row,
+      color: curColor === "none" ? "blue" : curColor,
+      title: curTitle,
+    });
+  };
+
+  const columns: Column<HistoryItem>[] = useMemo(
+    () => [
+      { key: "id", label: "#", width: 54, value: (r) => r.id, align: "right" },
+      {
+        key: "highlight",
+        label: "Highlight",
+        width: 118,
+        value: (r) => {
+          const b = siteMapHighlightBadge(r.tags);
+          return b ? `${b.label} ${b.color}` : "";
+        },
+        render: (r) => {
+          const b = siteMapHighlightBadge(r.tags);
+          if (!b) return null;
+          return (
+            <button
+              type="button"
+              className={`st-hl-pill pwnfox-${b.color}`}
+              title={`Highlight: ${b.label} (${b.color}) — click to edit color or title`}
+              onClick={(e) => {
+                e.stopPropagation();
+                openHighlightDialog(r);
+              }}
+            >
+              {b.label}
+            </button>
+          );
+        },
+      },
+      { key: "method", label: "Method", width: 64, value: (r) => r.method, render: (r) => <span className="method">{r.method}</span> },
+      { key: "path", label: "URL", width: 300, value: (r) => pathOf(r.url) },
+      {
+        key: "status",
+        label: "Status",
+        width: 56,
+        value: (r) => r.status,
+        render: (r) => (r.error ? <span className="s5" title={r.error}>error</span> : <span className={statusClass(String(r.status ?? ""))}>{r.status ?? "—"}</span>),
+        align: "right",
+      },
+      { key: "length", label: "Length", width: 70, value: (r) => r.resp_body_length, align: "right" },
+      { key: "mime", label: "MIME", width: 105, value: (r) => (r.resp_content_type ?? "").split(";")[0] },
+      { key: "title", label: "Title", width: 150, value: (r) => r.title },
+      { key: "note", label: "Notes", width: 130, value: (r) => r.note ?? "", render: (r) => (r.note ? <span className="muted">{r.note}</span> : null) },
+      { key: "source", label: "Source", width: 68, value: (r) => r.source },
+    ],
+    [],
+  );
 
   const toRepeater = (id: number) =>
     historyRequest(id)
@@ -296,7 +566,8 @@ function SiteMap({ active }: { active: boolean }) {
 
   const toOrganiser = (id: number, collectionId?: string) =>
     historyRequest(id)
-      .then(({ raw, binary, entry: e }) =>
+      .then(({ raw, binary, entry: e }) => {
+        const hl = highlightColorFromTags(e.entry?.tags);
         app.sendToOrganiser({
           rawRequest: raw,
           rawResponse: rawResponse(e),
@@ -305,37 +576,19 @@ function SiteMap({ active }: { active: boolean }) {
           url: e.url,
           tool: "Site map",
           statusCode: e.response?.status ?? e.entry?.status ?? null,
+          color: hl !== "none" ? hl : undefined,
           notes: e.entry?.note ?? "",
           historyId: e.entry?.id ?? id,
           collectionId,
-        }),
-      )
+        });
+      })
       .catch((e) => app.toast(e.message, "error"));
-
-  const toggleHighlight = async (id: number, on: boolean) => {
-    try {
-      await run(["history", "tag", String(id), on ? "--add" : "--remove", "highlight"]);
-      setRows((prev) =>
-        prev.map((r) =>
-          r.id === id
-            ? {
-                ...r,
-                tags: on ? [...new Set([...(r.tags ?? []), "highlight"])] : (r.tags ?? []).filter((t) => t !== "highlight"),
-              }
-            : r,
-        ),
-      );
-    } catch (e: any) {
-      app.toast(e.message, "error");
-    }
-  };
 
   const copyCurl = (id: number) =>
     historyRequest(id)
       .then(({ raw, binary, entry: e }) => copyAsCurl(raw, originOf(e.url), binary, app.toast))
       .catch((e) => app.toast(e.message, "error"));
 
-  // Installed Nuclei templates (high severity and up) join active scans started from here.
   const [nucleiArgs, setNucleiArgs] = useState<string[]>([]);
   useEffect(() => {
     run<{ nuclei: unknown }>(["checks", "status"])
@@ -343,15 +596,11 @@ function SiteMap({ active }: { active: boolean }) {
       .catch(() => {});
   }, []);
 
-  // `args` ends in --background.
   const launch = (args: string[], what: string) =>
     run<{ job: number }>(args)
       .then((d) => app.toast(`${what} started (job ${d.job}); see Scans`))
       .catch((e) => app.toast(e.message, "error"));
 
-  // One recorded request: `scan active --history-id` refuses a DELETE, PUT, PATCH or GraphQL
-  // mutation without `--include-methods`, so those are asked about first, naming what it is.
-  // Whether it is a mutation is read from the recorded request; when that can't be read, its method decides.
   const scanRequest = async (r: HistoryItem) => {
     const base: HistoryPick = { id: r.id, method: r.method, url: r.url };
     const pick = await run<HistoryEntry>(["history", "show", String(r.id), MAX_BODY]).then(
@@ -366,8 +615,27 @@ function SiteMap({ active }: { active: boolean }) {
     return launch(siteMapScanArgs(pick, nucleiArgs, asks), "Active scan");
   };
 
+  const highlightSubmenu = (row: HistoryItem): MenuItem => {
+    const curColor = highlightColorFromTags(row.tags);
+    const curTitle = highlightTitleFromTags(row.tags);
+    return {
+      label: curTitle ? `Highlight (${curTitle})` : "Highlight",
+      children: [
+        { label: "Set color & title…", action: () => openHighlightDialog(row) },
+        "-",
+        ...ORGANISER_COLORS.map((c) => ({
+          label: `${curColor === c.id ? "✓ " : ""}${c.label}`,
+          swatch: c.hex || "none",
+          action: () => void applyHighlight(row, c.id as TrafficHighlightColor, c.id === "none" ? "" : undefined),
+        })),
+      ],
+    };
+  };
+
   const actions = (url: string, lastId: number, scan: () => void, prefix?: string): MenuItem[] => [
     { label: "Send to Replay", action: () => toRepeater(lastId) },
+    { label: "Analyze in JS", action: () => dispatchShowJsRecon({ historyId: lastId }) },
+    { label: "Send to Auth Analyzer", action: () => app.sendToAuthAnalyzer(lastId) },
     ...organiserMenuItems(app.organiser.collections, (colId) => toOrganiser(lastId, colId)),
     { label: "Crawl from here", action: () => launch(["crawl", url, ...(prefix ? [`--path-prefix=${prefix}`] : []), "--background"], "Crawl") },
     { label: prefix != null ? "Active scan this branch" : "Active scan this request", action: scan },
@@ -399,6 +667,7 @@ function SiteMap({ active }: { active: boolean }) {
           onClick={() => {
             setNode(n);
             setSelected(null);
+            setIssueChildHistoryId(null);
           }}
           onDoubleClick={() => kids.length && toggle(n.key)}
           onContextMenu={(e) => nodeMenu(n, e)}
@@ -432,6 +701,431 @@ function SiteMap({ active }: { active: boolean }) {
     );
   };
 
+  const siteMsgContext = (isResponse: boolean) => {
+    if (!selRow) return [];
+    return buildMessageContextMenu({
+      isResponse,
+      onSendToReplay: () => toRepeater(selRow.id),
+      onAnalyzeJs: () => dispatchShowJsRecon({ historyId: selRow.id }),
+      onSendToAuthAnalyzer: () => app.sendToAuthAnalyzer(selRow.id),
+      onSendToOrganiser: (colId) => toOrganiser(selRow.id, colId),
+      organiserCollections: app.organiser.collections,
+      onSendToFuzzer: () =>
+        historyRequest(selRow.id)
+          .then(({ raw, binary, entry: e }) => app.sendToFuzzer({ raw, binary, target: originOf(e.url) }))
+          .catch((e) => app.toast(e.message, "error")),
+      onSendToAccess: () => app.sendToAccess([{ id: selRow.id, method: selRow.method, url: selRow.url }]),
+      onScan: () => scanRequest(selRow),
+      onCreateFinding: () => app.newFinding({ url: selRow.url, method: selRow.method, history: [selRow.id] }),
+      onCopyUrl: () => navigator.clipboard.writeText(selRow.url),
+      onCopyAsCurl: () => copyCurl(selRow.id),
+      extraTop: [highlightSubmenu(selRow)],
+    });
+  };
+
+  const openOrToggleDrawer = (panel: SiteMapDrawerPanel) => {
+    if (prefs.drawerDock === "closed") {
+      updatePrefs({ drawerDock: "tabs", drawerPanel: panel });
+    } else if (prefs.drawerDock === "tabs" && prefs.drawerPanel === panel) {
+      updatePrefs({ drawerDock: "closed" });
+    } else {
+      updatePrefs({ drawerPanel: panel });
+    }
+  };
+
+  const startDrawerResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = prefs.drawerWidth;
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.max(240, Math.min(640, Math.round(startW + (startX - ev.clientX))));
+      updatePrefs({ drawerWidth: next });
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const toggleDrawerDock = () => updatePrefs({ drawerDock: prefs.drawerDock === "stacked" ? "tabs" : "stacked" });
+  const closeDrawer = () => updatePrefs({ drawerDock: "closed" });
+
+  const reqRawText = entry ? bodyText(entry.request) : "";
+  const respRawText = entry ? rawResponse(entry) : "";
+
+  const contentsPane = (
+    <div className="col fill st-pane">
+      <div className="st-pane-head">
+        <span className="st-pane-title">Contents</span>
+        <span className="muted small">{rows.length} request{rows.length === 1 ? "" : "s"}</span>
+      </div>
+      <Split id="sitemap-detail" dir="col" initial={0.42}>
+        <DataTable
+          rows={rows}
+          columns={columns}
+          rowKey={(r) => r.id}
+          selected={selected}
+          onSelect={(r) => setSelected(r.id)}
+          onActivate={(r) => toRepeater(r.id)}
+          onContextMenu={(r, e) => {
+            open(e, [
+              ...actions(r.url, r.id, () => scanRequest(r)),
+              "-",
+              highlightSubmenu(r),
+              {
+                label: "Edit note in drawer",
+                action: () => {
+                  setSelected(r.id);
+                  updatePrefs({ drawerDock: "tabs", drawerPanel: "notes" });
+                },
+              },
+              { label: "Copy as cURL", action: () => copyCurl(r.id) },
+            ]);
+          }}
+          rowClass={(r) => {
+            const hl = highlightColorFromTags(r.tags);
+            if (hl !== "none") return pwnfoxRowClass(hl, true);
+            return undefined;
+          }}
+          initialSort={{ key: "id", desc: true }}
+          empty="No requests under this node."
+        />
+        <div className="repeater-workspace st-msg-workspace">
+          <div className="repeater-panes">
+            <Split id="sitemap-msg" dir="row">
+              <HttpView
+                title="Request"
+                value={reqRawText}
+                binary={isBinary(entry?.request)}
+                target={selRow ? originOf(selRow.url) : undefined}
+                placeholder="Select a request"
+                onSendToDecoder={app.sendToDecoder}
+                onSendToComparer={app.sendToComparer}
+                onToast={app.toast}
+                contextMenu={() => siteMsgContext(false)}
+                onSelectionChange={(info) =>
+                  setSelState((s) => ({
+                    ...s,
+                    req: info,
+                    ...(info.chars > 0 ? { active: "req" } : s.resp.chars > 0 ? { active: "resp" } : { active: "req" }),
+                  }))
+                }
+              />
+              <HttpView
+                title="Response"
+                isResponse
+                value={respRawText}
+                binary={isBinary(entry?.response?.body)}
+                placeholder={entry?.entry.error ?? ""}
+                onSendToDecoder={app.sendToDecoder}
+                onSendToComparer={app.sendToComparer}
+                onToast={app.toast}
+                contextMenu={() => siteMsgContext(true)}
+                onSelectionChange={(info) =>
+                  setSelState((s) => ({
+                    ...s,
+                    resp: info,
+                    ...(info.chars > 0 ? { active: "resp" } : s.req.chars > 0 ? { active: "req" } : { active: "resp" }),
+                  }))
+                }
+              />
+            </Split>
+          </div>
+
+          {prefs.drawerDock !== "closed" && (
+            <>
+              <div className="drawer-resize" onMouseDown={startDrawerResize} title="Drag to resize side panel" />
+              <aside className="repeater-drawer" style={{ width: prefs.drawerWidth }} aria-label="Site map Inspector and Notes">
+                {prefs.drawerDock === "tabs" ? (
+                  prefs.drawerPanel === "inspector" ? (
+                    <RepeaterInspector
+                      requestRaw={reqRawText}
+                      responseRaw={respRawText}
+                      target={selRow ? originOf(selRow.url) : ""}
+                      selectedText={selState.active === "resp" && selState.resp.text ? selState.resp.text : selState.req.text}
+                      selectionOrigin={selState.active === "resp" && selState.resp.text ? "resp" : "req"}
+                      canApplySelection={false}
+                      dockLayout="tabs"
+                      onToggleDock={toggleDrawerDock}
+                      onClose={closeDrawer}
+                    />
+                  ) : (
+                    <RepeaterNotes
+                      notes={noteDraft}
+                      onChange={updateSelectedNote}
+                      tabTitle={selRow ? `#${selRow.id} ${selRow.method} ${pathOf(selRow.url)}` : "No request selected"}
+                      onToast={app.toast}
+                      dockLayout="tabs"
+                      onToggleDock={toggleDrawerDock}
+                      onClose={closeDrawer}
+                    />
+                  )
+                ) : (
+                  <div className="drawer-stacked-col">
+                    <div className="drawer-stack-slot">
+                      <RepeaterInspector
+                        requestRaw={reqRawText}
+                        responseRaw={respRawText}
+                        target={selRow ? originOf(selRow.url) : ""}
+                        selectedText={selState.active === "resp" && selState.resp.text ? selState.resp.text : selState.req.text}
+                        selectionOrigin={selState.active === "resp" && selState.resp.text ? "resp" : "req"}
+                        canApplySelection={false}
+                        dockLayout="stacked"
+                        onToggleDock={toggleDrawerDock}
+                        onClose={closeDrawer}
+                      />
+                    </div>
+                    <div className="drawer-stack-slot">
+                      <RepeaterNotes
+                        notes={noteDraft}
+                        onChange={updateSelectedNote}
+                        tabTitle={selRow ? `#${selRow.id} ${selRow.method} ${pathOf(selRow.url)}` : "No request selected"}
+                        onToast={app.toast}
+                        dockLayout="stacked"
+                        onToggleDock={toggleDrawerDock}
+                      />
+                    </div>
+                  </div>
+                )}
+              </aside>
+            </>
+          )}
+
+          <nav className="repeater-rail" aria-label="Site map sidebar rail">
+            <button
+              type="button"
+              className={`rail-btn${prefs.drawerDock !== "closed" && (prefs.drawerDock === "stacked" || prefs.drawerPanel === "inspector") ? " on" : ""}`}
+              onClick={() => openOrToggleDrawer("inspector")}
+              title="Toggle Inspector"
+            >
+              <span className="rail-icon" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                  <rect x="2" y="2" width="12" height="12" rx="2" />
+                  <line x1="10" y1="2" x2="10" y2="14" />
+                </svg>
+              </span>
+              <span className="rail-label">Inspector</span>
+            </button>
+            <button
+              type="button"
+              className={`rail-btn${prefs.drawerDock !== "closed" && (prefs.drawerDock === "stacked" || prefs.drawerPanel === "notes") ? " on" : ""}`}
+              onClick={() => openOrToggleDrawer("notes")}
+              title="Toggle Notes"
+            >
+              <span className="rail-icon" aria-hidden="true">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                  <path d="M3 2h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z" />
+                  <line x1="5" y1="5" x2="11" y2="5" />
+                  <line x1="5" y1="8" x2="11" y2="8" />
+                  <line x1="5" y1="11" x2="9" y2="11" />
+                </svg>
+              </span>
+              <span className="rail-label">
+                Notes
+                {noteDraft.trim().length > 0 && <span className="rail-dot" />}
+              </span>
+            </button>
+          </nav>
+        </div>
+      </Split>
+    </div>
+  );
+
+  const issuesPane = (
+    <div className="col fill st-pane st-issues-pane">
+      <div className="st-pane-head">
+        <span className="st-pane-title">Issues</span>
+        <span className="muted small">
+          {issuesLoading ? "Loading…" : `${issues.length} issue${issues.length === 1 ? "" : "s"} across Scanner, JS, Access & OOB`}
+        </span>
+      </div>
+      <Split id="sitemap-issues-split" dir="col" initial={0.42}>
+        <div className="st-issues-list" role="listbox" aria-label="Issues for selected host">
+          {issues.length === 0 ? (
+            <div className="empty">
+              {issuesLoading ? "Loading issues…" : "No issues recorded under this node yet."}
+            </div>
+          ) : (
+            issues.map((iss) => {
+              const isSelected = activeIssue?.key === iss.key;
+              const hasKids = Boolean(iss.children && iss.children.length > 0);
+              const isExp = Boolean(expandedIssueKeys[iss.key]);
+              return (
+                <div key={iss.key} className="st-issue-block">
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`st-issue-row${isSelected ? " on" : ""}`}
+                    onClick={() => {
+                      setSelectedIssueKey(iss.key);
+                      setIssueChildHistoryId(null);
+                    }}
+                  >
+                    {hasKids ? (
+                      <span
+                        className="st-issue-caret"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setExpandedIssueKeys((cur) => ({ ...cur, [iss.key]: !cur[iss.key] }));
+                        }}
+                      >
+                        {isExp ? "▾" : "▸"}
+                      </span>
+                    ) : (
+                      <span className="st-issue-caret" />
+                    )}
+                    <span className={`st-sev-dot sev-${iss.severity}`} title={`Severity: ${iss.severity}`} />
+                    <span className="st-issue-title ellipsis">{iss.title}</span>
+                    <span className="st-issue-src">{iss.sourceLabel}</span>
+                    {iss.hits && iss.hits > 1 && <span className="muted small">×{iss.hits}</span>}
+                  </button>
+                  {hasKids && isExp && (
+                    <div className="st-issue-children">
+                      {iss.children!.map((ch, idx) => (
+                        <button
+                          key={`${iss.key}-ch-${idx}`}
+                          type="button"
+                          className={`st-issue-child${isSelected && issueChildHistoryId === ch.historyId ? " on" : ""}`}
+                          onClick={() => {
+                            setSelectedIssueKey(iss.key);
+                            setIssueChildHistoryId(ch.historyId ?? null);
+                          }}
+                          title={ch.url}
+                        >
+                          <span className="ellipsis mono">{ch.label}</span>
+                          <span className="muted small">{ch.meta}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="col fill st-issue-detail">
+          {activeIssue ? (
+            <>
+              <div className="subtabs st-issue-tabs">
+                <button type="button" className={issueTab === "advisory" ? "on" : ""} onClick={() => setIssueTab("advisory")}>
+                  Advisory
+                </button>
+                <button type="button" className={issueTab === "request" ? "on" : ""} onClick={() => setIssueTab("request")}>
+                  Request
+                </button>
+                <button type="button" className={issueTab === "response" ? "on" : ""} onClick={() => setIssueTab("response")}>
+                  Response
+                </button>
+                <div className="toolbar-end">
+                  {activeIssueHistoryId != null && (
+                    <button type="button" className="btn small" onClick={() => toRepeater(activeIssueHistoryId)}>
+                      Send to Replay
+                    </button>
+                  )}
+                  {activeIssue.source === "js" && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() =>
+                        dispatchShowJsRecon(
+                          activeIssueHistoryId != null
+                            ? { historyId: activeIssueHistoryId }
+                            : { host: node?.host },
+                        )
+                      }
+                    >
+                      Open in JS
+                    </button>
+                  )}
+                  {activeIssue.findingId != null && (
+                    <button type="button" className="btn small" onClick={() => app.setTab("findings")}>
+                      Open in Findings
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {issueTab === "advisory" ? (
+                <div className="st-advisory">
+                  <div className="st-advisory-head">
+                    <span className={`st-sev-dot sev-${activeIssue.severity}`} />
+                    <h4 className="st-advisory-title">{activeIssue.title}</h4>
+                    <span className="st-issue-src">{activeIssue.sourceLabel}</span>
+                  </div>
+                  <dl className="facts st-advisory-meta">
+                    <dt>Severity</dt>
+                    <dd className={`st-sev-text sev-${activeIssue.severity}`}>{activeIssue.severity}</dd>
+                    <dt>Confidence</dt>
+                    <dd>{activeIssue.confidence}</dd>
+                    <dt>URL</dt>
+                    <dd className="mono">{activeIssue.url}</dd>
+                    {activeIssue.param && (
+                      <>
+                        <dt>Parameter</dt>
+                        <dd className="mono">{activeIssue.param}</dd>
+                      </>
+                    )}
+                    {activeIssue.cwe != null && (
+                      <>
+                        <dt>CWE</dt>
+                        <dd>CWE-{activeIssue.cwe}</dd>
+                      </>
+                    )}
+                  </dl>
+                  <div className="st-advisory-section">
+                    <h5>Issue detail</h5>
+                    <p className="st-advisory-text">{activeIssue.summary}</p>
+                    {activeIssue.detail && <pre className="st-advisory-pre">{activeIssue.detail}</pre>}
+                  </div>
+                  {activeIssue.evidence && (
+                    <div className="st-advisory-section">
+                      <h5>Evidence</h5>
+                      <pre className="st-advisory-pre">{activeIssue.evidence}</pre>
+                    </div>
+                  )}
+                  {activeIssue.remediation && (
+                    <div className="st-advisory-section">
+                      <h5>Remediation</h5>
+                      <p className="st-advisory-text">{activeIssue.remediation}</p>
+                    </div>
+                  )}
+                </div>
+              ) : issueTab === "request" ? (
+                <HttpView
+                  title="Request"
+                  value={issueEntry ? bodyText(issueEntry.request) : ""}
+                  binary={isBinary(issueEntry?.request)}
+                  target={activeIssue ? originOf(activeIssue.url) : undefined}
+                  placeholder={activeIssueHistoryId == null ? "No recorded HTTP request attached to this issue." : "Loading request…"}
+                  onSendToDecoder={app.sendToDecoder}
+                  onSendToComparer={app.sendToComparer}
+                  onToast={app.toast}
+                />
+              ) : (
+                <HttpView
+                  title="Response"
+                  isResponse
+                  value={issueEntry ? rawResponse(issueEntry) : ""}
+                  binary={isBinary(issueEntry?.response?.body)}
+                  placeholder={activeIssueHistoryId == null ? "No recorded HTTP response attached to this issue." : "Loading response…"}
+                  onSendToDecoder={app.sendToDecoder}
+                  onSendToComparer={app.sendToComparer}
+                  onToast={app.toast}
+                />
+              )}
+            </>
+          ) : (
+            <div className="blank">Select an issue to inspect its advisory, request, and response.</div>
+          )}
+        </div>
+      </Split>
+    </div>
+  );
+
   return (
     <div className="col fill">
       <div className="toolbar">
@@ -461,6 +1155,31 @@ function SiteMap({ active }: { active: boolean }) {
           >
             Import API (sends each once)…
           </button>
+          <span className="sep" />
+          <div className="seg st-mode-switch" role="group" aria-label="Site map view mode">
+            {(["contents", "issues", "split"] as SiteMapViewMode[]).map((m) => (
+              <button
+                key={m}
+                type="button"
+                className={prefs.viewMode === m ? "on" : ""}
+                aria-pressed={prefs.viewMode === m}
+                onClick={() => updatePrefs({ viewMode: m })}
+                title={
+                  m === "contents"
+                    ? "Show endpoint Contents only"
+                    : m === "issues"
+                      ? "Show all Issues for the selected host/path"
+                      : "Show Contents and Issues side by side"
+                }
+              >
+                {m === "contents"
+                  ? "Contents"
+                  : m === "issues"
+                    ? `Issues${node && issues.length > 0 ? ` (${issues.length})` : ""}`
+                    : "Split"}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
       {importing ? (
@@ -483,45 +1202,112 @@ function SiteMap({ active }: { active: boolean }) {
           <ImportProgress jobId={importJob} job={job} onClose={() => setImportJob(null)} onHide={() => setJobShown(false)} />
         </div>
       ) : (
-        <Split id="sitemap" dir="row" initial={0.32}>
+        <Split id="sitemap" dir="row" initial={0.26}>
           <div className="tree">
             {tree.length === 0 && <div className="empty">No traffic yet. Crawl a target from Scans, or browse through the proxy.</div>}
             {tree.map((n) => renderNode(n, 0))}
           </div>
           {node ? (
-            <Split id="sitemap-detail" dir="col" initial={0.4}>
-              <DataTable
-                rows={rows}
-                columns={COLUMNS}
-                rowKey={(r) => r.id}
-                selected={selected}
-                onSelect={(r) => setSelected(r.id)}
-                onActivate={(r) => toRepeater(r.id)}
-                onContextMenu={(r, e) => {
-                  const highlighted = (r.tags ?? []).includes("highlight");
-                  open(e, [
-                    ...actions(r.url, r.id, () => scanRequest(r)),
-                    {
-                      label: highlighted ? "Remove highlight" : "Highlight",
-                      action: () => toggleHighlight(r.id, !highlighted),
-                    },
-                    { label: "Copy as cURL", action: () => copyCurl(r.id) },
-                  ]);
-                }}
-                rowClass={(r) => ((r.tags ?? []).includes("highlight") ? "hl" : undefined)}
-                initialSort={{ key: "id", desc: true }}
-                empty="No requests under this node."
-              />
-              <Split id="sitemap-msg" dir="row">
-                <HttpView title="Request" value={entry ? bodyText(entry.request) : ""} binary={isBinary(entry?.request)} placeholder="Select a request" />
-                <HttpView title="Response" isResponse value={entry ? rawResponse(entry) : ""} binary={isBinary(entry?.response?.body)} placeholder={entry?.entry.error ?? ""} />
+            prefs.viewMode === "contents" ? (
+              contentsPane
+            ) : prefs.viewMode === "issues" ? (
+              issuesPane
+            ) : (
+              <Split id="sitemap-contents-issues" dir="row" initial={0.55}>
+                {contentsPane}
+                {issuesPane}
               </Split>
-            </Split>
+            )
           ) : (
-            <div className="blank">Select a host or path to see its requests.</div>
+            <div className="blank">Select a host or path to see its requests and issues.</div>
           )}
         </Split>
       )}
+
+      {hlDialog && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Highlight endpoint"
+          onMouseDown={() => setHlDialog(null)}
+        >
+          <div className="modal-box st-hl-modal" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <span>Highlight Endpoint #{hlDialog.row.id}</span>
+              <button type="button" className="icon-btn tiny" onClick={() => setHlDialog(null)} aria-label="Close">
+                ×
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="muted small mono ellipsis" style={{ marginBottom: 10 }}>
+                {hlDialog.row.method} {pathOf(hlDialog.row.url)}
+              </div>
+              <label className="label">Highlight color</label>
+              <div className="st-hl-swatches">
+                {ORGANISER_COLORS.filter((c) => c.id !== "none").map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className={`st-hl-swatch-btn${hlDialog.color === c.id ? " on" : ""}`}
+                    onClick={() => setHlDialog({ ...hlDialog, color: c.id as TrafficHighlightColor })}
+                    title={c.label}
+                  >
+                    <span className="st-hl-swatch-dot" style={{ background: c.hex }} />
+                    <span>{c.label}</span>
+                  </button>
+                ))}
+              </div>
+              <label className="label" htmlFor="st-hl-title-input" style={{ marginTop: 12 }}>
+                Custom title (optional)
+              </label>
+              <input
+                id="st-hl-title-input"
+                className="input"
+                autoFocus
+                maxLength={MAX_HIGHLIGHT_TITLE}
+                placeholder={`Leave blank to display "${hlDialog.color}"`}
+                value={hlDialog.title}
+                onChange={(e) => setHlDialog({ ...hlDialog, title: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    void applyHighlight(hlDialog.row, hlDialog.color, hlDialog.title);
+                    setHlDialog(null);
+                  }
+                  if (e.key === "Escape") setHlDialog(null);
+                }}
+              />
+            </div>
+            <div className="modal-foot">
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => {
+                  void applyHighlight(hlDialog.row, "none", "");
+                  setHlDialog(null);
+                }}
+              >
+                Clear highlight
+              </button>
+              <div style={{ flex: 1 }} />
+              <button type="button" className="btn small" onClick={() => setHlDialog(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn primary small"
+                onClick={() => {
+                  void applyHighlight(hlDialog.row, hlDialog.color, hlDialog.title);
+                  setHlDialog(null);
+                }}
+              >
+                Save Highlight
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <Menu menu={menu} close={close} />
     </div>
   );

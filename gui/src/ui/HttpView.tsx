@@ -24,6 +24,7 @@ import { define, matches } from "./actions.ts";
 import { chordOf, isMac } from "./chords.ts";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { Menu, useMenu, type MenuItem } from "./Menu";
+import { cleanMenuSeparators } from "./httpContextMenu.ts";
 import { detectBodyLanguage, findFoldableBlocks, tokenizeBodyLine, type BodyLang } from "./prettyBlocks.ts";
 import { extractMessageParts, formatPrettyBody, replaceMessageBody } from "./prettyBody.ts";
 import {
@@ -428,6 +429,8 @@ export function HttpView(p: {
   allowRequestTools?: boolean;
   /** Marks this pane as a Response box so the Render tab always appears beside Hex. */
   isResponse?: boolean;
+  /** Optional endpoint-level context menu items prepended when right-clicking inside the message pane. */
+  contextMenu?: (ctx: { selection: string; text: string; isResponse: boolean }) => (MenuItem | "-")[];
   onToast?: (msg: string, kind?: "info" | "error") => void;
 }) {
   const [mode, setMode] = useState<Mode>(p.opensIn ?? "pretty");
@@ -969,6 +972,10 @@ export function HttpView(p: {
       : (insideRo ? domSel.toString() : "");
 
     const items: (MenuItem | "-")[] = [];
+    const endpointItems = p.contextMenu?.({ selection: sel, text, isResponse }) ?? [];
+    if (endpointItems.length > 0) {
+      items.push(...endpointItems, "-");
+    }
     if (sel) {
       items.push({ label: "Copy selection", action: () => copyText(sel, p.onToast, "Selection copied") });
     }
@@ -1092,7 +1099,7 @@ export function HttpView(p: {
       });
     }
 
-    openMenu(e, items);
+    openMenu(e, cleanMenuSeparators(items));
   };
 
   const applyPasteUrl = () => {

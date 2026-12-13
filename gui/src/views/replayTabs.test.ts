@@ -102,7 +102,12 @@ test("loading skips what isn't a tab", () => {
     { key: 2, id: "i4", title: "2", target: "", raw: "", ws: ["m"] },
   ]);
   assert.equal(r.activeKey, null);
-  assert.deepEqual(fromSaved(undefined, () => k++), { tabs: [], activeKey: null });
+  assert.deepEqual(fromSaved(undefined, () => k++), {
+    tabs: [],
+    activeKey: null,
+    folders: [{ id: "inbox", name: "Inbox", system: true }],
+    activeFolder: "inbox",
+  });
 });
 
 test("saves are debounced and skip what is already saved", async () => {
@@ -214,7 +219,13 @@ test("loading takes only well-formed values", () => {
   assert.equal(r.activeKey, r.tabs[0].key);
   for (const active of [2, -1, "0", null, 0.5])
     assert.equal(fromSaved({ tabs: [{ request: "" }], active }, next).activeKey, null, String(active));
-  for (const data of ["x", 3, [], { tabs: "no" }, { tabs: {} }, null]) assert.deepEqual(fromSaved(data, next), { tabs: [], activeKey: null });
+  for (const data of ["x", 3, [], { tabs: "no" }, { tabs: {} }, null])
+    assert.deepEqual(fromSaved(data, next), {
+      tabs: [],
+      activeKey: null,
+      folders: [{ id: "inbox", name: "Inbox", system: true }],
+      activeFolder: "inbox",
+    });
   const loaded = fromSaved(
     {
       tabs: [
@@ -777,4 +788,26 @@ test("tabs persist color, group, notes, and new HTTP send options safely", () =>
   });
 });
 
+test("Replay folders, activeFolder, and per-tab folder round-trip cleanly", () => {
+  const tabs: RepeaterTab[] = [
+    { key: 1, id: "t1", title: "Inbox Req", target: "https://a.test", raw: "GET /a HTTP/1.1\n\n" },
+    { key: 2, id: "t2", title: "API Req", target: "https://a.test", raw: "GET /api HTTP/1.1\n\n", folder: "f-api", group: "Users" },
+  ];
+  const folders = [{ id: "f-api", name: "API Tests" }];
+  const saved = toSaved(tabs, 2, folders, "f-api");
+  assert.deepEqual(saved.folders, [{ id: "f-api", name: "API Tests" }]);
+  assert.equal(saved.activeFolder, "f-api");
+  assert.equal(saved.tabs[0].folder, undefined);
+  assert.equal(saved.tabs[1].folder, "f-api");
 
+  let k = 20;
+  const loaded = fromSaved(JSON.parse(JSON.stringify(saved)), () => k++);
+  assert.deepEqual(loaded.folders, [
+    { id: "inbox", name: "Inbox", system: true },
+    { id: "f-api", name: "API Tests" },
+  ]);
+  assert.equal(loaded.activeFolder, "f-api");
+  assert.equal(loaded.tabs[0].folder, undefined);
+  assert.equal(loaded.tabs[1].folder, "f-api");
+  assert.equal(loaded.tabs[1].group, "Users");
+});

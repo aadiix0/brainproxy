@@ -1,17 +1,28 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  buildFolderTree,
   buildTabStrip,
   clampDrawerWidth,
   closeOtherKeys,
   closeRightKeys,
   distinctGroups,
   duplicateTabTitle,
+  groupColorPalette,
+  loadRepeaterLayout,
+  moveGroupToFolder,
+  moveTabToEndOfFolder,
+  moveTabToFolder,
   moveTabToGroup,
+  REPLAY_INBOX_ID,
+  reorderGroupInStrip,
   reorderTabs,
   reorderTabsInStrip,
+  saveRepeaterLayout,
   searchTabs,
   summarizeSnapshot,
+  tabFolderId,
+  tabsInFolder,
 } from "./repeaterLayout.ts";
 
 describe("repeaterLayout", () => {
@@ -64,6 +75,72 @@ describe("repeaterLayout", () => {
     assert.deepEqual(movedToNew.map((t) => [t.key, t.group]), [[1, "Auth"], [3, "Auth"], [2, "Auth"]]);
   });
 
+  it("supports Inbox + custom folders, folder trees, first-to-last drag, ungrouping, and moving tabs/groups across folders", () => {
+    const tabs: { key: number; folder?: string; group?: string; color?: string }[] = [
+      { key: 1, group: "Auth" },
+      { key: 2, group: "Auth" },
+      { key: 3 },
+      { key: 4, folder: "f-api", group: "Users" },
+      { key: 5, folder: "f-api" },
+    ];
+
+    // Defaults to inbox when folder is omitted.
+    assert.equal(tabFolderId(tabs[0]), REPLAY_INBOX_ID);
+    assert.deepEqual(tabsInFolder(tabs, REPLAY_INBOX_ID).map((t) => t.key), [1, 2, 3]);
+    assert.deepEqual(tabsInFolder(tabs, "f-api").map((t) => t.key), [4, 5]);
+
+    // Tree inside a folder shows both groups (with member tabs) and standalone tabs.
+    const tree = buildFolderTree(tabs, REPLAY_INBOX_ID);
+    assert.equal(tree.totalCount, 3);
+    assert.equal(tree.groups.length, 1);
+    assert.equal(tree.groups[0].name, "Auth");
+    assert.deepEqual(tree.groups[0].tabs.map((t) => t.key), [1, 2]);
+    assert.deepEqual(tree.ungrouped.map((t) => t.key), [3]);
+
+    // Drag first tab inside group to the end of its folder (ungroups it and moves it to last position).
+    const movedLast = moveTabToEndOfFolder(tabs, 1, REPLAY_INBOX_ID);
+    assert.deepEqual(
+      tabsInFolder(movedLast, REPLAY_INBOX_ID).map((t) => [t.key, t.group]),
+      [[2, "Auth"], [3, undefined], [1, undefined]],
+    );
+
+    // Drag standalone tab 3 after tab 1 inside group "Auth" -> moves into group at that exact slot.
+    const afterSlot = reorderTabsInStrip(tabs, 3, 1, "after");
+    assert.deepEqual(
+      tabsInFolder(afterSlot, REPLAY_INBOX_ID).map((t) => [t.key, t.group]),
+      [[1, "Auth"], [3, "Auth"], [2, "Auth"]],
+    );
+
+    // Drag a tab from a group to an ungrouped tab -> ungroups it and places it next to that tab.
+    const draggedOut = reorderTabsInStrip(tabs, 1, 3, "after");
+    assert.deepEqual(
+      tabsInFolder(draggedOut, REPLAY_INBOX_ID).map((t) => [t.key, t.group]),
+      [[2, "Auth"], [3, undefined], [1, undefined]],
+    );
+
+    // Reorder a whole group in the strip after an ungrouped tab.
+    const reorderedGrp = reorderGroupInStrip(tabs, REPLAY_INBOX_ID, "Auth", { tabKey: 3 }, "after");
+    assert.deepEqual(
+      tabsInFolder(reorderedGrp, REPLAY_INBOX_ID).map((t) => [t.key, t.group]),
+      [[3, undefined], [1, "Auth"], [2, "Auth"]],
+    );
+
+    // Move a single tab across folders (clearing its group when groupName is null, or placing into a target group).
+    const movedTab = moveTabToFolder(tabs, 1, "f-api", null);
+    assert.deepEqual(tabsInFolder(movedTab, REPLAY_INBOX_ID).map((t) => t.key), [2, 3]);
+    assert.deepEqual(tabsInFolder(movedTab, "f-api").map((t) => [t.key, t.group]), [[4, "Users"], [5, undefined], [1, undefined]]);
+    const movedIntoTargetGrp = moveTabToFolder(tabs, 1, "f-api", "Users");
+    assert.deepEqual(tabsInFolder(movedIntoTargetGrp, "f-api").map((t) => [t.key, t.group]), [[4, "Users"], [1, "Users"], [5, undefined]]);
+
+    // Move an entire group across folders, keeping its group membership intact.
+    const movedGrp = moveGroupToFolder(tabs, "Auth", REPLAY_INBOX_ID, "f-api");
+    assert.deepEqual(tabsInFolder(movedGrp, REPLAY_INBOX_ID).map((t) => t.key), [3]);
+    assert.deepEqual(
+      tabsInFolder(movedGrp, "f-api").map((t) => [t.key, t.group]),
+      [[4, "Users"], [5, undefined], [1, "Auth"], [2, "Auth"]],
+    );
+  });
+
   it("summarizes history snapshots accurately for explicit, utf8, base64, and raw_length bodies", () => {
     const sum = summarizeSnapshot(2, {
       timestamp: Date.UTC(2026, 0, 1, 12, 34, 56),
@@ -93,5 +170,38 @@ describe("repeaterLayout", () => {
 
     assert.equal(clampDrawerWidth(100), 240);
     assert.equal(clampDrawerWidth(999), 720);
+  });
+
+  it("persists tabsExpanded and assigns deterministic non-empty colors to folder groups", () => {
+    const store = new Map<string, string>();
+    const prev = (globalThis as { localStorage?: Storage }).localStorage;
+    (globalThis as { localStorage?: unknown }).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    };
+    try {
+      const defaults = loadRepeaterLayout();
+      assert.equal(defaults.tabsExpanded, false);
+      assert.equal(defaults.headerCollapsed, false);
+      assert.equal(defaults.sidebarOpen, false);
+
+      saveRepeaterLayout({ ...defaults, tabsExpanded: true, headerCollapsed: true, sidebarOpen: true });
+      const reloaded = loadRepeaterLayout();
+      assert.equal(reloaded.tabsExpanded, true);
+      assert.equal(reloaded.headerCollapsed, false);
+      assert.equal(reloaded.sidebarOpen, true);
+    } finally {
+      (globalThis as { localStorage?: Storage }).localStorage = prev;
+    }
+
+    const pal = groupColorPalette("all project");
+    assert.ok(pal.css.startsWith("#"));
+    assert.ok(pal.bg.startsWith("color-mix("));
+    assert.deepEqual(groupColorPalette("all project"), pal);
   });
 });

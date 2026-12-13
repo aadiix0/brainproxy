@@ -9,6 +9,7 @@ import { confirm } from "../ui/Confirm";
 import { copyAsCurl } from "../ui/CurlDialog";
 import { parseCurl } from "../ui/curl";
 import { HttpView, type SelectionInfo } from "../ui/HttpView";
+import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
 import { Icon } from "../ui/Icons";
 import { Menu, useMenu, type MenuItem } from "../ui/Menu";
 import { Split } from "../ui/Split";
@@ -689,6 +690,47 @@ export function OrganiserView() {
     </div>
   );
 
+  const organiserMsgContext = (isResponse: boolean) => {
+    if (!activeItem) return [];
+    return buildMessageContextMenu({
+      isResponse,
+      onSendToReplay: () =>
+        app.sendToRepeater({
+          raw: activeItem.rawRequest,
+          binary: activeItem.binary,
+          target: activeItem.target,
+          title: `#${activeItem.id} ${activeItem.path}`.slice(0, 28),
+          notes: activeItem.notes || undefined,
+          color: activeItem.color !== "none" ? activeItem.color : undefined,
+        }),
+      onSendToAuthAnalyzer:
+        activeItem.historyId != null ? () => app.sendToAuthAnalyzer(activeItem.historyId!) : undefined,
+      onSendToFuzzer: () =>
+        app.sendToFuzzer({
+          raw: activeItem.rawRequest,
+          binary: activeItem.binary,
+          target: activeItem.target,
+        }),
+      onSendToAccess:
+        activeItem.historyId != null
+          ? () => app.sendToAccess([{ id: activeItem.historyId!, method: activeItem.method, url: activeItem.url }])
+          : undefined,
+      onCreateFinding: () =>
+        app.newFinding({
+          url: activeItem.url,
+          method: activeItem.method,
+          history: activeItem.historyId != null ? [activeItem.historyId] : [],
+        }),
+      onCopyUrl: () => navigator.clipboard?.writeText(activeItem.url).then(() => app.toast("URL copied")),
+      onCopyAsCurl: () => copyAsCurl(activeItem.rawRequest, activeItem.target, activeItem.binary, app.toast),
+      highlight: {
+        current: activeItem.color,
+        colors: ORGANISER_COLORS,
+        onSelect: (cid) => updateItem(activeItem.id, { color: cid as OrganiserColor }),
+      },
+    });
+  };
+
   const requestPane = activeItem ? (
     <HttpView
       title="Request"
@@ -699,6 +741,7 @@ export function OrganiserView() {
       onTargetFromUrl={(nextTarget) => updateItem(activeItem.id, { target: nextTarget })}
       onSendToDecoder={app.sendToDecoder}
       onSendToComparer={app.sendToComparer}
+      contextMenu={() => organiserMsgContext(false)}
       allowRequestTools={true}
       onToast={app.toast}
       onSelectionChange={(info) =>
@@ -722,6 +765,7 @@ export function OrganiserView() {
       placeholder="No response recorded for this item."
       onSendToDecoder={app.sendToDecoder}
       onSendToComparer={app.sendToComparer}
+      contextMenu={() => organiserMsgContext(true)}
       allowRequestTools={false}
       onToast={app.toast}
       onSelectionChange={(info) =>
