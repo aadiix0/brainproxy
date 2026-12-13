@@ -1712,6 +1712,7 @@ mod tests {
             "auth sign add --script",
             "checks feed verify --dir",
             "checks update --from",
+            "js endpoints --file_id",
             "findings add --description_file",
             "findings add --evidence_file",
             "findings add --solution_file",
