@@ -452,3 +452,145 @@ test("normalizeVault and normalizeVaultSettings handle persistence defaults and 
   assert.equal(cfg.vaultSettings?.autoReplaceOnRun, true);
 });
 
+test("Live Proxy Sync matches stripped PwnFox headers via tags, optional blank trigger, trailing colons, multi-Cookie, and change-only updates", () => {
+  const sess = createEmptySession("blue-user", 0);
+  sess.autoSyncList = [
+    {
+      id: "sync-pwnfox",
+      triggerHeaderName: "X-PwnFox-Color:",
+      triggerHeaderValue: "cyan",
+      sourceHeaderName: "Authorization:",
+      valueFilter: "Bearer",
+      extractionRegex: "",
+      targetTokenName: "Authorization:",
+      targetHost: "*.example.com",
+      currentValue: "",
+      lastSyncedAt: null,
+    },
+    {
+      id: "sync-blank-trigger",
+      triggerHeaderName: "",
+      triggerHeaderValue: "",
+      sourceHeaderName: "Cookie",
+      valueFilter: "",
+      extractionRegex: "",
+      targetTokenName: "sid",
+      targetHost: "api.example.com",
+      currentValue: "",
+      lastSyncedAt: null,
+    },
+  ];
+
+  // Proxy stripped X-PwnFox-Color and saved pwnfox:turquoise tag; HTTP/2 lowercase headers + split Cookie lines
+  const rawReq1 = [
+    "GET /v1/me HTTP/2",
+    "host: api.example.com",
+    "authorization: Bearer token-v1",
+    "cookie: theme=dark",
+    "cookie: sid=abc111",
+    "",
+    "",
+  ].join("\r\n");
+
+  const res1 = extractLiveProxySyncFromRequest(
+    rawReq1,
+    "https://api.example.com/v1/me",
+    [sess],
+    "10:00:00",
+    ["pwnfox:turquoise"],
+  );
+  assert.equal(res1.updates.length, 2);
+  assert.equal(res1.matchedRules.length, 2);
+  assert.equal(res1.sessions[0].autoSyncList[0].currentValue, "Bearer token-v1");
+  assert.equal(res1.sessions[0].autoSyncList[1].currentValue, "abc111");
+
+  // Same token again -> matchedRules still records match, but updates is empty (change-only) and timestamp unchanged
+  const resSame = extractLiveProxySyncFromRequest(
+    rawReq1,
+    "https://api.example.com/v1/me",
+    res1.sessions,
+    "10:05:00",
+    ["pwnfox:turquoise"],
+  );
+  assert.equal(resSame.updates.length, 0);
+  assert.equal(resSame.matchedRules.length, 2);
+  assert.equal(resSame.sessions[0].autoSyncList[0].lastSyncedAt, "10:00:00");
+
+  // New token arrives -> updates cleanly
+  const rawReq2 = rawReq1.replace("Bearer token-v1", "Bearer token-v2");
+  const res2 = extractLiveProxySyncFromRequest(
+    rawReq2,
+    "https://api.example.com/v1/me",
+    resSame.sessions,
+    "10:06:00",
+    ["pwnfox:turquoise"],
+  );
+  assert.equal(res2.updates.length, 1);
+  assert.equal(res2.sessions[0].autoSyncList[0].currentValue, "Bearer token-v2");
+  assert.equal(res2.sessions[0].autoSyncList[0].lastSyncedAt, "10:06:00");
+
+  // Auto-inject missing Authorization header and missing sid cookie on replay
+  const unauthOrig = "GET /v1/secret HTTP/1.1\r\nHost: api.example.com\r\nAccept: */*\r\n\r\n";
+  const replayed = modifyRequestForSession(unauthOrig, "https://api.example.com/v1/secret", res2.sessions[0]);
+  assert.ok(replayed.includes("Authorization: Bearer token-v2"));
+  assert.ok(replayed.includes("Cookie: sid=abc111"));
+  assert.ok(!replayed.includes("sid: abc111"));
+});
+
+test("Auth Analyzer checkboxes: scope excludes, case-insensitive same-header check, cookie addIfNotExists, and case-insensitive response extraction", () => {
+  const scopeInc = ["*.example.com"];
+  const scopeExc = ["static.example.com"];
+  const item = { id: 1, source: "proxy", method: "GET", url: "https://static.example.com/v1/data", status: 200, resp_body_length: 10 };
+  assert.equal(evaluateGlobalFilters(item, DEFAULT_FILTERS, scopeInc, scopeExc), "onlyInScope");
+  assert.equal(
+    evaluateGlobalFilters({ ...item, url: "https://app.example.com/v1/data" }, DEFAULT_FILTERS, scopeInc, scopeExc),
+    null,
+  );
+
+  // Case-insensitive header name + insertion point resolution in hasSameHeaderAsSession
+  const sess = createEmptySession("s", 0);
+  sess.headersToReplace = "Authorization: Bearer __jwt__";
+  sess.autoSyncList = [
+    {
+      id: "r1",
+      triggerHeaderName: "",
+      triggerHeaderValue: "",
+      sourceHeaderName: "Authorization",
+      valueFilter: "",
+      extractionRegex: "",
+      targetTokenName: "jwt",
+      targetHost: "",
+      currentValue: "tok-42",
+      lastSyncedAt: "10:00:00",
+    },
+  ];
+  assert.equal(
+    hasSameHeaderAsSession("GET / HTTP/2\r\nhost: app.example.com\r\nauthorization: Bearer tok-42\r\n\r\n", sess),
+    true,
+  );
+
+  // Case-insensitive JSON and Set-Cookie extraction when caseSensitiveTokenName is false
+  const tok = createEmptyToken("csrf_token");
+  tok.caseSensitiveTokenName = false;
+  assert.equal(extractTokenValueFromResponse(["Set-Cookie: CSRF_TOKEN=val123; Path=/"], "", tok), "val123");
+  assert.equal(extractTokenValueFromResponse([], '{"CSRF_TOKEN":"json456"}', tok), "json456");
+
+  // Cookie-only token with addIfNotExists appends to existing Cookie header
+  const cookieOnlySess = createEmptySession("cookie-add", 0);
+  const cTok = createEmptyToken("role");
+  cTok.mode = "staticValue";
+  cTok.staticValue = "user";
+  cTok.currentValue = "user";
+  cTok.addIfNotExists = true;
+  cTok.urlEncoded = false;
+  cTok.tokenLocationSet = ["COOKIE"];
+  cookieOnlySess.tokens = [cTok];
+  const mod = modifyRequestForSession(
+    "GET /dash HTTP/1.1\r\nHost: app.example.com\r\nCookie: lang=en\r\n\r\n",
+    "https://app.example.com/dash",
+    cookieOnlySess,
+  );
+  assert.ok(mod.includes("Cookie: lang=en; role=user"));
+});
+
+

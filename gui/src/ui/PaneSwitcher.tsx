@@ -152,8 +152,8 @@ export function SiteMapSplitToggle({
         className={mode === "contents" ? "on" : ""}
         aria-pressed={mode === "contents"}
         onClick={() => onChange("contents")}
-        title="Contents only"
-        aria-label="Contents only"
+        title="Single view: Contents / Issues tabs"
+        aria-label="Single view: Contents / Issues tabs"
       >
         <SinglePaneIcon />
       </button>

@@ -10,11 +10,14 @@ export const SITEMAP_TITLE_PREFIX = "hl-title:";
 export const MAX_HIGHLIGHT_TITLE = 48;
 
 export type SiteMapViewMode = "contents" | "split";
+export type SiteMapSingleTab = "contents" | "issues";
 export type SiteMapDrawerPanel = "inspector" | "notes";
 export type SiteMapDrawerDock = "closed" | "tabs" | "stacked";
 
 export interface SiteMapPrefs {
   viewMode: SiteMapViewMode;
+  singleTab: SiteMapSingleTab;
+  treeCollapsed: boolean;
   drawerDock: SiteMapDrawerDock;
   drawerPanel: SiteMapDrawerPanel;
   drawerWidth: number;
@@ -24,6 +27,8 @@ export interface SiteMapPrefs {
 
 export const DEFAULT_SITEMAP_PREFS: SiteMapPrefs = {
   viewMode: "contents",
+  singleTab: "contents",
+  treeCollapsed: false,
   drawerDock: "closed",
   drawerPanel: "inspector",
   drawerWidth: 340,
@@ -42,6 +47,8 @@ export function normalizeSiteMapPrefs(raw: Partial<SiteMapPrefs> | null | undefi
   const p = raw ?? {};
   return {
     viewMode: normalizeSiteMapViewMode(p.viewMode),
+    singleTab: p.singleTab === "issues" ? "issues" : "contents",
+    treeCollapsed: typeof p.treeCollapsed === "boolean" ? p.treeCollapsed : false,
     drawerDock: p.drawerDock === "tabs" || p.drawerDock === "stacked" ? p.drawerDock : "closed",
     drawerPanel: p.drawerPanel === "notes" ? "notes" : "inspector",
     drawerWidth:
@@ -107,11 +114,44 @@ export function saveTargetExpanded(state: TargetExpandedState): void {
   }
 }
 
-export type SiteMapLeafKind = "js" | "api" | "auth" | "asset" | "page";
+export type SiteMapLeafKind =
+  | "js"
+  | "css"
+  | "php"
+  | "jsp"
+  | "asp"
+  | "aspx"
+  | "html"
+  | "json"
+  | "xml"
+  | "png"
+  | "jpg"
+  | "gif"
+  | "svg"
+  | "pdf"
+  | "api"
+  | "auth"
+  | "asset"
+  | "page";
 
-const JS_EXT_RE = /\.(m?js|cjs|jsx|tsx?|js\.map|map)$/i;
-const ASSET_EXT_RE = /\.(css|scss|less|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|pdf)$/i;
-const API_EXT_RE = /\.(json|xml|ya?ml|graphql|gql|proto)$/i;
+const EXT_MATCHERS: ReadonlyArray<readonly [RegExp, SiteMapLeafKind]> = [
+  [/\.(m?js|cjs|jsx|tsx?|js\.map|map)$/i, "js"],
+  [/\.(css|scss|sass|less)$/i, "css"],
+  [/\.(php[34578]?|phtml)$/i, "php"],
+  [/\.(jspx?|jsf)$/i, "jsp"],
+  [/\.(aspx|ashx|asmx|axd)$/i, "aspx"],
+  [/\.(asp|asa)$/i, "asp"],
+  [/\.(s?html?|xhtml)$/i, "html"],
+  [/\.(json[lp]?|webmanifest)$/i, "json"],
+  [/\.(xml|xslt?|xsd|rss|atom)$/i, "xml"],
+  [/\.png$/i, "png"],
+  [/\.(jpe?g|jpe|jfif)$/i, "jpg"],
+  [/\.gif$/i, "gif"],
+  [/\.svgz?$/i, "svg"],
+  [/\.pdf$/i, "pdf"],
+];
+const ASSET_EXT_RE = /\.(webp|avif|ico|bmp|tiff?|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|ogg|zip|gz|tar)$/i;
+const API_EXT_RE = /\.(ya?ml|graphql|gql|proto)$/i;
 const AUTH_SEG_RE = /(?:^|\/)(login|signin|sign-in|signup|sign-up|register|auth|oauth2?|oidc|sso|token|tokens|session|logout|signout|admin|password|reset|verify|mfa|2fa|jwt|callback)(?:$|\/|\.)/i;
 const API_PATH_RE = /(?:^|\/)(api|v[1-9]\d*|graphql|gql|rpc|rest|ajax|webhook|webhooks)(?:$|\/)/i;
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -125,7 +165,9 @@ export function classifyLeafResource(
   const cleanName = (name || "").split(/[?#]/, 1)[0].trim();
   const cleanPath = (path || "").split(/[?#]/, 1)[0].trim();
 
-  if (JS_EXT_RE.test(cleanName) || JS_EXT_RE.test(cleanPath)) return "js";
+  for (const [re, kind] of EXT_MATCHERS) {
+    if (re.test(cleanName) || re.test(cleanPath)) return kind;
+  }
   if (ASSET_EXT_RE.test(cleanName) || ASSET_EXT_RE.test(cleanPath)) return "asset";
   if (AUTH_SEG_RE.test(cleanPath) || AUTH_SEG_RE.test(cleanName)) return "auth";
   if (API_EXT_RE.test(cleanName) || API_PATH_RE.test(cleanPath)) return "api";

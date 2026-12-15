@@ -208,10 +208,14 @@ export function SettingsModal({
 export function AutoSyncModal({
   session,
   onSaveRules,
+  onSyncNow,
+  syncing,
   onClose,
 }: {
   session: AuthSession;
   onSaveRules: (rules: AutoSyncRule[]) => void;
+  onSyncNow?: (rules: AutoSyncRule[]) => void;
+  syncing?: boolean;
   onClose: () => void;
 }) {
   const pwnfoxColor = pwnfoxColorName(session.color);
@@ -227,16 +231,33 @@ export function AutoSyncModal({
   const [targetTokenName, setTargetTokenName] = useState("");
   const [targetHost, setTargetHost] = useState("");
 
+  // Reflect live-synced currentValue/lastSyncedAt updates while the modal stays open
+  useEffect(() => {
+    const liveById = new Map(session.autoSyncList.map((r) => [r.id, r]));
+    setRules((prev) =>
+      prev.map((r) => {
+        const live = liveById.get(r.id);
+        if (!live) return r;
+        if (live.currentValue === r.currentValue && live.lastSyncedAt === r.lastSyncedAt) return r;
+        return { ...r, currentValue: live.currentValue, lastSyncedAt: live.lastSyncedAt };
+      }),
+    );
+  }, [session.autoSyncList]);
+
+  const cleanHdr = (s: string) => s.trim().replace(/:+$/, "").trim();
+
   const addDraftRule = () => {
-    if (!triggerHeaderName.trim() || !sourceHeaderName.trim() || !targetTokenName.trim()) return rules;
+    const src = cleanHdr(sourceHeaderName);
+    const target = cleanHdr(targetTokenName);
+    if (!src || !target) return rules;
     const next: AutoSyncRule = {
       id: `sync-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      triggerHeaderName: triggerHeaderName.trim(),
+      triggerHeaderName: cleanHdr(triggerHeaderName),
       triggerHeaderValue: triggerHeaderValue.trim(),
-      sourceHeaderName: sourceHeaderName.trim(),
+      sourceHeaderName: src,
       valueFilter: valueFilter.trim(),
       extractionRegex: extractionRegex.trim(),
-      targetTokenName: targetTokenName.trim(),
+      targetTokenName: target,
       targetHost: targetHost.trim(),
       currentValue: "",
       lastSyncedAt: null,
@@ -263,13 +284,13 @@ export function AutoSyncModal({
         <div className="modal-body">
           <div className="row gap" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
             <span className="small muted">
-              Specify Live Proxy Sync rules (Trigger Header &rarr; Extract Token &rarr; Session Sync)
-              {pwnfoxColor ? ` · PwnFox color "${pwnfoxColor}" pre-filled` : ""}
+              Watches Proxy Traffic and pulls the latest header/cookie value whenever a newer token appears. Leave Trigger Header blank to match any request on Target Host. PwnFox container colors work even when the proxy strips X-PwnFox-Color.
+              {pwnfoxColor ? ` · PwnFox "${pwnfoxColor}" pre-filled` : ""}
             </span>
           </div>
 
           <div className="aa-sync-grid">
-            <span className="label">Trigger Header</span>
+            <span className="label">Trigger Header (Opt)</span>
             <span className="label">Trigger Value</span>
             <span className="label">Source Header</span>
             <span className="label">Value Filter (Opt)</span>
@@ -279,26 +300,28 @@ export function AutoSyncModal({
             <span className="label">Current Value</span>
             <span className="label">Actions</span>
 
-            <input className="input" placeholder="e.g. X-PwnFox-Color" value={triggerHeaderName} onChange={(e) => setTriggerHeaderName(e.target.value)} />
-            <input className="input" placeholder="e.g. red" value={triggerHeaderValue} onChange={(e) => setTriggerHeaderValue(e.target.value)} />
-            <input className="input" placeholder="e.g. Cookie" value={sourceHeaderName} onChange={(e) => setSourceHeaderName(e.target.value)} />
+            <input className="input" placeholder="Opt: X-PwnFox-Color" value={triggerHeaderName} onChange={(e) => setTriggerHeaderName(e.target.value)} />
+            <input className="input" placeholder="e.g. blue" value={triggerHeaderValue} onChange={(e) => setTriggerHeaderValue(e.target.value)} />
+            <input className="input" placeholder="e.g. Authorization" value={sourceHeaderName} onChange={(e) => setSourceHeaderName(e.target.value)} />
             <input className="input" placeholder="e.g. Bearer" value={valueFilter} onChange={(e) => setValueFilter(e.target.value)} />
             <input className="input" placeholder="Optional regex" value={extractionRegex} onChange={(e) => setExtractionRegex(e.target.value)} />
-            <input className="input" placeholder="Token name" value={targetTokenName} onChange={(e) => setTargetTokenName(e.target.value)} />
+            <input className="input" placeholder="e.g. Authorization" value={targetTokenName} onChange={(e) => setTargetTokenName(e.target.value)} />
             <input className="input" placeholder="e.g. *.example.com" value={targetHost} onChange={(e) => setTargetHost(e.target.value)} />
             <span className="muted small">—</span>
             <button type="button" className="btn small primary" onClick={addDraftRule} title="Add Live Proxy Sync rule">＋</button>
 
             {rules.map((r) => (
               <div key={r.id} style={{ display: "contents" }}>
-                <span className="mono small ellipsis" title={r.triggerHeaderName}>{r.triggerHeaderName || "-"}</span>
-                <span className="mono small ellipsis" title={r.triggerHeaderValue}>{r.triggerHeaderValue || "-"}</span>
+                <span className="mono small ellipsis" title={r.triggerHeaderName || "(any request)"}>{r.triggerHeaderName || "(any)"}</span>
+                <span className="mono small ellipsis" title={r.triggerHeaderValue}>{r.triggerHeaderValue || "*"}</span>
                 <span className="mono small ellipsis" title={r.sourceHeaderName}>{r.sourceHeaderName || "-"}</span>
                 <span className="mono small ellipsis" title={r.valueFilter}>{r.valueFilter || "-"}</span>
                 <span className="mono small ellipsis" title={r.extractionRegex}>{r.extractionRegex || "-"}</span>
                 <span className="mono small ellipsis" title={r.targetTokenName}>{r.targetTokenName || "-"}</span>
-                <span className="mono small ellipsis" title={r.targetHost}>{r.targetHost || "-"}</span>
-                <span className="mono small ellipsis s2" title={r.currentValue}>{r.currentValue || "-"}</span>
+                <span className="mono small ellipsis" title={r.targetHost}>{r.targetHost || "*"}</span>
+                <span className="mono small ellipsis s2" title={r.currentValue ? `${r.currentValue}${r.lastSyncedAt ? ` (synced ${r.lastSyncedAt})` : ""}` : "Not synced yet"}>
+                  {r.currentValue || "-"}
+                </span>
                 <div className="row" style={{ gap: 4 }}>
                   <button
                     type="button"
@@ -331,6 +354,22 @@ export function AutoSyncModal({
           </div>
         </div>
         <div className="modal-foot">
+          {onSyncNow && (
+            <button
+              type="button"
+              className="btn"
+              disabled={syncing || (rules.length === 0 && (!sourceHeaderName.trim() || !targetTokenName.trim()))}
+              style={{ marginRight: "auto" }}
+              onClick={() => {
+                const finalList = addDraftRule();
+                onSaveRules(finalList);
+                onSyncNow(finalList);
+              }}
+              title="Pull latest matching token values from Proxy Traffic right now"
+            >
+              {syncing ? "Syncing…" : "Sync Now"}
+            </button>
+          )}
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
           <button
             type="button"

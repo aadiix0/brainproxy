@@ -48,6 +48,7 @@ import {
   md5Hex,
   prettyFormatMessage,
   requestFromUrl,
+  titleCaseHttpHeaders,
   toFetchSnippet,
   toHttpieSnippet,
   toPythonRequestsSnippet,
@@ -491,6 +492,7 @@ export function HttpView(p: {
   const { menu, open: openMenu, close: closeMenu } = useMenu();
 
   const text = useMemo(() => normalize(p.value), [p.value]);
+  const displayText = useMemo(() => titleCaseHttpHeaders(text), [text]);
   const parts = useMemo(() => extractMessageParts(text), [text]);
   const isResponse = p.isResponse ?? text.startsWith("HTTP/");
   const view: Mode = mode === "render" && !isResponse ? "pretty" : mode;
@@ -609,9 +611,9 @@ export function HttpView(p: {
           ? parts.body
           : formatPrettyBody(text)
         : view === "pretty" && !editable
-          ? prettyFormatMessage(text)
-          : text,
-    [isPrettyBody, view, editable, parts.body, text],
+          ? prettyFormatMessage(displayText)
+          : displayText,
+    [isPrettyBody, view, editable, parts.body, text, displayText],
   );
   const bytes = useMemo(() => textBytes(p.value, p.binary), [p.value, p.binary]);
 
@@ -1079,12 +1081,12 @@ export function HttpView(p: {
       additions.push({
         label: "Copy prettified",
         shortcut: "Ctrl+Alt+C",
-        action: () => copyText(prettyFormatMessage(text), p.onToast, "Prettified message copied"),
+        action: () => copyText(prettyFormatMessage(displayText), p.onToast, "Prettified message copied"),
       });
     }
     additions.push({
       label: "Copy entire message",
-      action: () => copyText(text, p.onToast, "Message copied"),
+      action: () => copyText(displayText, p.onToast, "Message copied"),
     });
     const copyMoreChildren: MenuEntry[] = [];
     if (!isResponse && text.trim()) {
@@ -1097,7 +1099,7 @@ export function HttpView(p: {
       }
     }
     if (parts.head) {
-      copyMoreChildren.push({ label: "Copy headers", action: () => copyText(parts.head, p.onToast, "Headers copied") });
+      copyMoreChildren.push({ label: "Copy headers", action: () => copyText(titleCaseHttpHeaders(parts.head), p.onToast, "Headers copied") });
     }
     if (parts.body) {
       copyMoreChildren.push({
@@ -1314,32 +1316,22 @@ export function HttpView(p: {
     <div className="msg">
       <div className="msg-bar">
         <span className="msg-title">{p.title}</span>
-        <div className="seg">
+        <div className="seg msg-mode-tabs">
           {(isResponse ? ["pretty", "pretty-body", "raw", "hex", "render"] : ["pretty", "pretty-body", "raw", "hex"]).map((m) => (
             <button key={m} className={view === m ? "on" : ""} onClick={() => setMode(m as Mode)}>
               {m === "raw" ? "Raw" : m === "pretty" ? "Pretty" : m === "pretty-body" ? "Pretty body" : m === "hex" ? "Hex" : "Render"}
             </button>
           ))}
         </div>
-        {isPrettyBody && (
+        {isPrettyBody && !editable && foldableCount > 0 && (
           <div className="seg" aria-label="Pretty body quick actions">
             <button
               type="button"
-              disabled={!shown}
-              onClick={() => copyText(shown, p.onToast, "Body copied")}
-              title="Copy formatted body to clipboard"
+              onClick={toggleFoldAll}
+              title={allFolded ? "Expand all folded blocks" : "Collapse all foldable blocks"}
             >
-              Copy body
+              {allFolded ? "Unfold all" : "Fold all"}
             </button>
-            {!editable && foldableCount > 0 && (
-              <button
-                type="button"
-                onClick={toggleFoldAll}
-                title={allFolded ? "Expand all folded blocks" : "Collapse all foldable blocks"}
-              >
-                {allFolded ? "Unfold all" : "Fold all"}
-              </button>
-            )}
           </div>
         )}
 
@@ -1597,7 +1589,7 @@ export function HttpView(p: {
                   }
                 }}
                 spellCheck={false}
-                value={isPrettyBody ? parts.body : text}
+                value={isPrettyBody ? parts.body : displayText}
                 placeholder={isPrettyBody && text.trim() && !parts.body ? "Empty body — type here to add a body (headers stay intact)" : p.placeholder}
                 onChange={(e) => commitEditorValue(e.target.value)}
                 onScroll={(e) => {

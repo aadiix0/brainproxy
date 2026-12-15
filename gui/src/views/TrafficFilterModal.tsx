@@ -7,9 +7,6 @@ import {
   DEFAULT_TRAFFIC_HISTORY_SCRIPT,
   hideAllTrafficSettings,
   showAllTrafficSettings,
-  TRAFFIC_FILTER_COLORS,
-  TRAFFIC_METHODS,
-  TRAFFIC_SOURCES,
   type SavedTrafficScript,
   type TrafficHistoryFilter,
   type TrafficHistoryFilterSettings,
@@ -115,17 +112,6 @@ export function TrafficFilterModal({
     }));
   };
 
-  const toggleInList = (key: "sources" | "methods" | "colors", val: string) => {
-    setDraft((prev) => {
-      const cur = prev.settings[key];
-      const next = cur.includes(val) ? cur.filter((x) => x !== val) : [...cur, val];
-      return {
-        ...prev,
-        settings: { ...prev.settings, [key]: next },
-      };
-    });
-  };
-
   const handleConvertToScript = () => {
     const generated = convertTrafficSettingsToBambdaScript(draft.settings);
     setDraft((prev) => ({
@@ -182,12 +168,12 @@ export function TrafficFilterModal({
 
   return (
     <div
-      className="modal-bg"
+      className="modal-backdrop"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal smf-modal thf-modal" role="dialog" aria-modal="true" aria-labelledby="thf-modal-title">
+      <div className="modal-box smf-modal thf-modal" role="dialog" aria-modal="true" aria-labelledby="thf-modal-title">
         <div className="smf-head">
           <div className="smf-head-left">
             <h3 id="thf-modal-title" className="smf-title">
@@ -547,67 +533,6 @@ export function TrafficFilterModal({
                   </span>
                 </section>
               </div>
-
-              <section className="smf-group thf-extras-group">
-                <div className="thf-extras-row">
-                  <div className="thf-extra-cluster">
-                    <span className="thf-extra-label">Source</span>
-                    <div className="thf-chip-group">
-                      {TRAFFIC_SOURCES.map((src) => {
-                        const on = s.sources.includes(src);
-                        return (
-                          <button
-                            key={src}
-                            type="button"
-                            className={`thf-chip${on ? " on" : ""}`}
-                            onClick={() => toggleInList("sources", src)}
-                          >
-                            {src}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                  <div className="thf-extra-cluster">
-                    <span className="thf-extra-label">Method</span>
-                    <div className="thf-chip-group">
-                      {TRAFFIC_METHODS.map((m) => {
-                        const on = s.methods.includes(m);
-                        return (
-                          <button
-                            key={m}
-                            type="button"
-                            className={`thf-chip${on ? " on" : ""}`}
-                            onClick={() => toggleInList("methods", m)}
-                          >
-                            {m}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                  <div className="thf-extra-cluster">
-                    <span className="thf-extra-label">Color / PwnFox</span>
-                    <div className="thf-chip-group">
-                      {TRAFFIC_FILTER_COLORS.map((c) => {
-                        const on = s.colors.includes(c.id);
-                        return (
-                          <button
-                            key={c.id}
-                            type="button"
-                            className={`thf-color-chip${on ? " on" : ""}`}
-                            onClick={() => toggleInList("colors", c.id)}
-                            title={c.label}
-                          >
-                            <span className="thf-color-dot" style={{ background: c.hex }} />
-                            <span>{c.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-              </section>
             </div>
           ) : (
             <div className="smf-script-pane">

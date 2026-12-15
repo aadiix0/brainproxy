@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   buildTargetUrl,
+  canonicalizeHeaderName,
   convertBodyFormat,
   decodeCodec,
   describeHeader,
@@ -26,6 +27,7 @@ import {
   requestFromUrl,
   setRequestAttributes,
   stripConnectionHeader,
+  titleCaseHttpHeaders,
   toFetchSnippet,
   toHttpieSnippet,
   toPythonRequestsSnippet,
@@ -233,5 +235,36 @@ describe("httpMessage", () => {
     );
     assert.ok(prettyJsMsg.includes("/a\\/b/gi"));
     assert.ok(prettyJsMsg.includes("`hi ${n+1}`"));
+  });
+
+  it("titleCaseHttpHeaders capitalizes HTTP/2 header names like Burp while preserving exact length and body", () => {
+    assert.equal(canonicalizeHeaderName("host"), "Host");
+    assert.equal(canonicalizeHeaderName("authorization"), "Authorization");
+    assert.equal(canonicalizeHeaderName("sec-fetch-mode"), "Sec-Fetch-Mode");
+    assert.equal(canonicalizeHeaderName("etag"), "ETag");
+    assert.equal(canonicalizeHeaderName("x-pwnfox-color"), "X-PwnFox-Color");
+    assert.equal(canonicalizeHeaderName("X-CustomHeader"), "X-CustomHeader");
+
+    const raw = [
+      "GET /api/v1/me HTTP/2",
+      "host: api.example.com",
+      "authorization: Bearer lower-case-value",
+      "content-type: application/json",
+      "sec-ch-ua: \"Chromium\"",
+      ":authority: api.example.com",
+      "",
+      '{"content-type":"untouched"}',
+    ].join("\r\n");
+
+    const out = titleCaseHttpHeaders(raw);
+    assert.equal(out.length, raw.length);
+    assert.ok(out.startsWith("GET /api/v1/me HTTP/2\r\n"));
+    assert.ok(out.includes("Host: api.example.com\r\n"));
+    assert.ok(out.includes("Authorization: Bearer lower-case-value\r\n"));
+    assert.ok(out.includes("Content-Type: application/json\r\n"));
+    assert.ok(out.includes("Sec-Ch-Ua: \"Chromium\"\r\n"));
+    assert.ok(out.includes(":authority: api.example.com\r\n"));
+    assert.ok(out.endsWith('{"content-type":"untouched"}'));
+    assert.equal(titleCaseHttpHeaders(out), out);
   });
 });

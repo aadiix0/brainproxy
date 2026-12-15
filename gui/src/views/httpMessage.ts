@@ -1615,3 +1615,73 @@ export function findSearchMatches(text: string, query: string, opts: { caseSensi
   return { ranges, error: null };
 }
 
+const CANONICAL_HTTP_HEADERS: Record<string, string> = {
+  "etag": "ETag",
+  "te": "TE",
+  "dnt": "DNT",
+  "www-authenticate": "WWW-Authenticate",
+  "content-md5": "Content-MD5",
+  "x-xss-protection": "X-XSS-Protection",
+  "x-csrf-token": "X-CSRF-Token",
+  "x-xsrf-token": "X-XSRF-Token",
+  "x-pwnfox-color": "X-PwnFox-Color",
+  "x-pwnfoxy-color": "X-PwnFoxy-Color",
+  "x-api-key": "X-API-Key",
+  "sec-websocket-key": "Sec-WebSocket-Key",
+  "sec-websocket-version": "Sec-WebSocket-Version",
+  "sec-websocket-accept": "Sec-WebSocket-Accept",
+  "sec-websocket-extensions": "Sec-WebSocket-Extensions",
+  "sec-websocket-protocol": "Sec-WebSocket-Protocol",
+};
+
+const HTTP_HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * Title-cases an HTTP header name like Burp Suite (e.g. `content-type` -> `Content-Type`,
+ * `authorization` -> `Authorization`) while strictly preserving string length so editor
+ * cursors, selection offsets, and search ranges stay aligned character-for-character.
+ */
+export function canonicalizeHeaderName(name: string): string {
+  if (!name || !HTTP_HEADER_TOKEN_RE.test(name)) return name;
+  const known = CANONICAL_HTTP_HEADERS[name.toLowerCase()];
+  if (known && known.length === name.length) return known;
+  return name
+    .split("-")
+    .map((seg) => {
+      if (!seg) return seg;
+      const c = seg.charCodeAt(0);
+      if (c >= 97 && c <= 122) {
+        return String.fromCharCode(c - 32) + seg.slice(1);
+      }
+      return seg;
+    })
+    .join("-");
+}
+
+/**
+ * Title-cases HTTP header field names in the header section (lines 1..N before the first blank
+ * line) without touching the start line, header values, body, or overall character length.
+ */
+export function titleCaseHttpHeaders(raw: string): string {
+  if (!raw) return raw;
+  const { head, sep, body } = splitRaw(raw);
+  if (!head) return raw;
+  const eol = head.includes("\r\n") ? "\r\n" : "\n";
+  const lines = head.split(eol);
+  if (lines.length <= 1) return raw;
+  let changed = false;
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    const c = line.indexOf(":");
+    if (c <= 0) continue;
+    const origName = line.slice(0, c);
+    const nextName = canonicalizeHeaderName(origName);
+    if (nextName !== origName && nextName.length === origName.length) {
+      lines[i] = nextName + line.slice(c);
+      changed = true;
+    }
+  }
+  return changed ? lines.join(eol) + sep + body : raw;
+}
+
+

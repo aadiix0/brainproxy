@@ -280,28 +280,46 @@ describe("siteMapHelpers", () => {
 
     const prefs = normalizeSiteMapPrefs({
       viewMode: "issues" as unknown as "split",
+      singleTab: "issues",
+      treeCollapsed: true,
       drawerWidth: 999,
       showTreeBadges: true,
       onlyIssueNodes: true,
     });
     assert.equal(prefs.viewMode, "split");
+    assert.equal(prefs.singleTab, "issues");
+    assert.equal(prefs.treeCollapsed, true);
     assert.equal(prefs.drawerWidth, 640);
     assert.equal(prefs.showTreeBadges, true);
     assert.equal(prefs.onlyIssueNodes, true);
 
     const defaults = normalizeSiteMapPrefs(undefined);
     assert.equal(defaults.viewMode, "contents");
+    assert.equal(defaults.singleTab, "contents");
+    assert.equal(defaults.treeCollapsed, false);
     assert.equal(defaults.showTreeBadges, false);
     assert.equal(defaults.onlyIssueNodes, false);
   });
 
-  it("classifies Site map leaf nodes into JS, API, Auth, Asset, and Page resource types", () => {
+  it("classifies Site map leaf nodes into JS, CSS, server scripts, images, data docs, API, Auth, Asset, and Page types", () => {
     assert.equal(classifyLeafResource("/static/app.bundle.js", "app.bundle.js"), "js");
     assert.equal(classifyLeafResource("/assets/chunk.mjs?v=2", "chunk.mjs?v=2"), "js");
     assert.equal(classifyLeafResource("/static/app.js.map", "app.js.map"), "js");
 
-    assert.equal(classifyLeafResource("/assets/logo.svg", "logo.svg"), "asset");
-    assert.equal(classifyLeafResource("/css/theme.css", "theme.css"), "asset");
+    assert.equal(classifyLeafResource("/css/theme.css", "theme.css"), "css");
+    assert.equal(classifyLeafResource("/admin/index.php", "index.php"), "php");
+    assert.equal(classifyLeafResource("/portal/login.jsp", "login.jsp"), "jsp");
+    assert.equal(classifyLeafResource("/legacy/default.asp", "default.asp"), "asp");
+    assert.equal(classifyLeafResource("/app/Account.aspx", "Account.aspx"), "aspx");
+    assert.equal(classifyLeafResource("/index.html", "index.html", ["GET"]), "html");
+    assert.equal(classifyLeafResource("/config.json", "config.json"), "json");
+    assert.equal(classifyLeafResource("/sitemap.xml", "sitemap.xml"), "xml");
+    assert.equal(classifyLeafResource("/img/banner.png", "banner.png"), "png");
+    assert.equal(classifyLeafResource("/img/photo.jpg", "photo.jpg"), "jpg");
+    assert.equal(classifyLeafResource("/img/avatar.jpeg", "avatar.jpeg"), "jpg");
+    assert.equal(classifyLeafResource("/img/spinner.gif", "spinner.gif"), "gif");
+    assert.equal(classifyLeafResource("/assets/logo.svg", "logo.svg"), "svg");
+    assert.equal(classifyLeafResource("/docs/report.pdf", "report.pdf"), "pdf");
     assert.equal(classifyLeafResource("/fonts/geist.woff2", "geist.woff2"), "asset");
 
     assert.equal(classifyLeafResource("/oauth/token", "token"), "auth");
@@ -310,11 +328,9 @@ describe("siteMapHelpers", () => {
 
     assert.equal(classifyLeafResource("/api/v2/orders", "orders"), "api");
     assert.equal(classifyLeafResource("/graphql", "graphql"), "api");
-    assert.equal(classifyLeafResource("/config.json", "config.json"), "api");
     assert.equal(classifyLeafResource("/items/submit", "submit", ["POST"]), "api");
 
     assert.equal(classifyLeafResource("/dashboard", "dashboard", ["GET"]), "page");
-    assert.equal(classifyLeafResource("/index.html", "index.html", ["GET"]), "page");
   });
 
   it("filters Site map trees while preserving matching ancestor chains and collects branch keys", () => {

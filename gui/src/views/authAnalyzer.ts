@@ -2,6 +2,7 @@
 // filtering, bypass classification, and export helpers for Auth Analyzer.
 
 import type { HistoryItem } from "../api.ts";
+import { pwnfoxColor, pwnfoxColorFromTags } from "./pwnfox.ts";
 
 export type AnalyzerState = "stopped" | "running-all" | "running-manual" | "paused";
 export type BypassStatus = "SAME" | "SIMILAR" | "DIFFERENT" | "NA";
@@ -545,8 +546,7 @@ export function parseCsvLiterals(raw: string): string[] {
     .filter(Boolean);
 }
 
-export function urlMatchesEngagementScope(urlStr: string, scopeEntries: string[]): boolean {
-  if (!scopeEntries || scopeEntries.length === 0) return true;
+function urlMatchesScopeList(urlStr: string, entries: string[]): boolean {
   let host = "";
   let origin = "";
   try {
@@ -554,9 +554,9 @@ export function urlMatchesEngagementScope(urlStr: string, scopeEntries: string[]
     host = u.hostname.toLowerCase();
     origin = u.origin.toLowerCase();
   } catch {
-    return true;
+    return false;
   }
-  return scopeEntries.some((entry) => {
+  return entries.some((entry) => {
     const trimmed = entry.trim().toLowerCase();
     if (!trimmed) return false;
     if (trimmed === "*" || trimmed === "all") return true;
@@ -573,13 +573,31 @@ export function urlMatchesEngagementScope(urlStr: string, scopeEntries: string[]
   });
 }
 
+export function urlMatchesEngagementScope(
+  urlStr: string,
+  scopeEntries: string[],
+  excludeEntries: string[] = [],
+): boolean {
+  if (excludeEntries && excludeEntries.length > 0 && urlMatchesScopeList(urlStr, excludeEntries)) {
+    return false;
+  }
+  if (!scopeEntries || scopeEntries.length === 0) return true;
+  try {
+    new URL(urlStr);
+  } catch {
+    return true;
+  }
+  return urlMatchesScopeList(urlStr, scopeEntries);
+}
+
 export function evaluateGlobalFilters(
   candidate: TrafficCandidate,
   filters: GlobalFilters,
   scopeEntries: string[],
+  excludeEntries: string[] = [],
 ): keyof FilterCounts | null {
-  if (filters.onlyInScope && scopeEntries.length > 0) {
-    if (!urlMatchesEngagementScope(candidate.url, scopeEntries)) {
+  if (filters.onlyInScope && (scopeEntries.length > 0 || excludeEntries.length > 0)) {
+    if (!urlMatchesEngagementScope(candidate.url, scopeEntries, excludeEntries)) {
       return "onlyInScope";
     }
   }
@@ -667,16 +685,52 @@ export function joinRawHttp(eol: string, requestLine: string, headers: string[],
   return `${headLines}${eol}${eol}${body}`;
 }
 
+function normalizeHeaderKeyValue(line: string): [string, string] | null {
+  const colon = line.indexOf(":");
+  if (colon <= 0) return null;
+  return [line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim()];
+}
+
 export function hasSameHeaderAsSession(rawRequest: string, session: AuthSession): boolean {
   const { headers } = splitRawHttp(rawRequest);
-  const needed = session.headersToReplace
+  const resolvedLines = session.headersToReplace
     .replace(/\r/g, "")
     .split("\n")
     .map((l) => l.trim())
-    .filter(Boolean);
-  if (needed.length === 0) return false;
-  const headerSet = new Set(headers.map((h) => h.trim()));
-  return needed.every((h) => headerSet.has(h));
+    .filter(Boolean)
+    .map((rawLine) => {
+      let line = rawLine;
+      for (const token of session.tokens) {
+        const marker = `${INSERTION_POINT}${token.name}${INSERTION_POINT}`;
+        const altMarker = `__${token.name}__`;
+        if (line.includes(marker) || line.includes(altMarker)) {
+          const val = getEffectiveTokenValue(token, undefined, { forHeader: true });
+          if (val !== null) line = line.split(marker).join(val).split(altMarker).join(val);
+        }
+      }
+      for (const sync of session.autoSyncList) {
+        const name = normalizeHeaderNameInput(sync.targetTokenName);
+        if (!name || !sync.currentValue?.trim()) continue;
+        const marker = `${INSERTION_POINT}${name}${INSERTION_POINT}`;
+        const altMarker = `__${name}__`;
+        if (line.includes(marker) || line.includes(altMarker)) {
+          line = line.split(marker).join(sync.currentValue.trim()).split(altMarker).join(sync.currentValue.trim());
+        }
+      }
+      return line;
+    });
+  if (resolvedLines.length === 0) return false;
+
+  const reqPairs = new Set<string>();
+  for (const h of headers) {
+    const kv = normalizeHeaderKeyValue(h);
+    if (kv) reqPairs.add(`${kv[0]}:${kv[1]}`);
+    else reqPairs.add(h.trim().toLowerCase());
+  }
+  return resolvedLines.every((h) => {
+    const kv = normalizeHeaderKeyValue(h);
+    return kv ? reqPairs.has(`${kv[0]}:${kv[1]}`) : reqPairs.has(h.trim().toLowerCase());
+  });
 }
 
 export function isHostMatch(requestHost: string, targetHostConfig: string): boolean {
@@ -722,12 +776,101 @@ export function isValueFilterMatch(sourceValue: string, valueFilterConfig: strin
   }
 }
 
+const PWNFOX_TRIGGER_HEADERS = new Set([
+  "x-pwnfox-color",
+  "x-pwnfoxy-color",
+  "x-pwnfox-container",
+]);
+
+export function normalizeHeaderNameInput(raw: string): string {
+  return raw.trim().replace(/:+$/, "").trim();
+}
+
+export function isPwnFoxTriggerHeader(headerName: string): boolean {
+  return PWNFOX_TRIGGER_HEADERS.has(normalizeHeaderNameInput(headerName).toLowerCase());
+}
+
+function pwnfoxColorsMatch(a: string, b: string): boolean {
+  const aLow = a.trim().toLowerCase();
+  const bLow = b.trim().toLowerCase();
+  if (!aLow || !bLow) return false;
+  if (aLow === bLow) return true;
+  const aNorm = pwnfoxColor(aLow);
+  const bNorm = pwnfoxColor(bLow);
+  if (aNorm && bNorm) {
+    if (aNorm === bNorm) return true;
+    if ((aNorm === "cyan" && bNorm === "turquoise") || (aNorm === "turquoise" && bNorm === "cyan")) return true;
+    if ((aNorm === "gray" && bNorm === "grey") || (aNorm === "grey" && bNorm === "gray")) return true;
+  }
+  return false;
+}
+
+export interface LiveSyncUpdate {
+  sessionId: string;
+  sessionName: string;
+  ruleId: string;
+  targetToken: string;
+  value: string;
+  syncedAt: string;
+}
+
+/** Fast pre-filter before fetching full request bodies from history during Live Proxy Sync polling. */
+export function canCandidateMatchAnySyncRule(
+  item: { source?: string; url: string; tags?: string[] },
+  sessions: AuthSession[],
+): boolean {
+  if (item.source && item.source.toLowerCase() !== "proxy") return false;
+  let host = "";
+  try {
+    host = new URL(item.url).hostname;
+  } catch {
+    host = "";
+  }
+  const tagColor = pwnfoxColorFromTags(item.tags);
+  for (const session of sessions) {
+    for (const rule of session.autoSyncList ?? []) {
+      const srcName = normalizeHeaderNameInput(rule.sourceHeaderName);
+      const targetName = normalizeHeaderNameInput(rule.targetTokenName);
+      if (!srcName || !targetName) continue;
+      if (!isHostMatch(host, rule.targetHost)) continue;
+      const trigName = normalizeHeaderNameInput(rule.triggerHeaderName);
+      const trigVal = rule.triggerHeaderValue.trim();
+      if (trigName && isPwnFoxTriggerHeader(trigName) && tagColor && trigVal && !pwnfoxColorsMatch(tagColor, trigVal)) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Applies Live Proxy Sync updates onto current sessions via functional state update without clobbering concurrent edits. */
+export function applyLiveSyncUpdates(sessions: AuthSession[], updates: LiveSyncUpdate[]): AuthSession[] {
+  if (updates.length === 0) return sessions;
+  const byKey = new Map<string, LiveSyncUpdate>();
+  for (const u of updates) byKey.set(`${u.sessionId}:${u.ruleId}`, u);
+  let anyChanged = false;
+  const next = sessions.map((s) => {
+    let sessChanged = false;
+    const nextList = s.autoSyncList.map((r) => {
+      const upd = byKey.get(`${s.id}:${r.id}`);
+      if (!upd || upd.value === r.currentValue) return r;
+      sessChanged = true;
+      anyChanged = true;
+      return { ...r, currentValue: upd.value, lastSyncedAt: upd.syncedAt };
+    });
+    return sessChanged ? { ...s, autoSyncList: nextList } : s;
+  });
+  return anyChanged ? next : sessions;
+}
+
 export function extractLiveProxySyncFromRequest(
   rawRequest: string,
   requestUrl: string,
   sessions: AuthSession[],
   nowStr = new Date().toLocaleTimeString(),
-): { sessions: AuthSession[]; updates: { sessionName: string; targetToken: string; value: string }[] } {
+  tags?: string[],
+): { sessions: AuthSession[]; updates: LiveSyncUpdate[]; matchedRules: Array<{ sessionId: string; ruleId: string }> } {
   const { headers } = splitRawHttp(rawRequest);
   let host = "";
   try {
@@ -736,35 +879,55 @@ export function extractLiveProxySyncFromRequest(
     const hostLine = headers.find((h) => h.toLowerCase().startsWith("host:"));
     if (hostLine) host = hostLine.slice(5).trim().split(":")[0].trim();
   }
+  const tagPwnfoxColor = pwnfoxColorFromTags(tags);
 
-  const updates: { sessionName: string; targetToken: string; value: string }[] = [];
+  const updates: LiveSyncUpdate[] = [];
+  const matchedRules: Array<{ sessionId: string; ruleId: string }> = [];
   const nextSessions = sessions.map((session) => {
     if (!session.autoSyncList || session.autoSyncList.length === 0) return session;
     let changed = false;
     const nextSyncList = session.autoSyncList.map((rule) => {
-      if (!rule.triggerHeaderName.trim() || !rule.sourceHeaderName.trim() || !rule.targetTokenName.trim()) {
-        return rule;
-      }
+      const srcName = normalizeHeaderNameInput(rule.sourceHeaderName);
+      const targetName = normalizeHeaderNameInput(rule.targetTokenName);
+      if (!srcName || !targetName) return rule;
       if (!isHostMatch(host, rule.targetHost)) return rule;
 
-      const trigPrefix = `${rule.triggerHeaderName.trim().toLowerCase()}:`;
-      const triggerMatched = headers.some((h) => {
-        if (!h.toLowerCase().startsWith(trigPrefix)) return false;
-        const val = h.slice(h.indexOf(":") + 1).trim();
-        if (!rule.triggerHeaderValue.trim()) return true;
-        return val.toLowerCase() === rule.triggerHeaderValue.trim().toLowerCase();
-      });
+      const trigName = normalizeHeaderNameInput(rule.triggerHeaderName);
+      const trigVal = rule.triggerHeaderValue.trim();
+
+      let triggerMatched = false;
+      if (!trigName) {
+        // Optional blank trigger header: match any request on targetHost
+        triggerMatched = true;
+      } else {
+        const trigPrefix = `${trigName.toLowerCase()}:`;
+        const isPwnFox = isPwnFoxTriggerHeader(trigName);
+        triggerMatched = headers.some((h) => {
+          if (!h.toLowerCase().startsWith(trigPrefix)) return false;
+          const val = h.slice(h.indexOf(":") + 1).trim();
+          if (!trigVal) return true;
+          return isPwnFox ? pwnfoxColorsMatch(val, trigVal) : val.toLowerCase() === trigVal.toLowerCase();
+        });
+        // Proxy strips X-PwnFox-Color by default and stores `pwnfox:<color>` in history tags
+        if (!triggerMatched && isPwnFox && tagPwnfoxColor) {
+          triggerMatched = !trigVal || pwnfoxColorsMatch(tagPwnfoxColor, trigVal);
+        }
+      }
       if (!triggerMatched) return rule;
 
-      const srcPrefix = `${rule.sourceHeaderName.trim().toLowerCase()}:`;
-      const srcHeader = headers.find((h) => h.toLowerCase().startsWith(srcPrefix));
-      if (!srcHeader) return rule;
-      const sourceValue = srcHeader.slice(srcHeader.indexOf(":") + 1).trim();
+      const srcLower = srcName.toLowerCase();
+      const srcPrefix = `${srcLower}:`;
+      const matchingSrcHeaders = headers.filter((h) => h.toLowerCase().startsWith(srcPrefix));
+      if (matchingSrcHeaders.length === 0) return rule;
+      const sourceValue =
+        srcLower === "cookie"
+          ? matchingSrcHeaders.map((h) => h.slice(h.indexOf(":") + 1).trim()).filter(Boolean).join("; ")
+          : matchingSrcHeaders[0].slice(matchingSrcHeaders[0].indexOf(":") + 1).trim();
+      if (!sourceValue) return rule;
       if (!isValueFilterMatch(sourceValue, rule.valueFilter)) return rule;
 
       let extractedValue: string | null = null;
-      const srcHeaderLower = rule.sourceHeaderName.trim().toLowerCase();
-      const targetTokenLower = rule.targetTokenName.trim().toLowerCase();
+      const targetTokenLower = targetName.toLowerCase();
       if (rule.extractionRegex.trim()) {
         try {
           const m = new RegExp(rule.extractionRegex).exec(sourceValue);
@@ -774,7 +937,7 @@ export function extractLiveProxySyncFromRequest(
         } catch {
           /* ignore invalid regex */
         }
-      } else if (srcHeaderLower === "cookie" && targetTokenLower !== "cookie") {
+      } else if (srcLower === "cookie" && targetTokenLower !== "cookie") {
         // Smart Cookie Parser: extract a single named cookie (e.g. ring-session, ssid, org, xsrf_token)
         const cookies = sourceValue.split(";");
         for (const c of cookies) {
@@ -793,10 +956,20 @@ export function extractLiveProxySyncFromRequest(
         extractedValue = sourceValue;
       }
 
-      if (extractedValue !== null && extractedValue !== rule.currentValue) {
-        changed = true;
-        updates.push({ sessionName: session.name, targetToken: rule.targetTokenName, value: extractedValue });
-        return { ...rule, currentValue: extractedValue, lastSyncedAt: nowStr };
+      if (extractedValue !== null) {
+        matchedRules.push({ sessionId: session.id, ruleId: rule.id });
+        if (extractedValue !== rule.currentValue) {
+          changed = true;
+          updates.push({
+            sessionId: session.id,
+            sessionName: session.name,
+            ruleId: rule.id,
+            targetToken: targetName,
+            value: extractedValue,
+            syncedAt: nowStr,
+          });
+          return { ...rule, currentValue: extractedValue, lastSyncedAt: nowStr };
+        }
       }
       return rule;
     });
@@ -804,10 +977,14 @@ export function extractLiveProxySyncFromRequest(
     return changed ? { ...session, autoSyncList: nextSyncList } : session;
   });
 
-  return { sessions: nextSessions, updates };
+  return { sessions: nextSessions, updates, matchedRules };
 }
 
-function getEffectiveTokenValue(token: TokenConfig, overrideValue?: string): string | null {
+function getEffectiveTokenValue(
+  token: TokenConfig,
+  overrideValue?: string,
+  options?: { forHeader?: boolean },
+): string | null {
   const rawVal = overrideValue !== undefined ? overrideValue : token.mode === "staticValue" ? token.staticValue : token.currentValue;
   if (rawVal == null) return null;
   let val = rawVal;
@@ -818,9 +995,8 @@ function getEffectiveTokenValue(token: TokenConfig, overrideValue?: string): str
       /* keep raw */
     }
   }
-  if (token.urlEncoded && token.mode !== "staticValue") {
+  if (token.urlEncoded && !options?.forHeader) {
     try {
-      // Avoid double-encoding if it already matches simple encoding expectations only on dynamic extracted values
       val = encodeURIComponent(val);
     } catch {
       /* keep raw */
@@ -987,24 +1163,41 @@ export function modifyRequestForSession(
   } catch {
     /* ignore */
   }
-  const syncTokens: TokenConfig[] = [];
+  const syncTokens: Array<{ token: TokenConfig; autoInjectHeader: boolean; autoInjectCookie: boolean }> = [];
   for (const sync of session.autoSyncList) {
-    if (!sync.currentValue?.trim() || !sync.targetTokenName.trim()) continue;
+    const targetName = normalizeHeaderNameInput(sync.targetTokenName);
+    const srcName = normalizeHeaderNameInput(sync.sourceHeaderName);
+    if (!sync.currentValue?.trim() || !targetName) continue;
     if (!isHostMatch(reqHost, sync.targetHost)) continue;
+    const isCookieSubKey = srcName.toLowerCase() === "cookie" && targetName.toLowerCase() !== "cookie";
+    const referencedInHeaders =
+      session.headersToReplace.includes(`${INSERTION_POINT}${targetName}${INSERTION_POINT}`) ||
+      session.headersToReplace.includes(`__${targetName}__`);
     syncTokens.push({
-      ...createEmptyToken(sync.targetTokenName.trim()),
-      mode: "staticValue",
-      staticValue: sync.currentValue.trim(),
-      currentValue: sync.currentValue.trim(),
-      urlEncoded: false,
+      token: {
+        ...createEmptyToken(targetName),
+        mode: "staticValue",
+        staticValue: sync.currentValue.trim(),
+        currentValue: sync.currentValue.trim(),
+        urlEncoded: false,
+        caseSensitiveTokenName: false,
+        addIfNotExists: false,
+      },
+      autoInjectHeader: !isCookieSubKey && !referencedInHeaders,
+      autoInjectCookie: isCookieSubKey && !referencedInHeaders,
     });
   }
 
-  const allTokens = [...session.tokens, ...syncTokens];
+  const allTokenEntries: Array<{ token: TokenConfig; autoInjectHeader: boolean; autoInjectCookie: boolean }> = [
+    ...session.tokens.map((token) => ({ token, autoInjectHeader: false, autoInjectCookie: false })),
+    ...syncTokens,
+  ];
+  const allTokens = allTokenEntries.map((e) => e.token);
 
   // 2. Apply Token / Parameter modifications across PATH, URL, COOKIE, BODY, JSON, and HEADERS
-  for (const token of allTokens) {
+  for (const { token, autoInjectHeader, autoInjectCookie } of allTokenEntries) {
     const val = getEffectiveTokenValue(token, promptOverrides[token.id]);
+    const headerVal = getEffectiveTokenValue(token, promptOverrides[token.id], { forHeader: true });
     if (!token.remove && val === null) continue;
     let foundAnywhere = false;
 
@@ -1036,6 +1229,7 @@ export function modifyRequestForSession(
     }
 
     if (token.tokenLocationSet.includes("COOKIE")) {
+      let cookieFound = false;
       headers = headers.map((h) => {
         if (!h.toLowerCase().startsWith("cookie:")) return h;
         const rawCookies = h.slice(7).trim();
@@ -1048,6 +1242,7 @@ export function modifyRequestForSession(
             const cName = p.slice(0, eq).trim();
             if (tokenNameMatches(cName, token)) {
               cookieMatched = true;
+              cookieFound = true;
               foundAnywhere = true;
               if (!token.remove && val !== null) nextParts.push(`${cName}=${val}`);
               continue;
@@ -1057,6 +1252,25 @@ export function modifyRequestForSession(
         }
         return cookieMatched ? `Cookie: ${nextParts.join("; ")}` : h;
       }).filter((h) => h.toLowerCase() !== "cookie:");
+
+      const shouldAddCookie =
+        !cookieFound &&
+        !token.remove &&
+        val !== null &&
+        (autoInjectCookie ||
+          (token.addIfNotExists &&
+            token.tokenLocationSet.length === 1 &&
+            token.tokenLocationSet[0] === "COOKIE"));
+      if (shouldAddCookie) {
+        const cookieIdx = headers.findIndex((h) => h.toLowerCase().startsWith("cookie:"));
+        if (cookieIdx >= 0) {
+          const existing = headers[cookieIdx].slice(7).trim().replace(/;+$/, "");
+          headers[cookieIdx] = existing ? `Cookie: ${existing}; ${token.name}=${val}` : `Cookie: ${token.name}=${val}`;
+        } else {
+          headers.push(`Cookie: ${token.name}=${val}`);
+        }
+        foundAnywhere = true;
+      }
     }
 
     if (token.tokenLocationSet.includes("JSON") && body.trimStart().startsWith("{")) {
@@ -1075,17 +1289,25 @@ export function modifyRequestForSession(
       }
     }
 
-    // Automatically replace/remove header matching token name
-    const hdrPrefix = `${token.name.toLowerCase()}:`;
+    // Automatically replace/remove header matching token name, and auto-inject missing Live Proxy Sync headers
+    const hdrName = normalizeHeaderNameInput(token.name);
+    const hdrPrefix = `${hdrName.toLowerCase()}:`;
     const nextHeaders: string[] = [];
+    let headerMatched = false;
     for (const h of headers) {
-      if (h.toLowerCase().startsWith(hdrPrefix)) {
-        if (!token.remove && val !== null) {
-          nextHeaders.push(`${token.name}: ${val}`);
+      if (hdrName && h.toLowerCase().startsWith(hdrPrefix)) {
+        if (!headerMatched) {
+          headerMatched = true;
+          if (!token.remove && headerVal !== null) {
+            nextHeaders.push(`${hdrName}: ${headerVal}`);
+          }
         }
       } else {
         nextHeaders.push(h);
       }
+    }
+    if (!headerMatched && autoInjectHeader && hdrName && !token.remove && headerVal !== null) {
+      nextHeaders.push(`${hdrName}: ${headerVal}`);
     }
     headers = nextHeaders;
   }
@@ -1115,7 +1337,7 @@ export function modifyRequestForSession(
         const marker = `${INSERTION_POINT}${token.name}${INSERTION_POINT}`;
         const altMarker = `__${token.name}__`;
         if (rl.includes(marker) || rl.includes(altMarker)) {
-          const val = getEffectiveTokenValue(token, promptOverrides[token.id]);
+          const val = getEffectiveTokenValue(token, promptOverrides[token.id], { forHeader: true });
           if (val !== null) {
             rl = rl.split(marker).join(val).split(altMarker).join(val);
           }
@@ -1145,6 +1367,19 @@ export function extractTokenValueFromResponse(
   body: string,
   token: TokenConfig,
 ): string | null {
+  const extractKeyMatches = (candidate: string): boolean => {
+    const targets = [token.extractName, token.name].filter(Boolean);
+    if (token.aliases.trim()) {
+      for (const a of token.aliases.split(",")) {
+        const t = a.trim();
+        if (t) targets.push(t);
+      }
+    }
+    return targets.some((t) =>
+      token.caseSensitiveTokenName ? candidate === t : candidate.toLowerCase() === t.toLowerCase(),
+    );
+  };
+
   if (token.mode === "autoExtract") {
     if (token.autoExtractLocationSet.includes("COOKIE")) {
       for (const h of rawHeaders) {
@@ -1154,19 +1389,20 @@ export function extractTokenValueFromResponse(
         if (eq > 0) {
           const name = pair.slice(0, eq).trim();
           const val = pair.slice(eq + 1).trim();
-          if (name === token.extractName || name === token.name) return val;
+          if (extractKeyMatches(name)) return val;
         }
       }
     }
     if (token.autoExtractLocationSet.includes("HTML") && body) {
       const escaped = escapeRegExp(token.extractName || token.name);
+      const flags = token.caseSensitiveTokenName ? "" : "i";
       const inputAttrRegex1 = new RegExp(
         `<(?:input|meta)\\b[^>]*\\bname=["']${escaped}["'][^>]*\\b(?:value|content)=["']([^"']*)["']`,
-        "i",
+        flags || "i",
       );
       const inputAttrRegex2 = new RegExp(
         `<(?:input|meta)\\b[^>]*\\b(?:value|content)=["']([^"']*)["'][^>]*\\bname=["']${escaped}["']`,
-        "i",
+        flags || "i",
       );
       const m = inputAttrRegex1.exec(body) || inputAttrRegex2.exec(body);
       if (m && m[1] !== "") return m[1];
@@ -1187,7 +1423,7 @@ export function extractTokenValueFromResponse(
               if (v !== null && typeof v === "object") {
                 const found = search(v);
                 if (found !== null) return found;
-              } else if (k === (token.extractName || token.name) && v != null) {
+              } else if (extractKeyMatches(k) && v != null) {
                 return String(v);
               }
             }

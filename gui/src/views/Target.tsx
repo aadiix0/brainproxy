@@ -10,7 +10,7 @@ import { HttpView, type SelectionInfo } from "../ui/HttpView";
 import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
 import { Menu, useMenu, type MenuEntry, type MenuItem } from "../ui/Menu";
 import { HttpPairSplit, SiteMapSplitToggle } from "../ui/PaneSwitcher";
-import { GlassFolderIcon, LeafResourceIcon, type FolderSeverityTone } from "../ui/SiteMapIcons";
+import { BurpIssueIcon, GlassFolderIcon, LeafResourceIcon, type FolderSeverityTone } from "../ui/SiteMapIcons";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
 import { useActions } from "../ui/useActions.ts";
@@ -310,10 +310,9 @@ function SiteMap({
   const [filterModalOpen, setFilterModalOpen] = useState(false);
   const [modalDraftFilter, setModalDraftFilter] = useState<SiteMapFilter | null>(null);
 
-  const [treeQuery, setTreeQuery] = useState("");
-  const [treeSearchOpen, setTreeSearchOpen] = useState(false);
   const [treeSettingsOpen, setTreeSettingsOpen] = useState(false);
   const treeSettingsBtnRef = useRef<HTMLButtonElement>(null);
+  const pendingFocusHostRef = useRef<string | null>(null);
   const [prefs, setPrefs] = useState<SiteMapPrefs>(loadSiteMapPrefs);
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
@@ -557,26 +556,26 @@ function SiteMap({
     return out;
   }, [filterEval.matched, pollData?.findings, siteMapFilter]);
 
-  const toggleTreeSettingsAndSearch = () => {
-    if (!treeSearchOpen) {
-      setTreeSearchOpen(true);
-      setTreeSettingsOpen(true);
-    } else {
-      setTreeSearchOpen(false);
-      setTreeSettingsOpen(false);
-    }
-  };
+  const treeRef = useRef<Node[]>([]);
   useEffect(() => {
     const onFocus = (ev: Event) => {
       const detail = (ev as CustomEvent<SiteMapFocusDetail>).detail;
-      const host = detail?.host || hostFromUrl(detail?.url);
+      const host = (detail?.host || hostFromUrl(detail?.url) || "").toLowerCase();
       if (!host) return;
-      setTreeSearchOpen(true);
-      setTreeQuery(host);
+      updatePrefs({ treeCollapsed: false });
+      const match = treeRef.current.find((n) => n.host.toLowerCase() === host);
+      if (match) {
+        setNode(match);
+        setSelected(null);
+        setIssueChildHistoryId(null);
+        pendingFocusHostRef.current = null;
+      } else {
+        pendingFocusHostRef.current = host;
+      }
     };
     window.addEventListener(SHOW_SITE_MAP_FOCUS, onFocus);
     return () => window.removeEventListener(SHOW_SITE_MAP_FOCUS, onFocus);
-  }, []);
+  }, [updatePrefs]);
 
   const [toggled, setToggled] = useState(new Set<string>());
   const [node, setNode] = useState<Node | null>(null);
@@ -695,6 +694,19 @@ function SiteMap({
   };
 
   const tree = useMemo(() => buildTree(treeRows), [treeRows]);
+  treeRef.current = tree;
+
+  useEffect(() => {
+    const wanted = pendingFocusHostRef.current;
+    if (!wanted) return;
+    const match = tree.find((n) => n.host.toLowerCase() === wanted);
+    if (match) {
+      setNode(match);
+      setSelected(null);
+      setIssueChildHistoryId(null);
+      pendingFocusHostRef.current = null;
+    }
+  }, [tree]);
 
   // Flush any pending Site map note edit to `.bpdb` (`history note`).
   const flushNote = useCallback((): Promise<void> => {
@@ -797,8 +809,9 @@ function SiteMap({
 
   // Load request/response for the active Issue (or clicked child JS file) when viewing Issues.
   const activeIssueHistoryId = issueChildHistoryId ?? activeIssue?.historyId ?? null;
+  const showingIssues = prefs.viewMode === "split" || prefs.singleTab === "issues";
   useEffect(() => {
-    if (!activeIssueHistoryId || prefs.viewMode === "contents") {
+    if (!activeIssueHistoryId || !showingIssues) {
       setIssueEntry(null);
       return;
     }
@@ -809,7 +822,7 @@ function SiteMap({
     return () => {
       live = false;
     };
-  }, [activeIssueHistoryId, prefs.viewMode]);
+  }, [activeIssueHistoryId, showingIssues]);
 
   useEffect(() => {
     flushNote();
@@ -1029,8 +1042,8 @@ function SiteMap({
   };
 
   const filteredTree = useMemo(
-    () => filterSiteMapTree(tree, { query: treeQuery, onlyIssues: prefs.onlyIssueNodes }),
-    [tree, treeQuery, prefs.onlyIssueNodes],
+    () => filterSiteMapTree(tree, { query: "", onlyIssues: prefs.onlyIssueNodes }),
+    [tree, prefs.onlyIssueNodes],
   );
   const visibleTree = filteredTree.roots;
 
@@ -1232,16 +1245,32 @@ function SiteMap({
   const respRawText = entry ? rawResponse(entry) : "";
 
   const contentsHead = (
-    <div className="st-pane-head">
+    <div className={`st-pane-head${prefs.viewMode === "contents" ? " st-pane-head--tabs" : ""}`}>
       <div className="st-pane-head-left">
+        <button
+          type="button"
+          className={`icon-btn tiny st-tree-toggle-btn${prefs.treeCollapsed ? " is-collapsed active-accent" : ""}`}
+          onClick={() => updatePrefs({ treeCollapsed: !prefs.treeCollapsed })}
+          aria-expanded={!prefs.treeCollapsed}
+          aria-label={prefs.treeCollapsed ? "Expand site map tree" : "Collapse site map tree"}
+          title={prefs.treeCollapsed ? "Expand site map folder tree" : "Collapse site map folder tree"}
+        >
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            {prefs.treeCollapsed ? (
+              <path d="M6 3.5L10.5 8L6 12.5" />
+            ) : (
+              <path d="M10 3.5L5.5 8L10 12.5" />
+            )}
+          </svg>
+        </button>
         <button
           ref={treeSettingsBtnRef}
           type="button"
-          className={`icon-btn tiny st-tree-settings-btn${treeSearchOpen || treeSettingsOpen || prefs.showTreeBadges || prefs.onlyIssueNodes ? " active-accent" : ""}`}
-          onClick={toggleTreeSettingsAndSearch}
+          className={`icon-btn tiny st-tree-settings-btn${treeSettingsOpen || prefs.showTreeBadges || prefs.onlyIssueNodes ? " active-accent" : ""}`}
+          onClick={() => setTreeSettingsOpen((v) => !v)}
           aria-expanded={treeSettingsOpen}
-          aria-label="Tree options and search"
-          title={treeSearchOpen ? "Hide folder search bar & tree options" : "Open folder search bar & tree display options"}
+          aria-label="Tree options"
+          title="Tree display options"
         >
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <circle cx="8" cy="8" r="2.2" />
@@ -1302,10 +1331,35 @@ function SiteMap({
             </div>
           </div>
         </AnchoredPopover>
-        <span className="st-pane-title">Contents</span>
-        <span className="muted small st-pane-count">
-          {rows.length} request{rows.length === 1 ? "" : "s"}
-        </span>
+        {prefs.viewMode === "contents" ? (
+          <div className="st-burp-tabs" role="tablist" aria-label="Site map panel">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={prefs.singleTab === "contents"}
+              className={`st-burp-tab${prefs.singleTab === "contents" ? " on" : ""}`}
+              onClick={() => updatePrefs({ singleTab: "contents" })}
+            >
+              Contents
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={prefs.singleTab === "issues"}
+              className={`st-burp-tab${prefs.singleTab === "issues" ? " on" : ""}`}
+              onClick={() => updatePrefs({ singleTab: "issues" })}
+            >
+              Issues{node ? ` (${issues.length})` : ""}
+            </button>
+          </div>
+        ) : (
+          <>
+            <span className="st-pane-title">Contents</span>
+            <span className="muted small st-pane-count">
+              {rows.length} request{rows.length === 1 ? "" : "s"}
+            </span>
+          </>
+        )}
       </div>
       <div className="st-pane-head-right">
         {importJob != null && !jobShown && (
@@ -1334,10 +1388,8 @@ function SiteMap({
     </div>
   );
 
-  const contentsPane = (
-    <div className="col fill st-pane">
-      {contentsHead}
-      <Split id="sitemap-detail" dir="col" initial={0.42}>
+  const contentsBody = (
+    <Split id="sitemap-detail" dir="col" initial={0.42}>
         <DataTable
           rows={rows}
           columns={columns}
@@ -1380,6 +1432,7 @@ function SiteMap({
             <HttpPairSplit
               splitId="sitemap-msg"
               scopeKey="sitemap"
+              modes={["side", "single"]}
               renderRequest={(switcher) => (
                 <HttpView
                   title="Request"
@@ -1520,200 +1573,274 @@ function SiteMap({
             </button>
           </nav>
         </div>
-      </Split>
-    </div>
+    </Split>
+  );
+
+  const issuesBody = (
+    <Split id="sitemap-issues-split" dir="col" initial={0.42}>
+      <div className="st-issues-list" role="listbox" aria-label="Issues for selected host">
+        {issues.length === 0 ? (
+          <div className="empty">
+            {issuesLoading ? "Loading issues…" : "No issues recorded under this node yet."}
+          </div>
+        ) : (
+          issues.map((iss) => {
+            const isSelected = activeIssue?.key === iss.key && issueChildHistoryId == null;
+            const hasKids = Boolean(iss.children && iss.children.length > 0);
+            const isExp = Boolean(expandedIssueKeys[iss.key]);
+            return (
+              <div key={iss.key} className="st-issue-block">
+                <div
+                  role="option"
+                  tabIndex={0}
+                  aria-selected={isSelected}
+                  className={`st-issue-row${isSelected ? " on" : ""}`}
+                  onClick={() => {
+                    setSelectedIssueKey(iss.key);
+                    setIssueChildHistoryId(null);
+                  }}
+                  onDoubleClick={() => {
+                    if (hasKids) {
+                      setExpandedIssueKeys((cur) => ({ ...cur, [iss.key]: !cur[iss.key] }));
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelectedIssueKey(iss.key);
+                      setIssueChildHistoryId(null);
+                    } else if (e.key === "ArrowRight" && hasKids && !isExp) {
+                      e.preventDefault();
+                      setExpandedIssueKeys((cur) => ({ ...cur, [iss.key]: true }));
+                    } else if (e.key === "ArrowLeft" && hasKids && isExp) {
+                      e.preventDefault();
+                      setExpandedIssueKeys((cur) => ({ ...cur, [iss.key]: false }));
+                    }
+                  }}
+                >
+                  {hasKids ? (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      className={`st-issue-caret${isExp ? " open" : ""}`}
+                      aria-label={isExp ? "Collapse issue items" : "Expand issue items"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setExpandedIssueKeys((cur) => ({ ...cur, [iss.key]: !cur[iss.key] }));
+                      }}
+                    >
+                      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+                        <path d="M3.5 2L6.8 5L3.5 8" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    </button>
+                  ) : (
+                    <span className="st-issue-caret-spacer" aria-hidden="true" />
+                  )}
+                  <BurpIssueIcon severity={iss.severity} confidence={iss.confidence} />
+                  <span className="st-issue-title ellipsis">{iss.title}</span>
+                  {iss.hits != null && iss.hits > 1 && !iss.title.includes(`[${iss.hits}]`) && (
+                    <span className="st-issue-hits">[{iss.hits}]</span>
+                  )}
+                </div>
+                {hasKids && isExp && (
+                  <div className="st-issue-children">
+                    {iss.children!.map((ch, idx) => (
+                      <button
+                        key={`${iss.key}-ch-${idx}`}
+                        type="button"
+                        className={`st-issue-child${activeIssue?.key === iss.key && issueChildHistoryId === ch.historyId ? " on" : ""}`}
+                        onClick={() => {
+                          setSelectedIssueKey(iss.key);
+                          setIssueChildHistoryId(ch.historyId ?? null);
+                        }}
+                        title={ch.url}
+                      >
+                        <span className="ellipsis mono">{ch.label}</span>
+                        <span className="st-issue-child-meta">{ch.meta}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      <div className="col fill st-issue-detail">
+        {activeIssue ? (
+          <>
+            <div className="subtabs st-issue-tabs">
+              <button type="button" className={issueTab === "advisory" ? "on" : ""} onClick={() => setIssueTab("advisory")}>
+                Advisory
+              </button>
+              <button type="button" className={issueTab === "request" ? "on" : ""} onClick={() => setIssueTab("request")}>
+                Request
+              </button>
+              <button type="button" className={issueTab === "response" ? "on" : ""} onClick={() => setIssueTab("response")}>
+                Response
+              </button>
+              <div className="toolbar-end">
+                {activeIssueHistoryId != null && (
+                  <button type="button" className="btn small" onClick={() => toRepeater(activeIssueHistoryId)}>
+                    Send to Replay
+                  </button>
+                )}
+                {activeIssue.source === "js" && (
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() =>
+                      dispatchShowJsRecon(
+                        activeIssueHistoryId != null
+                          ? { historyId: activeIssueHistoryId }
+                          : { host: node?.host },
+                      )
+                    }
+                  >
+                    Open in JS
+                  </button>
+                )}
+                {activeIssue.findingId != null && (
+                  <button type="button" className="btn small" onClick={() => app.setTab("findings")}>
+                    Open in Findings
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {issueTab === "advisory" ? (
+              <div className="st-advisory">
+                <div className="st-advisory-head">
+                  <BurpIssueIcon severity={activeIssue.severity} confidence={activeIssue.confidence} />
+                  <h4 className="st-advisory-title">{activeIssue.title}</h4>
+                  <span className="st-issue-src">{activeIssue.sourceLabel}</span>
+                </div>
+                <dl className="facts st-advisory-meta">
+                  <dt>Severity</dt>
+                  <dd className={`st-sev-text sev-${activeIssue.severity}`}>{activeIssue.severity}</dd>
+                  <dt>Confidence</dt>
+                  <dd>{activeIssue.confidence}</dd>
+                  <dt>URL</dt>
+                  <dd className="mono">{activeIssue.url}</dd>
+                  {activeIssue.param && (
+                    <>
+                      <dt>Parameter</dt>
+                      <dd className="mono">{activeIssue.param}</dd>
+                    </>
+                  )}
+                  {activeIssue.cwe != null && (
+                    <>
+                      <dt>CWE</dt>
+                      <dd>CWE-{activeIssue.cwe}</dd>
+                    </>
+                  )}
+                </dl>
+                <div className="st-advisory-section">
+                  <h5>Issue detail</h5>
+                  <p className="st-advisory-text">{activeIssue.summary}</p>
+                  {activeIssue.detail && <pre className="st-advisory-pre">{activeIssue.detail}</pre>}
+                </div>
+                {activeIssue.evidence && (
+                  <div className="st-advisory-section">
+                    <h5>Evidence</h5>
+                    <pre className="st-advisory-pre">{activeIssue.evidence}</pre>
+                  </div>
+                )}
+                {activeIssue.remediation && (
+                  <div className="st-advisory-section">
+                    <h5>Remediation</h5>
+                    <p className="st-advisory-text">{activeIssue.remediation}</p>
+                  </div>
+                )}
+              </div>
+            ) : issueTab === "request" ? (
+              <HttpView
+                title="Request"
+                value={issueEntry ? bodyText(issueEntry.request) : ""}
+                binary={isBinary(issueEntry?.request)}
+                target={activeIssue ? originOf(activeIssue.url) : undefined}
+                placeholder={activeIssueHistoryId == null ? "No recorded HTTP request attached to this issue." : "Loading request…"}
+                onSendToDecoder={app.sendToDecoder}
+                onSendToComparer={app.sendToComparer}
+                onToast={app.toast}
+              />
+            ) : (
+              <HttpView
+                title="Response"
+                isResponse
+                value={issueEntry ? rawResponse(issueEntry) : ""}
+                binary={isBinary(issueEntry?.response?.body)}
+                placeholder={activeIssueHistoryId == null ? "No recorded HTTP response attached to this issue." : "Loading response…"}
+                onSendToDecoder={app.sendToDecoder}
+                onSendToComparer={app.sendToComparer}
+                onToast={app.toast}
+              />
+            )}
+          </>
+        ) : (
+          <div className="blank">Select an issue to inspect its advisory, request, and response.</div>
+        )}
+      </div>
+    </Split>
   );
 
   const issuesPane = (
     <div className="col fill st-pane st-issues-pane">
       <div className="st-pane-head">
-        <span className="st-pane-title">Issues</span>
+        <span className="st-pane-title">Issues{node ? ` (${issues.length})` : ""}</span>
         <span className="muted small">
-          {issuesLoading ? "Loading…" : `${issues.length} issue${issues.length === 1 ? "" : "s"} across Scanner, JS, Access & OOB`}
+          {issuesLoading ? "Loading…" : `${issues.length} issue${issues.length === 1 ? "" : "s"}`}
         </span>
       </div>
-      <Split id="sitemap-issues-split" dir="col" initial={0.42}>
-        <div className="st-issues-list" role="listbox" aria-label="Issues for selected host">
-          {issues.length === 0 ? (
-            <div className="empty">
-              {issuesLoading ? "Loading issues…" : "No issues recorded under this node yet."}
-            </div>
-          ) : (
-            issues.map((iss) => {
-              const isSelected = activeIssue?.key === iss.key;
-              const hasKids = Boolean(iss.children && iss.children.length > 0);
-              const isExp = Boolean(expandedIssueKeys[iss.key]);
-              return (
-                <div key={iss.key} className="st-issue-block">
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`st-issue-row${isSelected ? " on" : ""}`}
-                    onClick={() => {
-                      setSelectedIssueKey(iss.key);
-                      setIssueChildHistoryId(null);
-                    }}
-                  >
-                    {hasKids ? (
-                      <span
-                        className="st-issue-caret"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setExpandedIssueKeys((cur) => ({ ...cur, [iss.key]: !cur[iss.key] }));
-                        }}
-                      >
-                        {isExp ? "▾" : "▸"}
-                      </span>
-                    ) : (
-                      <span className="st-issue-caret" />
-                    )}
-                    <span className={`st-sev-dot sev-${iss.severity}`} title={`Severity: ${iss.severity}`} />
-                    <span className="st-issue-title ellipsis">{iss.title}</span>
-                    <span className="st-issue-src">{iss.sourceLabel}</span>
-                    {iss.hits && iss.hits > 1 && <span className="muted small">×{iss.hits}</span>}
-                  </button>
-                  {hasKids && isExp && (
-                    <div className="st-issue-children">
-                      {iss.children!.map((ch, idx) => (
-                        <button
-                          key={`${iss.key}-ch-${idx}`}
-                          type="button"
-                          className={`st-issue-child${isSelected && issueChildHistoryId === ch.historyId ? " on" : ""}`}
-                          onClick={() => {
-                            setSelectedIssueKey(iss.key);
-                            setIssueChildHistoryId(ch.historyId ?? null);
-                          }}
-                          title={ch.url}
-                        >
-                          <span className="ellipsis mono">{ch.label}</span>
-                          <span className="muted small">{ch.meta}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            })
-          )}
-        </div>
+      {issuesBody}
+    </div>
+  );
 
-        <div className="col fill st-issue-detail">
-          {activeIssue ? (
-            <>
-              <div className="subtabs st-issue-tabs">
-                <button type="button" className={issueTab === "advisory" ? "on" : ""} onClick={() => setIssueTab("advisory")}>
-                  Advisory
-                </button>
-                <button type="button" className={issueTab === "request" ? "on" : ""} onClick={() => setIssueTab("request")}>
-                  Request
-                </button>
-                <button type="button" className={issueTab === "response" ? "on" : ""} onClick={() => setIssueTab("response")}>
-                  Response
-                </button>
-                <div className="toolbar-end">
-                  {activeIssueHistoryId != null && (
-                    <button type="button" className="btn small" onClick={() => toRepeater(activeIssueHistoryId)}>
-                      Send to Replay
-                    </button>
-                  )}
-                  {activeIssue.source === "js" && (
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() =>
-                        dispatchShowJsRecon(
-                          activeIssueHistoryId != null
-                            ? { historyId: activeIssueHistoryId }
-                            : { host: node?.host },
-                        )
-                      }
-                    >
-                      Open in JS
-                    </button>
-                  )}
-                  {activeIssue.findingId != null && (
-                    <button type="button" className="btn small" onClick={() => app.setTab("findings")}>
-                      Open in Findings
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {issueTab === "advisory" ? (
-                <div className="st-advisory">
-                  <div className="st-advisory-head">
-                    <span className={`st-sev-dot sev-${activeIssue.severity}`} />
-                    <h4 className="st-advisory-title">{activeIssue.title}</h4>
-                    <span className="st-issue-src">{activeIssue.sourceLabel}</span>
-                  </div>
-                  <dl className="facts st-advisory-meta">
-                    <dt>Severity</dt>
-                    <dd className={`st-sev-text sev-${activeIssue.severity}`}>{activeIssue.severity}</dd>
-                    <dt>Confidence</dt>
-                    <dd>{activeIssue.confidence}</dd>
-                    <dt>URL</dt>
-                    <dd className="mono">{activeIssue.url}</dd>
-                    {activeIssue.param && (
-                      <>
-                        <dt>Parameter</dt>
-                        <dd className="mono">{activeIssue.param}</dd>
-                      </>
-                    )}
-                    {activeIssue.cwe != null && (
-                      <>
-                        <dt>CWE</dt>
-                        <dd>CWE-{activeIssue.cwe}</dd>
-                      </>
-                    )}
-                  </dl>
-                  <div className="st-advisory-section">
-                    <h5>Issue detail</h5>
-                    <p className="st-advisory-text">{activeIssue.summary}</p>
-                    {activeIssue.detail && <pre className="st-advisory-pre">{activeIssue.detail}</pre>}
-                  </div>
-                  {activeIssue.evidence && (
-                    <div className="st-advisory-section">
-                      <h5>Evidence</h5>
-                      <pre className="st-advisory-pre">{activeIssue.evidence}</pre>
-                    </div>
-                  )}
-                  {activeIssue.remediation && (
-                    <div className="st-advisory-section">
-                      <h5>Remediation</h5>
-                      <p className="st-advisory-text">{activeIssue.remediation}</p>
-                    </div>
-                  )}
-                </div>
-              ) : issueTab === "request" ? (
-                <HttpView
-                  title="Request"
-                  value={issueEntry ? bodyText(issueEntry.request) : ""}
-                  binary={isBinary(issueEntry?.request)}
-                  target={activeIssue ? originOf(activeIssue.url) : undefined}
-                  placeholder={activeIssueHistoryId == null ? "No recorded HTTP request attached to this issue." : "Loading request…"}
-                  onSendToDecoder={app.sendToDecoder}
-                  onSendToComparer={app.sendToComparer}
-                  onToast={app.toast}
-                />
-              ) : (
-                <HttpView
-                  title="Response"
-                  isResponse
-                  value={issueEntry ? rawResponse(issueEntry) : ""}
-                  binary={isBinary(issueEntry?.response?.body)}
-                  placeholder={activeIssueHistoryId == null ? "No recorded HTTP response attached to this issue." : "Loading response…"}
-                  onSendToDecoder={app.sendToDecoder}
-                  onSendToComparer={app.sendToComparer}
-                  onToast={app.toast}
-                />
-              )}
-            </>
-          ) : (
-            <div className="blank">Select an issue to inspect its advisory, request, and response.</div>
-          )}
+  const rightWorkspace = node ? (
+    prefs.viewMode === "contents" ? (
+      <div className="col fill st-pane">
+        {contentsHead}
+        {prefs.singleTab === "issues" ? issuesBody : contentsBody}
+      </div>
+    ) : (
+      <Split id="sitemap-contents-issues" dir="row" initial={0.55}>
+        <div className="col fill st-pane">
+          {contentsHead}
+          {contentsBody}
         </div>
+        {issuesPane}
       </Split>
+    )
+  ) : (
+    <div className="col fill st-pane">
+      {contentsHead}
+      <div className="blank">Select a host or path to see its requests and issues.</div>
+    </div>
+  );
+
+  const treePane = (
+    <div className="col fill st-tree-pane">
+      <div className="tree st-tree-list" role="tree" aria-label="Site map folder tree">
+        {tree.length === 0 ? (
+          <div className="empty">No traffic yet. Crawl a target from Scans, or browse through the proxy.</div>
+        ) : visibleTree.length === 0 ? (
+          <div className="empty">
+            <span>No hosts or paths match the current tree options.</span>
+            {prefs.onlyIssueNodes && (
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => updatePrefs({ onlyIssueNodes: false })}
+              >
+                Show all nodes
+              </button>
+            )}
+          </div>
+        ) : (
+          visibleTree.map((n) => renderNode(n, 0))
+        )}
+      </div>
     </div>
   );
 
@@ -1838,71 +1965,12 @@ function SiteMap({
         <div className="st-import">
           <ImportProgress jobId={importJob} job={job} onClose={() => setImportJob(null)} onHide={() => setJobShown(false)} />
         </div>
+      ) : prefs.treeCollapsed ? (
+        rightWorkspace
       ) : (
         <Split id="sitemap" dir="row" initial={0.26}>
-          <div className="col fill st-tree-pane">
-            {treeSearchOpen && (
-              <div className="st-tree-head">
-                <div className="st-tree-search-wrap">
-                  <span className="st-tree-search-icon" aria-hidden="true">⌕</span>
-                  <input
-                    className="st-tree-search"
-                    placeholder="Filter hosts & paths…"
-                    value={treeQuery}
-                    onChange={(e) => setTreeQuery(e.target.value)}
-                    spellCheck={false}
-                  />
-                  {treeQuery && (
-                    <button
-                      type="button"
-                      className="st-tree-search-clear"
-                      onClick={() => setTreeQuery("")}
-                      aria-label="Clear tree filter"
-                      title="Clear filter"
-                    >
-                      ×
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-            <div className="tree st-tree-list" role="tree" aria-label="Site map folder tree">
-              {tree.length === 0 ? (
-                <div className="empty">No traffic yet. Crawl a target from Scans, or browse through the proxy.</div>
-              ) : visibleTree.length === 0 ? (
-                <div className="empty">
-                  <span>No hosts or paths match the current tree filter.</span>
-                  <button
-                    type="button"
-                    className="btn small"
-                    onClick={() => {
-                      setTreeQuery("");
-                      if (prefs.onlyIssueNodes) updatePrefs({ onlyIssueNodes: false });
-                    }}
-                  >
-                    Clear tree filter
-                  </button>
-                </div>
-              ) : (
-                visibleTree.map((n) => renderNode(n, 0))
-              )}
-            </div>
-          </div>
-          {node ? (
-            prefs.viewMode === "contents" ? (
-              contentsPane
-            ) : (
-              <Split id="sitemap-contents-issues" dir="row" initial={0.55}>
-                {contentsPane}
-                {issuesPane}
-              </Split>
-            )
-          ) : (
-            <div className="col fill st-pane">
-              {contentsHead}
-              <div className="blank">Select a host or path to see its requests and issues.</div>
-            </div>
-          )}
+          {treePane}
+          {rightWorkspace}
         </Split>
       )}
 
