@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { bodyText, historyRequest, isBinary, MAX_BODY, pathOf, rawResponse, run, type HistoryEntry, type HistoryItem, type Risk } from "../api";
 import { originOf, organiserMenuItems, useApp } from "../store";
+import { AnchoredPopover } from "../ui/AnchoredPopover";
 import { copyAsCurl } from "../ui/CurlDialog";
 import { confirm } from "../ui/Confirm";
 import { DataTable, type Column } from "../ui/DataTable";
 import { HttpView, type SelectionInfo } from "../ui/HttpView";
 import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
-import { Menu, useMenu, type MenuItem } from "../ui/Menu";
+import { Menu, useMenu, type MenuEntry, type MenuItem } from "../ui/Menu";
+import { HttpPairSplit, SiteMapSplitToggle } from "../ui/PaneSwitcher";
+import { GlassFolderIcon, LeafResourceIcon, type FolderSeverityTone } from "../ui/SiteMapIcons";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
 import { useActions } from "../ui/useActions.ts";
@@ -18,6 +22,14 @@ import { highlightColorFromTags, isMutationRequest, scanConfirm, scanOptIns, sit
 import { byText, changeText, narrowedNotice, reviewCommands, sameFlagged, SHOW_SCOPE, type RecordingChange, reroutedNotice } from "./recording";
 import { JsRecon } from "./JsRecon.tsx";
 import { dispatchShowJsRecon, SHOW_JS_RECON } from "./jsRecon.ts";
+import {
+  hostFromUrl,
+  openUrlInBrowser,
+  runPassiveScan,
+  SHOW_SITE_MAP_FOCUS,
+  updateHostScope,
+  type SiteMapFocusDetail,
+} from "../ui/contextTools.ts";
 import type { JsFileRecord, JsFindingItem } from "./jsReconEngine.ts";
 import { ORGANISER_COLORS } from "./organiser.ts";
 import { pwnfoxRowClass } from "./pwnfox";
@@ -25,10 +37,16 @@ import { RepeaterInspector } from "./RepeaterInspector.tsx";
 import { RepeaterNotes } from "./RepeaterNotes.tsx";
 import {
   buildSiteMapIssues,
+  classifyLeafResource,
+  collectBranchKeys,
+  filterSiteMapTree,
   highlightTitleFromTags,
   loadSiteMapPrefs,
+  loadTargetExpanded,
   MAX_HIGHLIGHT_TITLE,
+  normalizeSiteMapPrefs,
   saveSiteMapPrefs,
+  saveTargetExpanded,
   siteMapHighlightArgs,
   siteMapHighlightBadge,
   withSiteMapHighlight,
@@ -38,13 +56,43 @@ import {
   type SiteMapDrawerPanel,
   type SiteMapIssue,
   type SiteMapPrefs,
-  type SiteMapViewMode,
+  type TargetCollapsibleTab,
+  type TargetExpandedState,
 } from "./siteMapHelpers.ts";
+import {
+  countActiveSiteMapFilters,
+  DEFAULT_SITEMAP_FILTER,
+  evaluateSiteMapFilterRows,
+  filterNeedsDeepColumns,
+  loadLocalSavedScripts,
+  loadLocalSiteMapFilter,
+  normalizeSavedScripts,
+  normalizeSiteMapFilter,
+  saveLocalSavedScripts,
+  saveLocalSiteMapFilter,
+  summarizeSiteMapFilter,
+  type SavedSiteMapScript,
+  type SiteMapCandidateRow,
+  type SiteMapFilter,
+} from "./siteMapFilter.ts";
+import { SiteMapFilterModal } from "./SiteMapFilterModal.tsx";
 
 export function TargetView({ active }: { active: boolean }) {
   const app = useApp();
   const [sub, setSub] = useState<"map" | "js" | "scope">("map");
   const [jsUnread, setJsUnread] = useState(0);
+  const [expanded, setExpanded] = useState<TargetExpandedState>(() => loadTargetExpanded());
+  const [mapSlot, setMapSlot] = useState<HTMLDivElement | null>(null);
+  const [jsSlot, setJsSlot] = useState<HTMLDivElement | null>(null);
+
+  const toggleExpanded = (tab: TargetCollapsibleTab) => {
+    setExpanded((prev) => {
+      const next = { ...prev, [tab]: !prev[tab] };
+      saveTargetExpanded(next);
+      return next;
+    });
+  };
+
   // Import API opened from elsewhere shows in the map.
   useEffect(() => {
     if (app.apiImport) setSub("map");
@@ -53,11 +101,14 @@ export function TargetView({ active }: { active: boolean }) {
   useEffect(() => {
     const showScope = () => setSub("scope");
     const showJs = () => setSub("js");
+    const showMap = () => setSub("map");
     window.addEventListener(SHOW_SCOPE, showScope);
     window.addEventListener(SHOW_JS_RECON, showJs);
+    window.addEventListener(SHOW_SITE_MAP_FOCUS, showMap);
     return () => {
       window.removeEventListener(SHOW_SCOPE, showScope);
       window.removeEventListener(SHOW_JS_RECON, showJs);
+      window.removeEventListener(SHOW_SITE_MAP_FOCUS, showMap);
     };
   }, []);
   useActions(
@@ -68,22 +119,41 @@ export function TargetView({ active }: { active: boolean }) {
   );
   return (
     <div className="col fill">
-      <div className="subtabs">
-        <button className={sub === "map" ? "on" : ""} onClick={() => setSub("map")}>
-          Site map
-        </button>
-        <button className={sub === "js" ? "on" : ""} onClick={() => setSub("js")}>
-          JS{jsUnread > 0 ? <span className="js-tab-unread"> ({jsUnread})</span> : null}
-        </button>
-        <button className={sub === "scope" ? "on" : ""} onClick={() => setSub("scope")}>
-          Scope
-        </button>
+      <div className="subtabs proxy-subtabs">
+        <div className={`proxy-subtab-group${sub === "map" ? " active" : ""}`}>
+          <button type="button" className={sub === "map" ? "on" : ""} onClick={() => setSub("map")}>
+            Site map
+          </button>
+          {sub === "map" && <div className="proxy-inline-controls" ref={setMapSlot} />}
+        </div>
+        <div className={`proxy-subtab-group${sub === "js" ? " active" : ""}`}>
+          <button type="button" className={sub === "js" ? "on" : ""} onClick={() => setSub("js")}>
+            JS{jsUnread > 0 ? <span className="js-tab-unread"> ({jsUnread})</span> : null}
+          </button>
+          {sub === "js" && <div className="proxy-inline-controls" ref={setJsSlot} />}
+        </div>
+        <div className={`proxy-subtab-group${sub === "scope" ? " active" : ""}`}>
+          <button type="button" className={sub === "scope" ? "on" : ""} onClick={() => setSub("scope")}>
+            Scope
+          </button>
+        </div>
       </div>
       <div className="fill" hidden={sub !== "map"}>
-        <SiteMap active={active && sub === "map"} />
+        <SiteMap
+          active={active && sub === "map"}
+          filtersExpanded={expanded.map}
+          onToggleFilters={() => toggleExpanded("map")}
+          headerSlot={sub === "map" ? mapSlot : null}
+        />
       </div>
       <div className="fill" hidden={sub !== "js"}>
-        <JsRecon active={active && sub === "js"} onUnreadChange={setJsUnread} />
+        <JsRecon
+          active={active && sub === "js"}
+          onUnreadChange={setJsUnread}
+          filtersExpanded={expanded.js}
+          onToggleFilters={() => toggleExpanded("js")}
+          headerSlot={sub === "js" ? jsSlot : null}
+        />
       </div>
       <div className="fill" hidden={sub !== "scope"}>
         <Scope active={active && sub === "scope"} />
@@ -96,22 +166,31 @@ export function TargetView({ active }: { active: boolean }) {
 
 const RISK_OF: Risk[] = ["info", "low", "medium", "high", "critical"];
 
-/** One row per origin + path, with the highest open finding risk on that path. */
-const TREE_SQL = `SELECT h.scheme, h.host, h.port, h.path, group_concat(DISTINCT h.method) AS methods,
-  group_concat(DISTINCT h.status) AS statuses, count(*) AS n, max(h.id) AS last, f.risk, f.issues
-FROM history h
-LEFT JOIN (SELECT x.scheme s, x.host hh, x.port pp, x.path p, max(f.risk_level) risk, count(DISTINCT f.id) issues
-  FROM findings f JOIN history x ON x.id = f.history_id WHERE f.state NOT IN ('false_positive', 'removed') GROUP BY 1, 2, 3, 4) f
-  ON f.s = h.scheme AND f.hh = h.host AND f.pp = h.port AND f.p = h.path
-WHERE (?1 OR h.source NOT IN ('scan', 'fuzz'))
-  AND (NOT ?2 OR h.error IS NULL OR h.error NOT LIKE 'out of scope%')
-GROUP BY h.scheme, h.host, h.port, h.path`;
+/** Fast metadata query for Site Map Filter when headers/bodies are not inspected. */
+const CANDIDATES_META_SQL = `SELECT id, scheme, host, port, path, query, url, method, status, resp_content_type,
+  resp_body_length, title, source, error, note, tags
+FROM history
+ORDER BY id DESC`;
+
+/** Full query including headers & decoded bodies when search term, parameterized filter, or Script mode is active. */
+const CANDIDATES_DEEP_SQL = `SELECT id, scheme, host, port, path, query, url, method, status, resp_content_type,
+  resp_body_length, title, source, error, note, tags,
+  req_headers, resp_headers, req_body_text, resp_body_text
+FROM history
+ORDER BY id DESC`;
+
+/** Open findings rolled up per origin + path for Site map tree severity badges. */
+const TREE_FINDINGS_SQL = `SELECT x.scheme, x.host, x.port, x.path, max(f.risk_level) AS risk, count(DISTINCT f.id) AS issues
+FROM findings f
+JOIN history x ON x.id = f.history_id
+WHERE f.state NOT IN ('false_positive', 'removed')
+GROUP BY 1, 2, 3, 4`;
 
 const ROWS_SQL = `SELECT id, time, source, method, url, status, resp_content_type, resp_body_length, title, duration_ms, error, note, tags
 FROM history WHERE scheme = ?1 AND host = ?2 AND port = ?3 AND (?4 = '' OR path = ?4 OR substr(path, 1, length(?4) + 1) = ?4 || '/')
-  AND (?5 OR source NOT IN ('scan', 'fuzz'))
-  AND (NOT ?6 OR error IS NULL OR error NOT LIKE 'out of scope%')
 ORDER BY id DESC`;
+
+type FindingAggRow = [string, string, number, string, number | null, number | null];
 
 type TreeRow = [string, string, number, string, string, string | null, number, number, number | null, number | null];
 
@@ -210,11 +289,31 @@ LEFT JOIN oob_payloads p ON p.token = i.token
 WHERE p.origin IS NOT NULL AND lower(p.origin) LIKE '%' || lower(?1) || '%'
 ORDER BY i.id DESC`;
 
-function SiteMap({ active }: { active: boolean }) {
+function SiteMap({
+  active,
+  filtersExpanded,
+  onToggleFilters,
+  headerSlot,
+}: {
+  active: boolean;
+  filtersExpanded: boolean;
+  onToggleFilters: () => void;
+  headerSlot: HTMLDivElement | null;
+}) {
   const app = useApp();
-  const [withAttacks, setWithAttacks] = useState(false);
-  // Hosts the engagement refused (browser background calls, stray links) aren't part of the target.
-  const [inScope, setInScope] = useState(true);
+  const [siteMapFilter, setSiteMapFilter] = useState<SiteMapFilter>(loadLocalSiteMapFilter);
+  const siteMapFilterRef = useRef(siteMapFilter);
+  siteMapFilterRef.current = siteMapFilter;
+  const [savedScripts, setSavedScripts] = useState<SavedSiteMapScript[]>(loadLocalSavedScripts);
+  const savedScriptsRef = useRef(savedScripts);
+  savedScriptsRef.current = savedScripts;
+  const [filterModalOpen, setFilterModalOpen] = useState(false);
+  const [modalDraftFilter, setModalDraftFilter] = useState<SiteMapFilter | null>(null);
+
+  const [treeQuery, setTreeQuery] = useState("");
+  const [treeSearchOpen, setTreeSearchOpen] = useState(false);
+  const [treeSettingsOpen, setTreeSettingsOpen] = useState(false);
+  const treeSettingsBtnRef = useRef<HTMLButtonElement>(null);
   const [prefs, setPrefs] = useState<SiteMapPrefs>(loadSiteMapPrefs);
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
@@ -228,25 +327,85 @@ function SiteMap({ active }: { active: boolean }) {
     })
       .then((res) => {
         if (!live || !res?.present || !res.data || typeof res.data !== "object") return;
-        const d = res.data;
-        const loaded: SiteMapPrefs = {
-          viewMode: d.viewMode === "issues" || d.viewMode === "split" ? d.viewMode : "contents",
-          drawerDock: d.drawerDock === "tabs" || d.drawerDock === "stacked" ? d.drawerDock : "closed",
-          drawerPanel: d.drawerPanel === "notes" ? "notes" : "inspector",
-          drawerWidth:
-            typeof d.drawerWidth === "number" && Number.isFinite(d.drawerWidth)
-              ? Math.max(240, Math.min(640, Math.round(d.drawerWidth)))
-              : 340,
-        };
+        const loaded = normalizeSiteMapPrefs(res.data);
         prefsRef.current = loaded;
         setPrefs(loaded);
         saveSiteMapPrefs(loaded);
+      })
+      .catch(() => {});
+    run<{ present?: boolean; data?: unknown }>(["project", "state", "sitemap_filter"], {
+      project: app.project,
+    })
+      .then((res) => {
+        if (!live || !res?.present || !res.data) return;
+        const loaded = normalizeSiteMapFilter(res.data);
+        siteMapFilterRef.current = loaded;
+        setSiteMapFilter(loaded);
+        saveLocalSiteMapFilter(loaded);
+      })
+      .catch(() => {});
+    run<{ present?: boolean; data?: unknown }>(["project", "state", "sitemap_scripts"], {
+      project: app.project,
+    })
+      .then((res) => {
+        if (!live || !res?.present || !res.data) return;
+        const loaded = normalizeSavedScripts(res.data);
+        savedScriptsRef.current = loaded;
+        setSavedScripts(loaded);
+        saveLocalSavedScripts(loaded);
       })
       .catch(() => {});
     return () => {
       live = false;
     };
   }, [app.project]);
+
+  const persistSiteMapFilter = useCallback(
+    (next: SiteMapFilter) => {
+      siteMapFilterRef.current = next;
+      setSiteMapFilter(next);
+      saveLocalSiteMapFilter(next);
+      run(["project", "state", "sitemap_filter", "--set"], {
+        project: app.project,
+        stdin: JSON.stringify(next),
+      }).catch(() => {});
+    },
+    [app.project],
+  );
+
+  const persistSavedScripts = useCallback(
+    (next: SavedSiteMapScript[]) => {
+      savedScriptsRef.current = next;
+      setSavedScripts(next);
+      saveLocalSavedScripts(next);
+      run(["project", "state", "sitemap_scripts", "--set"], {
+        project: app.project,
+        stdin: JSON.stringify(next),
+      }).catch(() => {});
+    },
+    [app.project],
+  );
+
+  const handleSaveFilterScript = useCallback(
+    (name: string, code: string) => {
+      const now = new Date().toISOString();
+      const existing = savedScriptsRef.current.find((s) => s.name.toLowerCase() === name.toLowerCase());
+      const next = existing
+        ? savedScriptsRef.current.map((s) => (s.id === existing.id ? { ...s, name, code, updatedAt: now } : s))
+        : [{ id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name, code, updatedAt: now }, ...savedScriptsRef.current];
+      persistSavedScripts(next);
+      app.toast(`Saved filter script "${name}"`, "info");
+    },
+    [persistSavedScripts, app.toast],
+  );
+
+  const handleDeleteFilterScript = useCallback(
+    (id: string) => {
+      const next = savedScriptsRef.current.filter((s) => s.id !== id);
+      persistSavedScripts(next);
+    },
+    [persistSavedScripts],
+  );
 
   const flushSiteMapPrefs = useCallback((): Promise<void> => {
     if (prefsSaveTimerRef.current) {
@@ -292,11 +451,133 @@ function SiteMap({ active }: { active: boolean }) {
     [flushSiteMapPrefs],
   );
 
-  const [data] = usePoll<{ rows: TreeRow[] }>(
-    () => run(["query", TREE_SQL, "-p", withAttacks ? "1" : "0", "-p", inScope ? "1" : "0", "--limit", "100000"]),
+  const needsDeep =
+    filterNeedsDeepColumns(siteMapFilter) || (filterModalOpen && modalDraftFilter != null && filterNeedsDeepColumns(modalDraftFilter));
+
+  const [pollData] = usePoll<{ candidates: SiteMapCandidateRow[]; findings: FindingAggRow[]; deep: boolean }>(
+    () =>
+      Promise.all([
+        run<{ rows: SiteMapCandidateRow[] }>([
+          "query",
+          needsDeep ? CANDIDATES_DEEP_SQL : CANDIDATES_META_SQL,
+          "--shape",
+          "objects",
+          "--limit",
+          needsDeep ? "20000" : "100000",
+        ]).then((d) => d.rows ?? []),
+        run<{ rows: FindingAggRow[] }>(["query", TREE_FINDINGS_SQL, "--limit", "100000"])
+          .then((d) => d.rows ?? [])
+          .catch(() => [] as FindingAggRow[]),
+      ]).then(([candidates, findings]) => ({ candidates, findings, deep: needsDeep })),
     4000,
     active,
   );
+
+  const filterEval = useMemo(
+    () => evaluateSiteMapFilterRows(pollData?.candidates ?? [], siteMapFilter),
+    [pollData?.candidates, siteMapFilter],
+  );
+
+  const previewStats = useMemo(() => {
+    if (!filterModalOpen) {
+      return { matched: filterEval.matched.length, total: filterEval.total, loading: false, error: null, runtimeErrors: 0 };
+    }
+    const targetFilter = modalDraftFilter ?? siteMapFilter;
+    const draftNeedsDeep = filterNeedsDeepColumns(targetFilter);
+    if (draftNeedsDeep && !pollData?.deep) {
+      return { matched: 0, total: pollData?.candidates.length ?? 0, loading: true, error: null, runtimeErrors: 0 };
+    }
+    const res = evaluateSiteMapFilterRows(pollData?.candidates ?? [], targetFilter);
+    return {
+      matched: res.matched.length,
+      total: res.total,
+      loading: false,
+      error: res.error,
+      runtimeErrors: res.runtimeErrors,
+    };
+  }, [filterModalOpen, modalDraftFilter, siteMapFilter, pollData, filterEval]);
+
+  const treeRows = useMemo<TreeRow[]>(() => {
+    const findingMap = new Map<string, { risk: number | null; issues: number | null }>();
+    for (const f of pollData?.findings ?? []) {
+      findingMap.set(`${f[0]}\0${f[1]}\0${f[2]}\0${f[3]}`, { risk: f[4], issues: f[5] });
+    }
+    const grouped = new Map<
+      string,
+      {
+        scheme: string;
+        host: string;
+        port: number;
+        path: string;
+        methods: Set<string>;
+        statuses: Set<string>;
+        count: number;
+        last: number;
+      }
+    >();
+    const hideEmpty = siteMapFilter.mode === "settings" && siteMapFilter.settings.hideEmptyFolders;
+    for (const r of filterEval.matched) {
+      if (hideEmpty && (r.status == null || r.status === 0) && r.path.endsWith("/")) continue;
+      const k = `${r.scheme}\0${r.host}\0${r.port}\0${r.path}`;
+      let g = grouped.get(k);
+      if (!g) {
+        g = {
+          scheme: r.scheme,
+          host: r.host,
+          port: r.port,
+          path: r.path,
+          methods: new Set(),
+          statuses: new Set(),
+          count: 0,
+          last: 0,
+        };
+        grouped.set(k, g);
+      }
+      g.methods.add(r.method);
+      if (r.status != null) g.statuses.add(String(r.status));
+      g.count += 1;
+      if (r.id > g.last) g.last = r.id;
+    }
+    const out: TreeRow[] = [];
+    for (const [k, g] of grouped) {
+      const f = findingMap.get(k);
+      out.push([
+        g.scheme,
+        g.host,
+        g.port,
+        g.path,
+        [...g.methods].join(","),
+        g.statuses.size ? [...g.statuses].join(",") : null,
+        g.count,
+        g.last,
+        f?.risk ?? null,
+        f?.issues ?? null,
+      ]);
+    }
+    return out;
+  }, [filterEval.matched, pollData?.findings, siteMapFilter]);
+
+  const toggleTreeSettingsAndSearch = () => {
+    if (!treeSearchOpen) {
+      setTreeSearchOpen(true);
+      setTreeSettingsOpen(true);
+    } else {
+      setTreeSearchOpen(false);
+      setTreeSettingsOpen(false);
+    }
+  };
+  useEffect(() => {
+    const onFocus = (ev: Event) => {
+      const detail = (ev as CustomEvent<SiteMapFocusDetail>).detail;
+      const host = detail?.host || hostFromUrl(detail?.url);
+      if (!host) return;
+      setTreeSearchOpen(true);
+      setTreeQuery(host);
+    };
+    window.addEventListener(SHOW_SITE_MAP_FOCUS, onFocus);
+    return () => window.removeEventListener(SHOW_SITE_MAP_FOCUS, onFocus);
+  }, []);
+
   const [toggled, setToggled] = useState(new Set<string>());
   const [node, setNode] = useState<Node | null>(null);
   const [rows, setRows] = useState<HistoryItem[]>([]);
@@ -413,7 +694,7 @@ function SiteMap({ active }: { active: boolean }) {
     }
   };
 
-  const tree = useMemo(() => buildTree(data?.rows ?? []), [data]);
+  const tree = useMemo(() => buildTree(treeRows), [treeRows]);
 
   // Flush any pending Site map note edit to `.bpdb` (`history note`).
   const flushNote = useCallback((): Promise<void> => {
@@ -441,7 +722,7 @@ function SiteMap({ active }: { active: boolean }) {
     };
   }, [flushNote]);
 
-  // The node's requests; refreshed with the tree so new traffic shows up.
+  // The node's requests; refreshed with the tree and filtered by the active Site map filter.
   useEffect(() => {
     if (!node) return setRows([]);
     let live = true;
@@ -456,15 +737,21 @@ function SiteMap({ active }: { active: boolean }) {
       `--param=${node.host}`,
       `--param=${node.port}`,
       `--param=${node.path}`,
-      `--param=${withAttacks ? "1" : "0"}`,
-      `--param=${inScope ? "1" : "0"}`,
     ])
-      .then((d) => live && setRows((d.rows ?? []).map((r) => ({ ...r, tags: Array.isArray(r.tags) ? r.tags : JSON.parse(r.tags ?? "[]") }))))
+      .then((d) => {
+        if (!live) return;
+        const parsed = (d.rows ?? []).map((r) => ({
+          ...r,
+          tags: Array.isArray(r.tags) ? r.tags : JSON.parse(r.tags ?? "[]"),
+        }));
+        const ids = filterEval.matchedIds;
+        setRows(pollData ? parsed.filter((r) => ids.has(r.id)) : parsed);
+      })
       .catch((e) => live && app.toast(e.message, "error"));
     return () => {
       live = false;
     };
-  }, [node, data, withAttacks, inScope, app.toast]);
+  }, [node, pollData, filterEval.matchedIds, app.toast]);
 
   // Load unified Issues for the selected Site map node (Findings, JS Recon/LinkFinder, Access Control, OOB).
   useEffect(() => {
@@ -501,7 +788,7 @@ function SiteMap({ active }: { active: boolean }) {
     return () => {
       live = false;
     };
-  }, [node, data]);
+  }, [node, pollData]);
 
   const activeIssue = useMemo(
     () => issues.find((i) => i.key === selectedIssueKey) ?? issues[0] ?? null,
@@ -688,11 +975,13 @@ function SiteMap({ active }: { active: boolean }) {
     const curTitle = highlightTitleFromTags(row.tags);
     return {
       label: curTitle ? `Highlight (${curTitle})` : "Highlight",
+      icon: "highlight",
       children: [
-        { label: "Set color & title…", action: () => openHighlightDialog(row) },
+        { label: "Set color & title…", icon: "highlight", action: () => openHighlightDialog(row) },
         "-",
         ...ORGANISER_COLORS.map((c) => ({
-          label: `${curColor === c.id ? "✓ " : ""}${c.label}`,
+          label: c.label,
+          selected: curColor === c.id,
           swatch: c.hex || "none",
           action: () => void applyHighlight(row, c.id as TrafficHighlightColor, c.id === "none" ? "" : undefined),
         })),
@@ -700,23 +989,53 @@ function SiteMap({ active }: { active: boolean }) {
     };
   };
 
-  const actions = (url: string, lastId: number, scan: () => void, prefix?: string): MenuItem[] => [
-    { label: "Send to Replay", action: () => toRepeater(lastId) },
-    { label: "Analyze in JS", action: () => dispatchShowJsRecon({ historyId: lastId }) },
-    { label: "Send to Auth Analyzer", action: () => app.sendToAuthAnalyzer(lastId) },
-    ...organiserMenuItems(app.organiser.collections, (colId) => toOrganiser(lastId, colId)),
+  const actions = (url: string, lastId: number, scan: () => void, prefix?: string): MenuEntry[] => [
+    {
+      label: "Send to",
+      children: [
+        { label: "Send to Replay", shortcut: "Ctrl+R", action: () => toRepeater(lastId) },
+        ...organiserMenuItems(app.organiser.collections, (colId) => toOrganiser(lastId, colId)),
+        { label: "Send to Auth Analyzer", action: () => app.sendToAuthAnalyzer(lastId) },
+        { label: "Analyze in JS", tag: "JS", action: () => dispatchShowJsRecon({ historyId: lastId }) },
+      ],
+    },
+    "-",
+    { label: prefix != null ? "Active scan this branch…" : "Active scan selected message…", action: scan },
+    { label: "Passive scan selected message", action: () => void runPassiveScan(app.toast) },
     { label: "Crawl from here", action: () => launch(["crawl", url, ...(prefix ? [`--path-prefix=${prefix}`] : []), "--background"], "Crawl") },
-    { label: prefix != null ? "Active scan this branch" : "Active scan this request", action: scan },
-    { label: "Copy URL", action: () => navigator.clipboard.writeText(url) },
+    "-",
+    { label: "Request in browser", action: () => void openUrlInBrowser(url, app.toast) },
+    { label: "Add host to scope", action: () => void updateHostScope(url, "include", app.toast) },
+    { label: "Exclude host from scope", action: () => void updateHostScope(url, "exclude", app.toast) },
   ];
 
   const nodeMenu = (n: Node, ev: React.MouseEvent) => {
     ev.preventDefault();
     setNode(n);
-    open(ev, actions(n.origin + (n.path || "/"), n.last, () => launch(["scan", "active", `--where=${whereFor(n)}`, ...nucleiArgs, "--background"], "Active scan"), n.path || "/"));
+    const url = n.origin + (n.path || "/");
+    open(ev, [
+      ...actions(
+        url,
+        n.last,
+        () => launch(["scan", "active", `--where=${whereFor(n)}`, ...nucleiArgs, "--background"], "Active scan"),
+        n.path || "/",
+      ),
+      "-",
+      {
+        label: "Copy snippet",
+        children: [{ label: "Copy URL", action: () => navigator.clipboard.writeText(url).then(() => app.toast("URL copied")) }],
+      },
+    ]);
   };
 
-  const isOpen = (n: Node, depth: number) => (depth === 0 ? !toggled.has(n.key) : toggled.has(n.key));
+  const filteredTree = useMemo(
+    () => filterSiteMapTree(tree, { query: treeQuery, onlyIssues: prefs.onlyIssueNodes }),
+    [tree, treeQuery, prefs.onlyIssueNodes],
+  );
+  const visibleTree = filteredTree.roots;
+
+  const isOpen = (n: Node, depth: number) =>
+    filteredTree.forceExpand ? true : depth === 0 ? !toggled.has(n.key) : toggled.has(n.key);
   const toggle = (k: string) =>
     setToggled((t) => {
       const s = new Set(t);
@@ -724,47 +1043,132 @@ function SiteMap({ active }: { active: boolean }) {
       return s;
     });
 
+  const expandAllFolders = () => {
+    const { nestedBranchKeys } = collectBranchKeys(tree);
+    setToggled(new Set(nestedBranchKeys));
+  };
+
+  const collapseAllFolders = () => {
+    const { rootKeys } = collectBranchKeys(tree);
+    setToggled(new Set(rootKeys));
+  };
+
   const renderNode = (n: Node, depth: number): React.ReactNode => {
-    const kids = [...n.children.values()].sort((a, b) => Number(b.children.size > 0) - Number(a.children.size > 0) || a.name.localeCompare(b.name));
-    const expanded = isOpen(n, depth);
+    const kids = [...n.children.values()].sort(
+      (a, b) => Number(b.children.size > 0) - Number(a.children.size > 0) || a.name.localeCompare(b.name),
+    );
+    const hasKids = kids.length > 0;
+    const isFolder = depth === 0 || hasKids;
+    const expanded = hasKids && isOpen(n, depth);
+    const selectedNode = node?.key === n.key;
+    const folderTone: FolderSeverityTone = n.risk >= 0 ? RISK_OF[n.risk] : "none";
+    const leafKind = isFolder ? null : classifyLeafResource(n.path, n.name, n.methods);
+    const riskTooltip = n.risk >= 0 ? `${n.issues} issue${n.issues === 1 ? "" : "s"}, highest ${RISK_OF[n.risk]}` : "No issues";
+
     return (
-      <div key={n.key}>
-        <button
-          className={`tree-group st-node ${node?.key === n.key ? "on" : ""}`}
-          style={{ paddingLeft: 10 + depth * 14 }}
+      <div
+        key={n.key}
+        className={`st-tree-item${depth > 0 ? " st-tree-child" : " st-tree-root"}${selectedNode ? " is-selected" : ""}`}
+      >
+        <div
+          role="treeitem"
+          aria-selected={selectedNode}
+          aria-expanded={hasKids ? expanded : undefined}
+          tabIndex={0}
+          className={`st-tree-row${selectedNode ? " on" : ""}${depth === 0 ? " is-root" : ""}`}
           onClick={() => {
             setNode(n);
             setSelected(null);
             setIssueChildHistoryId(null);
           }}
-          onDoubleClick={() => kids.length && toggle(n.key)}
-          onContextMenu={(e) => nodeMenu(n, e)}
-          title={n.origin + n.path}
-        >
-          <span
-            className="caret"
-            onClick={(e) => {
-              e.stopPropagation();
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setNode(n);
+              setSelected(null);
+              setIssueChildHistoryId(null);
+            } else if (e.key === "ArrowRight" && hasKids && !expanded) {
+              e.preventDefault();
               toggle(n.key);
-            }}
-          >
-            {kids.length ? (expanded ? "▾" : "▸") : ""}
+            } else if (e.key === "ArrowLeft" && hasKids && expanded) {
+              e.preventDefault();
+              toggle(n.key);
+            }
+          }}
+          onDoubleClick={() => hasKids && toggle(n.key)}
+          onContextMenu={(e) => nodeMenu(n, e)}
+          title={`${n.origin + n.path} · ${riskTooltip}`}
+        >
+          {hasKids ? (
+            <button
+              type="button"
+              className={`st-tree-chev${expanded ? " open" : ""}`}
+              tabIndex={-1}
+              aria-label={expanded ? `Collapse ${n.name}` : `Expand ${n.name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggle(n.key);
+              }}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+                <path d="M3.5 2L6.8 5L3.5 8" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+          ) : (
+            <span className="st-tree-chev-spacer" aria-hidden="true" />
+          )}
+
+          <span className="st-tree-icon" title={riskTooltip}>
+            {isFolder ? (
+              <GlassFolderIcon open={expanded} tone={folderTone} />
+            ) : (
+              <LeafResourceIcon kind={leafKind ?? "page"} />
+            )}
           </span>
-          <span className={`dot-risk ${n.risk >= 0 ? `risk-${RISK_OF[n.risk]}` : "st-none"}`} title={n.risk >= 0 ? `${n.issues} issue(s), highest ${RISK_OF[n.risk]}` : "No issues"} />
-          <span className={`grow ellipsis ${depth === 0 ? "" : "st-seg"}`}>{n.name}</span>
-          {[...n.methods].map((m) => (
-            <span key={m} className="st-badge method">
-              {m}
+
+          <span className={`st-tree-name ellipsis${depth === 0 ? " is-host" : ""}`}>{n.name}</span>
+
+          {prefs.showTreeBadges && (
+            <span className="st-tree-badges">
+              {[...n.methods].slice(0, 2).map((m) => (
+                <span key={m} className="st-badge method">
+                  {m}
+                </span>
+              ))}
+              {[...n.statuses].slice(0, 2).map((s) => (
+                <span key={s} className={`st-badge ${statusClass(s)}`}>
+                  {s}
+                </span>
+              ))}
             </span>
-          ))}
-          {[...n.statuses].slice(0, 3).map((s) => (
-            <span key={s} className={`st-badge ${statusClass(s)}`}>
-              {s}
-            </span>
-          ))}
-          <span className="muted">{n.count}</span>
-        </button>
-        {expanded && kids.map((k) => renderNode(k, depth + 1))}
+          )}
+
+          <span className="st-tree-right">
+            {!isFolder && n.risk >= 0 && (
+              <span className={`st-leaf-sev-dot risk-${RISK_OF[n.risk]}`} title={riskTooltip} />
+            )}
+            <span className="st-tree-count">{n.count}</span>
+            <button
+              type="button"
+              className="st-tree-more"
+              tabIndex={-1}
+              title={`Actions for ${n.name}`}
+              aria-label={`Actions for ${n.name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                nodeMenu(n, e);
+              }}
+            >
+              ⋯
+            </button>
+          </span>
+        </div>
+
+        {expanded && (
+          <div className="st-tree-children" role="group">
+            {kids.map((k) => renderNode(k, depth + 1))}
+          </div>
+        )}
       </div>
     );
   };
@@ -784,10 +1188,14 @@ function SiteMap({ active }: { active: boolean }) {
           .catch((e) => app.toast(e.message, "error")),
       onSendToAccess: () => app.sendToAccess([{ id: selRow.id, method: selRow.method, url: selRow.url }]),
       onScan: () => scanRequest(selRow),
+      onPassiveScan: () => void runPassiveScan(app.toast),
       onCreateFinding: () => app.newFinding({ url: selRow.url, method: selRow.method, history: [selRow.id] }),
-      onCopyUrl: () => navigator.clipboard.writeText(selRow.url),
+      onRequestInBrowser: () => void openUrlInBrowser(selRow.url, app.toast),
+      onAddHostToScope: () => void updateHostScope(selRow.url, "include", app.toast),
+      onExcludeHostFromScope: () => void updateHostScope(selRow.url, "exclude", app.toast),
+      onCopyUrl: () => navigator.clipboard.writeText(selRow.url).then(() => app.toast("URL copied")),
       onCopyAsCurl: () => copyCurl(selRow.id),
-      extraTop: [highlightSubmenu(selRow)],
+      extraAnnotate: [highlightSubmenu(selRow)],
     });
   };
 
@@ -823,12 +1231,112 @@ function SiteMap({ active }: { active: boolean }) {
   const reqRawText = entry ? bodyText(entry.request) : "";
   const respRawText = entry ? rawResponse(entry) : "";
 
+  const contentsHead = (
+    <div className="st-pane-head">
+      <div className="st-pane-head-left">
+        <button
+          ref={treeSettingsBtnRef}
+          type="button"
+          className={`icon-btn tiny st-tree-settings-btn${treeSearchOpen || treeSettingsOpen || prefs.showTreeBadges || prefs.onlyIssueNodes ? " active-accent" : ""}`}
+          onClick={toggleTreeSettingsAndSearch}
+          aria-expanded={treeSettingsOpen}
+          aria-label="Tree options and search"
+          title={treeSearchOpen ? "Hide folder search bar & tree options" : "Open folder search bar & tree display options"}
+        >
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.2" />
+            <path d="M8 1.8V3.2M8 12.8V14.2M1.8 8H3.2M12.8 8H14.2M3.6 3.6L4.6 4.6M11.4 11.4L12.4 12.4M12.4 3.6L11.4 4.6M4.6 11.4L3.6 12.4" />
+          </svg>
+        </button>
+        <AnchoredPopover
+          open={treeSettingsOpen}
+          anchorRef={treeSettingsBtnRef}
+          onClose={() => setTreeSettingsOpen(false)}
+          className="st-tree-popover"
+          ariaLabel="Site map tree settings"
+        >
+          <div className="popover-head">
+            <span>Tree Options</span>
+            <button type="button" className="icon-btn tiny" onClick={() => setTreeSettingsOpen(false)} aria-label="Close">×</button>
+          </div>
+          <div className="popover-section">
+            <label className="check popover-check">
+              <input
+                type="checkbox"
+                checked={prefs.showTreeBadges}
+                onChange={(e) => updatePrefs({ showTreeBadges: e.target.checked })}
+              />
+              Show HTTP method &amp; status chips
+            </label>
+            <label className="check popover-check">
+              <input
+                type="checkbox"
+                checked={prefs.onlyIssueNodes}
+                onChange={(e) => updatePrefs({ onlyIssueNodes: e.target.checked })}
+              />
+              Only nodes with issues
+            </label>
+          </div>
+          <div className="popover-section">
+            <div className="row gap">
+              <button
+                type="button"
+                className="btn small grow"
+                onClick={() => {
+                  expandAllFolders();
+                  setTreeSettingsOpen(false);
+                }}
+              >
+                Expand all
+              </button>
+              <button
+                type="button"
+                className="btn small grow"
+                onClick={() => {
+                  collapseAllFolders();
+                  setTreeSettingsOpen(false);
+                }}
+              >
+                Collapse all
+              </button>
+            </div>
+          </div>
+        </AnchoredPopover>
+        <span className="st-pane-title">Contents</span>
+        <span className="muted small st-pane-count">
+          {rows.length} request{rows.length === 1 ? "" : "s"}
+        </span>
+      </div>
+      <div className="st-pane-head-right">
+        {importJob != null && !jobShown && (
+          <span className="muted small">
+            {importRunning ? "API import running" : "API import finished"} ·{" "}
+            <button type="button" className="link" onClick={() => setJobShown(true)}>
+              Show
+            </button>
+          </span>
+        )}
+        <button
+          type="button"
+          className="btn small"
+          disabled={!!importing || importRunning}
+          onClick={() => openImport({ source: "", graphql: false, key: 0 })}
+          title={importRunning ? "An API import is running" : "Send an API definition's operations once each and record them, without scanning"}
+        >
+          Import API…
+        </button>
+        <SiteMapSplitToggle
+          mode={prefs.viewMode}
+          issuesCount={node ? issues.length : 0}
+          onChange={(next) => updatePrefs({ viewMode: next })}
+        />
+      </div>
+    </div>
+  );
+
   const contentsPane = (
     <div className="col fill st-pane">
-      <div className="st-pane-head">
-        <span className="st-pane-title">Contents</span>
-        <span className="muted small">{rows.length} request{rows.length === 1 ? "" : "s"}</span>
-      </div>
+      {contentsHead}
       <Split id="sitemap-detail" dir="col" initial={0.42}>
         <DataTable
           rows={rows}
@@ -841,6 +1349,14 @@ function SiteMap({ active }: { active: boolean }) {
             open(e, [
               ...actions(r.url, r.id, () => scanRequest(r)),
               "-",
+              {
+                label: "Copy snippet",
+                children: [
+                  { label: "Copy URL", action: () => navigator.clipboard.writeText(r.url).then(() => app.toast("URL copied")) },
+                  { label: "Copy as cURL", action: () => copyCurl(r.id) },
+                ],
+              },
+              "-",
               highlightSubmenu(r),
               {
                 label: "Edit note in drawer",
@@ -849,7 +1365,6 @@ function SiteMap({ active }: { active: boolean }) {
                   updatePrefs({ drawerDock: "tabs", drawerPanel: "notes" });
                 },
               },
-              { label: "Copy as cURL", action: () => copyCurl(r.id) },
             ]);
           }}
           rowClass={(r) => {
@@ -862,44 +1377,52 @@ function SiteMap({ active }: { active: boolean }) {
         />
         <div className="repeater-workspace st-msg-workspace">
           <div className="repeater-panes">
-            <Split id="sitemap-msg" dir="row">
-              <HttpView
-                title="Request"
-                value={reqRawText}
-                binary={isBinary(entry?.request)}
-                target={selRow ? originOf(selRow.url) : undefined}
-                placeholder="Select a request"
-                onSendToDecoder={app.sendToDecoder}
-                onSendToComparer={app.sendToComparer}
-                onToast={app.toast}
-                contextMenu={() => siteMsgContext(false)}
-                onSelectionChange={(info) =>
-                  setSelState((s) => ({
-                    ...s,
-                    req: info,
-                    ...(info.chars > 0 ? { active: "req" } : s.resp.chars > 0 ? { active: "resp" } : { active: "req" }),
-                  }))
-                }
-              />
-              <HttpView
-                title="Response"
-                isResponse
-                value={respRawText}
-                binary={isBinary(entry?.response?.body)}
-                placeholder={entry?.entry.error ?? ""}
-                onSendToDecoder={app.sendToDecoder}
-                onSendToComparer={app.sendToComparer}
-                onToast={app.toast}
-                contextMenu={() => siteMsgContext(true)}
-                onSelectionChange={(info) =>
-                  setSelState((s) => ({
-                    ...s,
-                    resp: info,
-                    ...(info.chars > 0 ? { active: "resp" } : s.req.chars > 0 ? { active: "req" } : { active: "resp" }),
-                  }))
-                }
-              />
-            </Split>
+            <HttpPairSplit
+              splitId="sitemap-msg"
+              scopeKey="sitemap"
+              renderRequest={(switcher) => (
+                <HttpView
+                  title="Request"
+                  value={reqRawText}
+                  binary={isBinary(entry?.request)}
+                  target={selRow ? originOf(selRow.url) : undefined}
+                  placeholder="Select a request"
+                  onSendToDecoder={app.sendToDecoder}
+                  onSendToComparer={app.sendToComparer}
+                  onToast={app.toast}
+                  contextMenu={() => siteMsgContext(false)}
+                  headerExtra={switcher}
+                  onSelectionChange={(info) =>
+                    setSelState((s) => ({
+                      ...s,
+                      req: info,
+                      ...(info.chars > 0 ? { active: "req" } : s.resp.chars > 0 ? { active: "resp" } : { active: "req" }),
+                    }))
+                  }
+                />
+              )}
+              renderResponse={(switcher) => (
+                <HttpView
+                  title="Response"
+                  isResponse
+                  value={respRawText}
+                  binary={isBinary(entry?.response?.body)}
+                  placeholder={entry?.entry.error ?? ""}
+                  onSendToDecoder={app.sendToDecoder}
+                  onSendToComparer={app.sendToComparer}
+                  onToast={app.toast}
+                  contextMenu={() => siteMsgContext(true)}
+                  headerExtra={switcher}
+                  onSelectionChange={(info) =>
+                    setSelState((s) => ({
+                      ...s,
+                      resp: info,
+                      ...(info.chars > 0 ? { active: "resp" } : s.req.chars > 0 ? { active: "req" } : { active: "resp" }),
+                    }))
+                  }
+                />
+              )}
+            />
           </div>
 
           {prefs.drawerDock !== "closed" && (
@@ -1194,62 +1717,108 @@ function SiteMap({ active }: { active: boolean }) {
     </div>
   );
 
+  const activeMapFilterCount = countActiveSiteMapFilters(siteMapFilter);
+  const filterSummaryText = useMemo(() => summarizeSiteMapFilter(siteMapFilter), [siteMapFilter]);
+
   return (
     <div className="col fill">
-      <div className="toolbar">
-        <label className="check">
-          <input type="checkbox" checked={withAttacks} onChange={(e) => setWithAttacks(e.target.checked)} /> Include scanner and fuzzer requests
-        </label>
-        <label className="check" title="Hide hosts and requests the proxy refused because they're outside the engagement scope">
-          <input type="checkbox" checked={inScope} onChange={(e) => setInScope(e.target.checked)} /> In scope only
-        </label>
-        <div className="toolbar-end">
-          <span className="muted">
-            {tree.length} host{tree.length === 1 ? "" : "s"} · right-click a node to crawl or scan it
-          </span>
-          {importJob != null && !jobShown && (
-            <span className="muted">
-              {importRunning ? "API import running" : "API import finished"} ·{" "}
-              <button className="link" onClick={() => setJobShown(true)}>
-                Show
-              </button>
-            </span>
-          )}
-          <button
-            className="btn small"
-            disabled={!!importing || importRunning}
-            onClick={() => openImport({ source: "", graphql: false, key: 0 })}
-            title={importRunning ? "An API import is running" : "Send an API definition's operations once each and record them, without scanning"}
-          >
-            Import API (sends each once)…
-          </button>
-          <span className="sep" />
-          <div className="seg st-mode-switch" role="group" aria-label="Site map view mode">
-            {(["contents", "issues", "split"] as SiteMapViewMode[]).map((m) => (
+      {headerSlot &&
+        createPortal(
+          <>
+            <button
+              type="button"
+              className={`proxy-collapse-btn${filtersExpanded ? " open" : ""}${activeMapFilterCount > 0 ? " has-active" : ""}`}
+              onClick={onToggleFilters}
+              aria-expanded={filtersExpanded}
+              title={filtersExpanded ? "Collapse Site map filter bar" : "Expand Site map filter bar"}
+            >
+              <span className="proxy-collapse-arrow" aria-hidden="true">▸</span>
+              {activeMapFilterCount > 0 && (
+                <span className="proxy-filter-badge" title={`${activeMapFilterCount} active filter${activeMapFilterCount === 1 ? "" : "s"}`}>
+                  {activeMapFilterCount}
+                </span>
+              )}
+            </button>
+            {!filtersExpanded && activeMapFilterCount > 0 && (
               <button
-                key={m}
                 type="button"
-                className={prefs.viewMode === m ? "on" : ""}
-                aria-pressed={prefs.viewMode === m}
-                onClick={() => updatePrefs({ viewMode: m })}
-                title={
-                  m === "contents"
-                    ? "Show endpoint Contents only"
-                    : m === "issues"
-                      ? "Show all Issues for the selected host/path"
-                      : "Show Contents and Issues side by side"
-                }
+                className="proxy-inline-reset"
+                onClick={() => persistSiteMapFilter(DEFAULT_SITEMAP_FILTER)}
+                title="Reset Site map filter to defaults"
               >
-                {m === "contents"
-                  ? "Contents"
-                  : m === "issues"
-                    ? `Issues${node && issues.length > 0 ? ` (${issues.length})` : ""}`
-                    : "Split"}
+                Reset
               </button>
-            ))}
-          </div>
+            )}
+          </>,
+          headerSlot,
+        )}
+
+      {filtersExpanded && (
+        <div
+          className="smf-summary-bar"
+          role="button"
+          tabIndex={0}
+          onClick={() => setFilterModalOpen(true)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setFilterModalOpen(true);
+            }
+          }}
+          title="Click to open the full Site map filter (Settings mode & Script mode)"
+        >
+          <span className="smf-summary-icon" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M2 3h12l-4.5 5.2v4.3l-3 1.5V8.2L2 3z" />
+            </svg>
+          </span>
+          <span className="smf-summary-label">Site map filter:</span>
+          <span className="smf-summary-text ellipsis">{filterSummaryText}</span>
+          {siteMapFilter.mode === "script" && <span className="smf-mode-pill">Script</span>}
+          {filterEval.error && <span className="smf-err-pill" title={filterEval.error}>Error</span>}
+          <span className="smf-summary-meta muted small">
+            {filterEval.matched.length.toLocaleString()} / {filterEval.total.toLocaleString()} items · {tree.length} host{tree.length === 1 ? "" : "s"}
+          </span>
+          <button
+            type="button"
+            className="btn small"
+            onClick={(e) => {
+              e.stopPropagation();
+              setFilterModalOpen(true);
+            }}
+          >
+            Edit filter…
+          </button>
+          {activeMapFilterCount > 0 && (
+            <button
+              type="button"
+              className="btn small"
+              onClick={(e) => {
+                e.stopPropagation();
+                persistSiteMapFilter(DEFAULT_SITEMAP_FILTER);
+              }}
+            >
+              Reset
+            </button>
+          )}
         </div>
-      </div>
+      )}
+
+      <SiteMapFilterModal
+        open={filterModalOpen}
+        filter={siteMapFilter}
+        savedScripts={savedScripts}
+        previewStats={previewStats}
+        onDraftChange={setModalDraftFilter}
+        onApply={(next, closeAfter) => {
+          persistSiteMapFilter(next);
+          if (closeAfter) setFilterModalOpen(false);
+        }}
+        onSaveScript={handleSaveFilterScript}
+        onDeleteScript={handleDeleteFilterScript}
+        onClose={() => setFilterModalOpen(false)}
+      />
+
       {importing ? (
         <div className="st-import">
           <ApiWizard
@@ -1271,15 +1840,57 @@ function SiteMap({ active }: { active: boolean }) {
         </div>
       ) : (
         <Split id="sitemap" dir="row" initial={0.26}>
-          <div className="tree">
-            {tree.length === 0 && <div className="empty">No traffic yet. Crawl a target from Scans, or browse through the proxy.</div>}
-            {tree.map((n) => renderNode(n, 0))}
+          <div className="col fill st-tree-pane">
+            {treeSearchOpen && (
+              <div className="st-tree-head">
+                <div className="st-tree-search-wrap">
+                  <span className="st-tree-search-icon" aria-hidden="true">⌕</span>
+                  <input
+                    className="st-tree-search"
+                    placeholder="Filter hosts & paths…"
+                    value={treeQuery}
+                    onChange={(e) => setTreeQuery(e.target.value)}
+                    spellCheck={false}
+                  />
+                  {treeQuery && (
+                    <button
+                      type="button"
+                      className="st-tree-search-clear"
+                      onClick={() => setTreeQuery("")}
+                      aria-label="Clear tree filter"
+                      title="Clear filter"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            <div className="tree st-tree-list" role="tree" aria-label="Site map folder tree">
+              {tree.length === 0 ? (
+                <div className="empty">No traffic yet. Crawl a target from Scans, or browse through the proxy.</div>
+              ) : visibleTree.length === 0 ? (
+                <div className="empty">
+                  <span>No hosts or paths match the current tree filter.</span>
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => {
+                      setTreeQuery("");
+                      if (prefs.onlyIssueNodes) updatePrefs({ onlyIssueNodes: false });
+                    }}
+                  >
+                    Clear tree filter
+                  </button>
+                </div>
+              ) : (
+                visibleTree.map((n) => renderNode(n, 0))
+              )}
+            </div>
           </div>
           {node ? (
             prefs.viewMode === "contents" ? (
               contentsPane
-            ) : prefs.viewMode === "issues" ? (
-              issuesPane
             ) : (
               <Split id="sitemap-contents-issues" dir="row" initial={0.55}>
                 {contentsPane}
@@ -1287,7 +1898,10 @@ function SiteMap({ active }: { active: boolean }) {
               </Split>
             )
           ) : (
-            <div className="blank">Select a host or path to see its requests and issues.</div>
+            <div className="col fill st-pane">
+              {contentsHead}
+              <div className="blank">Select a host or path to see its requests and issues.</div>
+            </div>
           )}
         </Split>
       )}

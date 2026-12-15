@@ -406,6 +406,7 @@ export const TRAFFIC_HIGHLIGHT_COLORS = [
   "orange",
   "yellow",
   "green",
+  "turquoise",
   "cyan",
   "blue",
   "pink",
@@ -426,6 +427,7 @@ export function highlightColorFromTags(tags: string[] | null | undefined): Traff
     } else if (t.startsWith("highlight:")) {
       const c = t.slice(10).trim().toLowerCase();
       if (TRAFFIC_HL_SET.has(c)) return c as TrafficHighlightColor;
+      if (c === "teal" || c === "aqua" || c === "turqoise" || c === "torquoise") return "turquoise";
     }
   }
   return legacy ? "yellow" : "none";

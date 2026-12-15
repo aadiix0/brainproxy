@@ -11,6 +11,7 @@ export type OrganiserColor =
   | "orange"
   | "yellow"
   | "green"
+  | "turquoise"
   | "cyan"
   | "blue"
   | "pink"
@@ -57,6 +58,7 @@ export const ORGANISER_COLORS: readonly OrganiserColorMeta[] = [
   { id: "orange", label: "Orange", hex: "#e07b24" },
   { id: "yellow", label: "Yellow", hex: "#d4a72c" },
   { id: "green", label: "Green", hex: "#2f9e44" },
+  { id: "turquoise", label: "Turquoise", hex: "#14b8a6" },
   { id: "cyan", label: "Cyan", hex: "#15aabf" },
   { id: "blue", label: "Blue", hex: "#2f45e0" },
   { id: "pink", label: "Pink", hex: "#e598c8" },
@@ -194,6 +196,7 @@ function isColor(v: unknown): v is OrganiserColor {
     v === "orange" ||
     v === "yellow" ||
     v === "green" ||
+    v === "turquoise" ||
     v === "cyan" ||
     v === "blue" ||
     v === "pink" ||
@@ -205,6 +208,7 @@ function isColor(v: unknown): v is OrganiserColor {
 export function normalizeOrganiserColor(c?: string): OrganiserColor {
   if (!c) return "none";
   const lower = c.trim().toLowerCase();
+  if (lower === "teal" || lower === "aqua" || lower === "turqoise" || lower === "torquoise") return "turquoise";
   return isColor(lower) ? lower : "none";
 }
 

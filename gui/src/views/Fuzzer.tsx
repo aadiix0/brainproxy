@@ -9,6 +9,7 @@ import { DataTable, type Column } from "../ui/DataTable";
 import { HttpView } from "../ui/HttpView";
 import { fillHost, markable, normalizeHead, splitRaw, templateBytes, withBody } from "../ui/message";
 import { Menu, useMenu } from "../ui/Menu";
+import { HttpPairSplit } from "../ui/PaneSwitcher";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
 import { useActions } from "../ui/useActions.ts";
@@ -805,12 +806,20 @@ function RunResults({ id, active }: { id: number; active: boolean }) {
 
   const rowMenu = (r: Result, ev: React.MouseEvent) =>
     open(ev, [
-      { label: "Send to Replay", action: () => withEntry(r, toRepeater), disabled: r.history_id == null },
-      ...organiserMenuItems(app.organiser.collections, (colId) => withEntry(r, (h) => toOrganiser(h, colId))).map((it) => ({
-        ...it,
-        disabled: r.history_id == null,
-      })),
-      { label: "Send response to Diff", action: () => withEntry(r, (h) => app.sendToComparer(rawResponse(h))), disabled: r.history_id == null },
+      {
+        label: "Send to",
+        children: [
+          { label: "Send to Replay", shortcut: "Ctrl+R", action: () => withEntry(r, toRepeater), disabled: r.history_id == null },
+          ...organiserMenuItems(app.organiser.collections, (colId) => withEntry(r, (h) => toOrganiser(h, colId))).map((it) => ({
+            ...it,
+            disabled: r.history_id == null,
+          })),
+          "-",
+          { label: "Send message to Codec", action: () => withEntry(r, (h) => app.sendToDecoder(bodyText(h.request))), disabled: r.history_id == null },
+          { label: "Send response to Diff", action: () => withEntry(r, (h) => app.sendToComparer(rawResponse(h))), disabled: r.history_id == null },
+        ],
+      },
+      "-",
       { label: "Copy payload", action: () => navigator.clipboard.writeText(r.payloads) },
     ]);
 
@@ -870,17 +879,30 @@ function RunResults({ id, active }: { id: number; active: boolean }) {
           initialSort={{ key: "idx", desc: false }}
           empty={live ? "Waiting for results…" : "No results."}
         />
-        <Split id="fuzzer-msg" dir="row">
-          <HttpView title="Request" value={entry ? bodyText(entry.request) : ""} binary={isBinary(entry?.request)} placeholder={selectedRow && selectedRow.history_id == null ? "Not stored in history" : "Select a result"} />
-          <HttpView
-            title="Response"
-            isResponse
-            value={entry ? rawResponse(entry) : ""}
-            binary={isBinary(entry?.response?.body)}
-            placeholder={selectedRow?.error ?? entry?.entry.error ?? ""}
-            extra={entry?.duration_ms != null && <span className="muted">{entry.duration_ms} ms · history #{entry.id}</span>}
-          />
-        </Split>
+        <HttpPairSplit
+          splitId="fuzzer-msg"
+          scopeKey="fuzzer"
+          renderRequest={(switcher) => (
+            <HttpView
+              title="Request"
+              value={entry ? bodyText(entry.request) : ""}
+              binary={isBinary(entry?.request)}
+              placeholder={selectedRow && selectedRow.history_id == null ? "Not stored in history" : "Select a result"}
+              headerExtra={switcher}
+            />
+          )}
+          renderResponse={(switcher) => (
+            <HttpView
+              title="Response"
+              isResponse
+              value={entry ? rawResponse(entry) : ""}
+              binary={isBinary(entry?.response?.body)}
+              placeholder={selectedRow?.error ?? entry?.entry.error ?? ""}
+              extra={entry?.duration_ms != null && <span className="muted">{entry.duration_ms} ms · history #{entry.id}</span>}
+              headerExtra={switcher}
+            />
+          )}
+        />
       </Split>
       <Menu menu={menu} close={close} />
     </div>

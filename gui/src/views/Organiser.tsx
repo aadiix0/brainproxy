@@ -10,8 +10,18 @@ import { copyAsCurl } from "../ui/CurlDialog";
 import { parseCurl } from "../ui/curl";
 import { HttpView, type SelectionInfo } from "../ui/HttpView";
 import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
+import {
+  buildSaveItemContent,
+  defaultItemFilename,
+  dispatchFocusSiteMap,
+  downloadTextFile,
+  openUrlInBrowser,
+  runPassiveScan,
+  updateHostScope,
+} from "../ui/contextTools.ts";
 import { Icon } from "../ui/Icons";
 import { Menu, useMenu, type MenuItem } from "../ui/Menu";
+import { PaneSwitcher } from "../ui/PaneSwitcher";
 import { Split } from "../ui/Split";
 import { draftFromRequest } from "./manualFinding";
 import { RepeaterInspector } from "./RepeaterInspector.tsx";
@@ -495,15 +505,17 @@ export function OrganiserView() {
       {
         label: "Status",
         children: ORGANISER_STATUSES.map((s) => ({
-          label: `${!plural && single.status === s.id ? "✓ " : ""}${s.symbol} ${s.label}`,
+          label: `${s.symbol} ${s.label}`,
+          selected: !plural && single.status === s.id,
           action: () => app.setOrganiser((cur) => updateOrganiserItems(cur, targetsIds, { status: s.id })),
         })),
       },
       {
         label: "Highlight",
         children: ORGANISER_COLORS.map((c) => ({
-          label: `${!plural && single.color === c.id ? "✓ " : ""}${c.label}`,
+          label: c.label,
           swatch: c.hex || "none",
+          selected: !plural && single.color === c.id,
           action: () => app.setOrganiser((cur) => updateOrganiserItems(cur, targetsIds, { color: c.id })),
         })),
       },
@@ -539,56 +551,74 @@ export function OrganiserView() {
       },
       "-",
       {
-        label: plural ? `Send ${targetItems.length} to Replay` : "Send to Replay",
-        action: () => {
-          for (const it of targetItems) {
-            app.sendToRepeater({
-              raw: it.rawRequest,
-              target: it.target,
-              binary: it.binary,
-              title: `#${it.id} ${it.path}`.slice(0, 28),
-              notes: it.notes || undefined,
-              color: it.color !== "none" ? it.color : undefined,
-            });
-          }
-        },
+        label: "Send to",
+        children: [
+          {
+            label: plural ? `Send ${targetItems.length} to Replay` : "Send to Replay",
+            shortcut: "Ctrl+R",
+            action: () => {
+              for (const it of targetItems) {
+                app.sendToRepeater({
+                  raw: it.rawRequest,
+                  target: it.target,
+                  binary: it.binary,
+                  title: `#${it.id} ${it.path}`.slice(0, 28),
+                  notes: it.notes || undefined,
+                  color: it.color !== "none" ? it.color : undefined,
+                });
+              }
+            },
+          },
+          {
+            label: "Send to Fuzzer",
+            shortcut: "Ctrl+I",
+            disabled: plural,
+            hint: plural ? "Select a single item to fuzz" : undefined,
+            action: () =>
+              app.sendToFuzzer({
+                raw: single.rawRequest,
+                target: single.target,
+                binary: single.binary,
+              }),
+          },
+          {
+            label: "Send to Auth Analyzer",
+            disabled: plural || !single.historyId,
+            hint: plural ? "Select a single item" : !single.historyId ? "Item has no recorded history ID" : undefined,
+            action: () => {
+              if (single.historyId) {
+                app.sendToAuthAnalyzer(single.historyId);
+              }
+            },
+          },
+          "-",
+          {
+            label: "Send message to Codec",
+            action: () => app.sendToDecoder(single.rawRequest),
+          },
+          {
+            label: "Send to Diff",
+            children: [
+              {
+                label: "Send request to Diff",
+                action: () => app.sendToComparer(single.rawRequest),
+              },
+              ...(single.rawResponse
+                ? [
+                    {
+                      label: "Send response to Diff",
+                      action: () => app.sendToComparer(single.rawResponse),
+                    } as MenuItem,
+                  ]
+                : []),
+            ],
+          },
+        ],
       },
+      "-",
       {
-        label: "Send to Auth Analyzer",
-        disabled: plural || !single.historyId,
-        hint: plural ? "Select a single item" : !single.historyId ? "Item has no recorded history ID" : undefined,
-        action: () => {
-          if (single.historyId) {
-            app.sendToAuthAnalyzer(single.historyId);
-          }
-        },
-      },
-      {
-        label: "Send to Fuzzer",
-        disabled: plural,
-        hint: plural ? "Select a single item to fuzz" : undefined,
-        action: () =>
-          app.sendToFuzzer({
-            raw: single.rawRequest,
-            target: single.target,
-            binary: single.binary,
-          }),
-      },
-      {
-        label: "Send request to Diff",
-        action: () => app.sendToComparer(single.rawRequest),
-      },
-      ...(single.rawResponse
-        ? [
-            {
-              label: "Send response to Diff",
-              action: () => app.sendToComparer(single.rawResponse),
-            } as MenuItem,
-          ]
-        : []),
-      {
-        label: "Send request to Codec",
-        action: () => app.sendToDecoder(single.rawRequest),
+        label: "Passive scan selected message",
+        action: () => void runPassiveScan(app.toast),
       },
       {
         label: "Create finding…",
@@ -606,21 +636,63 @@ export function OrganiserView() {
           else updateLayout({ drawerPanel: "notes" });
         },
       },
+      ...(single.url
+        ? [
+            "-" as const,
+            {
+              label: "Request in browser",
+              disabled: plural,
+              action: () => void openUrlInBrowser(single.url, app.toast),
+            } as MenuItem,
+            {
+              label: "Add host to scope",
+              disabled: plural,
+              action: () => void updateHostScope(single.url, "include", app.toast),
+            } as MenuItem,
+            {
+              label: "Exclude host from scope",
+              disabled: plural,
+              action: () => void updateHostScope(single.url, "exclude", app.toast),
+            } as MenuItem,
+            {
+              label: "Reveal in Site Map",
+              disabled: plural,
+              action: () => {
+                app.setTab("target");
+                setTimeout(() => dispatchFocusSiteMap({ url: single.url, historyId: single.historyId ?? undefined }), 0);
+              },
+            } as MenuItem,
+          ]
+        : []),
       "-",
       {
-        label: plural ? `Copy URLs (${targetItems.length})` : "Copy URL",
-        action: () => {
-          const text = targetItems.map((i) => i.url).filter(Boolean).join("\n");
-          navigator.clipboard?.writeText(text).then(
-            () => app.toast(plural ? `Copied ${targetItems.length} URLs` : "URL copied"),
-            () => app.toast("Could not copy URL", "error"),
-          );
-        },
+        label: "Copy snippet",
+        children: [
+          {
+            label: plural ? `Copy URLs (${targetItems.length})` : "Copy URL",
+            action: () => {
+              const text = targetItems.map((i) => i.url).filter(Boolean).join("\n");
+              navigator.clipboard?.writeText(text).then(
+                () => app.toast(plural ? `Copied ${targetItems.length} URLs` : "URL copied"),
+                () => app.toast("Could not copy URL", "error"),
+              );
+            },
+          },
+          {
+            label: "Copy as cURL",
+            disabled: plural,
+            action: () => copyAsCurl(single.rawRequest, single.target, single.binary, app.toast),
+          },
+        ],
       },
       {
-        label: "Copy as cURL",
+        label: "Save item…",
         disabled: plural,
-        action: () => copyAsCurl(single.rawRequest, single.target, single.binary, app.toast),
+        action: () => {
+          const fname = defaultItemFilename(single.url || single.target, `organiser-${single.id}.http`);
+          downloadTextFile(fname, buildSaveItemContent(single.rawRequest, single.rawResponse));
+          app.toast(`Saved ${fname}`);
+        },
       },
       "-",
       {
@@ -649,45 +721,12 @@ export function OrganiserView() {
   const filtersActive = isFilterActive(filters);
 
   const paneSwitcher = (
-    <div className="seg pane-switcher" role="group" aria-label="Pane layout">
-      {layout.paneLayout === "single" && (
-        <button
-          type="button"
-          className="pane-flip-btn"
-          onClick={() => setSinglePane((p) => (p === "req" ? "resp" : "req"))}
-          title="Switch between Request and Response panes"
-        >
-          {singlePane === "req" ? "Request → Resp" : "Response → Req"}
-        </button>
-      )}
-      <button
-        type="button"
-        className={layout.paneLayout === "side" ? "on" : ""}
-        onClick={() => updateLayout({ paneLayout: "side" })}
-        title="Side-by-side panes"
-        aria-label="Side-by-side layout"
-      >
-        ||
-      </button>
-      <button
-        type="button"
-        className={layout.paneLayout === "stack" ? "on" : ""}
-        onClick={() => updateLayout({ paneLayout: "stack" })}
-        title="Top / bottom stacked panes"
-        aria-label="Top / bottom layout"
-      >
-        =
-      </button>
-      <button
-        type="button"
-        className={layout.paneLayout === "single" ? "on" : ""}
-        onClick={() => updateLayout({ paneLayout: "single" })}
-        title="Single / tabbed pane mode"
-        aria-label="Single pane layout"
-      >
-        ■
-      </button>
-    </div>
+    <PaneSwitcher
+      layout={layout.paneLayout}
+      onChange={(next) => updateLayout({ paneLayout: next })}
+      singlePane={singlePane}
+      onFlipSingle={() => setSinglePane((p) => (p === "req" ? "resp" : "req"))}
+    />
   );
 
   const organiserMsgContext = (isResponse: boolean) => {
@@ -715,14 +754,29 @@ export function OrganiserView() {
         activeItem.historyId != null
           ? () => app.sendToAccess([{ id: activeItem.historyId!, method: activeItem.method, url: activeItem.url }])
           : undefined,
+      onPassiveScan: () => void runPassiveScan(app.toast),
       onCreateFinding: () =>
         app.newFinding({
           url: activeItem.url,
           method: activeItem.method,
           history: activeItem.historyId != null ? [activeItem.historyId] : [],
         }),
+      onRequestInBrowser: activeItem.url ? () => void openUrlInBrowser(activeItem.url, app.toast) : undefined,
+      onAddHostToScope: activeItem.url ? () => void updateHostScope(activeItem.url, "include", app.toast) : undefined,
+      onExcludeHostFromScope: activeItem.url ? () => void updateHostScope(activeItem.url, "exclude", app.toast) : undefined,
+      onRevealInSiteMap: activeItem.url
+        ? () => {
+            app.setTab("target");
+            setTimeout(() => dispatchFocusSiteMap({ url: activeItem.url, historyId: activeItem.historyId ?? undefined }), 0);
+          }
+        : undefined,
       onCopyUrl: () => navigator.clipboard?.writeText(activeItem.url).then(() => app.toast("URL copied")),
       onCopyAsCurl: () => copyAsCurl(activeItem.rawRequest, activeItem.target, activeItem.binary, app.toast),
+      onSaveItem: () => {
+        const fname = defaultItemFilename(activeItem.url, `organiser-${activeItem.id}.http`);
+        downloadTextFile(fname, buildSaveItemContent(activeItem.rawRequest, activeItem.rawResponse));
+        app.toast(`Saved ${fname}`);
+      },
       highlight: {
         current: activeItem.color,
         colors: ORGANISER_COLORS,

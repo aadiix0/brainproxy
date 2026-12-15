@@ -42,12 +42,26 @@ export function pwnfoxSetArgs(patch: Partial<PwnFoxSettings>): string[] {
   return args;
 }
 
+const TURQUOISE_ALIASES = new Set([
+  "teal",
+  "aqua",
+  "turqoise",
+  "torquoise",
+  "turquois",
+  "light_blue",
+  "lightblue",
+  "light-blue",
+  "#00c79a",
+  "#14b8a6",
+  "#37adff",
+]);
+
 /** Normalizes a PwnFox color string if it is a supported color name; otherwise null. */
 export function pwnfoxColor(color: string | null | undefined): string | null {
   if (!color) return null;
   const c = color.trim().toLowerCase();
   if (COLOR_SET.has(c)) return c;
-  if (c === "teal" || c === "aqua" || c === "turqoise") return "turquoise";
+  if (TURQUOISE_ALIASES.has(c)) return "turquoise";
   return null;
 }
 

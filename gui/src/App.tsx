@@ -32,6 +32,7 @@ import { formatChord, isMac } from "./ui/chords.ts";
 import { useActions, useOverrides, useShortcuts, withKey } from "./ui/useActions.ts";
 import { Palette } from "./ui/Palette";
 import { baseName } from "./views/deleteProject";
+import { displayEngagementTitle } from "./views/projectPath";
 import { openableRecents } from "./views/recentProjects";
 import { closeQuestion, stopAllCalls } from "./views/replayCalls";
 import { onCloseRequested } from "./quit";
@@ -495,13 +496,21 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
   const navItem = (t: NavItem) => {
     const chord = bindingOf({ id: `go.${t.id}`, title: t.label, group: "Go to", keys: t.keys }, overrides);
     const key = chord ? formatChord(chord, MAC) : "";
+    const glowSeq = app.glowingTabs[t.id] ?? 0;
+    const isGlowing = glowSeq > 0 && app.tab !== t.id;
     return (
-    <button key={t.id} className={`nav-item ${app.tab === t.id ? "on" : ""}`} onClick={() => app.setTab(t.id)} title={collapsed ? withKey(t.label, key) : key || undefined}>
-      <Icon name={t.icon} />
-      <span className="nav-label">{t.label}</span>
-      {t.id === "repeater" && app.repeater.length > 0 && <span className="count">{app.repeater.length}</span>}
-      {t.id === "organiser" && app.organiser.items.length > 0 && <span className="count">{app.organiser.items.length}</span>}
-    </button>
+      <button
+        key={t.id}
+        className={`nav-item${app.tab === t.id ? " on" : ""}${isGlowing ? " nav-glow" : ""}`}
+        data-glow-seq={isGlowing ? glowSeq : undefined}
+        onClick={() => app.setTab(t.id)}
+        title={collapsed ? withKey(t.label, key) : key || undefined}
+      >
+        <Icon name={t.icon} />
+        <span className="nav-label">{t.label}</span>
+        {t.id === "repeater" && app.repeater.length > 0 && <span className="count">{app.repeater.length}</span>}
+        {t.id === "organiser" && app.organiser.items.length > 0 && <span className="count">{app.organiser.items.length}</span>}
+      </button>
     );
   };
 
@@ -533,27 +542,14 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
               <Icon name={collapsed ? "expand" : "collapse"} size={15} />
             </button>
           </div>
-          <span className="project" title={app.project}>
-            {app.temp ? engName || "Temporary engagement" : app.project.split("/").pop()}
+          <span className="project">
+            {displayEngagementTitle(engName, app.project, Boolean(app.temp))}
           </span>
           {app.temp && (
             <button className="chip temp" onClick={save} title={tempTitle}>
               {app.temp.ramBacked ? "temp · in memory" : "temp · on disk"}
             </button>
           )}
-          <div className="scope">
-            {scope == null ? null : scope.length === 0 ? (
-              <span className="chip warn" title="Nothing can be sent until engagement start sets the targets">
-                no engagement scope
-              </span>
-            ) : (
-              scope.map((s, i) => (
-                <span key={`${s}-${i}`} className="chip" title="Engagement scope (write-once)">
-                  {s}
-                </span>
-              ))
-            )}
-          </div>
         </div>
         <div className="top-spacer" data-tauri-drag-region />
         <div className="top-right">

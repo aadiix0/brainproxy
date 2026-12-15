@@ -23,8 +23,17 @@ import { normalizeHead, withBody } from "./message";
 import { define, matches } from "./actions.ts";
 import { chordOf, isMac } from "./chords.ts";
 import { AnchoredPopover } from "./AnchoredPopover";
-import { Menu, useMenu, type MenuItem } from "./Menu";
-import { cleanMenuSeparators } from "./httpContextMenu.ts";
+import { Menu, useMenu, type MenuEntry } from "./Menu";
+import { mergeCategoryMenus } from "./httpContextMenu.ts";
+import {
+  buildSaveItemContent,
+  defaultItemFilename,
+  downloadTextFile,
+  fetchOobPayload,
+  openUrlInBrowser,
+  pickTextFile,
+  urlEncodeKeyChar,
+} from "./contextTools.ts";
 import { detectBodyLanguage, findFoldableBlocks, tokenizeBodyLine, type BodyLang } from "./prettyBlocks.ts";
 import { extractMessageParts, formatPrettyBody, replaceMessageBody } from "./prettyBody.ts";
 import {
@@ -430,7 +439,7 @@ export function HttpView(p: {
   /** Marks this pane as a Response box so the Render tab always appears beside Hex. */
   isResponse?: boolean;
   /** Optional endpoint-level context menu items prepended when right-clicking inside the message pane. */
-  contextMenu?: (ctx: { selection: string; text: string; isResponse: boolean }) => (MenuItem | "-")[];
+  contextMenu?: (ctx: { selection: string; text: string; isResponse: boolean }) => MenuEntry[];
   onToast?: (msg: string, kind?: "info" | "error") => void;
 }) {
   const [mode, setMode] = useState<Mode>(p.opensIn ?? "pretty");
@@ -448,9 +457,12 @@ export function HttpView(p: {
   };
 
   const [query, setQuery] = useState(p.highlight ?? "");
-  useEffect(() => setQuery(p.highlight ?? ""), [p.highlight]);
   const [searchOpen, setSearchOpen] = useState(Boolean(p.highlight));
-  const isSearchVisible = searchOpen || Boolean(query);
+  useEffect(() => {
+    setQuery(p.highlight ?? "");
+    if (p.highlight) setSearchOpen(true);
+  }, [p.highlight]);
+  const isSearchVisible = searchOpen;
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [regexMode, setRegexMode] = useState(false);
   const [activeHit, setActiveHit] = useState(0);
@@ -460,6 +472,8 @@ export function HttpView(p: {
   const [showSearchHelp, setShowSearchHelp] = useState(false);
   const [pasteUrlOpen, setPasteUrlOpen] = useState(false);
   const [pasteUrlVal, setPasteUrlVal] = useState("");
+  const [urlEncodeAsYouType, setUrlEncodeAsYouType] = useState(false);
+  const [responsePreviewOpen, setResponsePreviewOpen] = useState(false);
   const [collapsedLines, setCollapsedLines] = useState<Record<number, boolean>>({});
   const [selectionInfo, setSelectionInfo] = useState<SelectionInfo>({ text: "", start: 0, end: 0, chars: 0, bytes: 0 });
   const [gutterHeights, setGutterHeights] = useState<number[] | null>(null);
@@ -525,6 +539,63 @@ export function HttpView(p: {
     }
   }, [p.onChange, p.onToast, commitEditorValue]);
 
+  const insertTextAtCursor = useCallback(
+    (inserted: string) => {
+      const el = editor.current;
+      if (!el || !p.onChange) return;
+      const a = el.selectionStart ?? el.value.length;
+      const b = el.selectionEnd ?? a;
+      const value = el.value;
+      commitEditorValue(value.slice(0, a) + inserted + value.slice(b));
+      requestAnimationFrame(() => {
+        el.focus();
+        const caret = a + inserted.length;
+        el.setSelectionRange(caret, caret);
+      });
+    },
+    [p.onChange, commitEditorValue],
+  );
+
+  const cutSelection = useCallback(() => {
+    const el = editor.current;
+    if (!el || !p.onChange || el.selectionStart === el.selectionEnd) return;
+    const { selectionStart: a, selectionEnd: b, value } = el;
+    const cut = value.slice(a, b);
+    copyText(cut, p.onToast, "Cut to clipboard");
+    commitEditorValue(value.slice(0, a) + value.slice(b));
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(a, a);
+    });
+  }, [p.onChange, p.onToast, commitEditorValue]);
+
+  const pasteFromClipboard = useCallback(async () => {
+    if (!p.onChange) return;
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip != null) insertTextAtCursor(clip);
+    } catch {
+      p.onToast?.("Clipboard read blocked — press Ctrl+V / ⌘V in the editor", "error");
+    }
+  }, [p.onChange, p.onToast, insertTextAtCursor]);
+
+  const insertOobPayload = useCallback(async () => {
+    if (!p.onChange) return;
+    const reqUrl = !isResponse ? extractRequestUrl(text, p.target) : p.target;
+    const res = await fetchOobPayload(reqUrl || p.target, p.onToast);
+    if (!res) return;
+    insertTextAtCursor(res.text);
+    p.onToast?.(`Inserted OOB payload${res.token ? ` (${res.token})` : ""}`, "info");
+  }, [p.onChange, p.target, p.onToast, isResponse, text, insertTextAtCursor]);
+
+  const pasteFromFile = useCallback(async () => {
+    if (!p.onChange) return;
+    const content = await pickTextFile();
+    if (content == null) return;
+    insertTextAtCursor(content);
+    p.onToast?.(`Pasted ${content.length} characters from file`, "info");
+  }, [p.onChange, p.onToast, insertTextAtCursor]);
+
   const tooBig = text.length > RENDER_CAP && !big;
   const rendered = useMemo(
     () => (view === "render" && !tooBig && text.trim() ? renderable(normalizeHead(p.value)) : null),
@@ -561,9 +632,10 @@ export function HttpView(p: {
   const [all, setAll] = useState(false);
   useEffect(() => setAll(false), [text]);
 
+  const activeQuery = isSearchVisible ? query : "";
   const searchResult = useMemo(
-    () => findSearchMatches(shown, query, { caseSensitive, regex: regexMode }),
-    [shown, query, caseSensitive, regexMode],
+    () => findSearchMatches(shown, activeQuery, { caseSensitive, regex: regexMode }),
+    [shown, activeQuery, caseSensitive, regexMode],
   );
   const hitRanges = searchResult.ranges;
 
@@ -971,20 +1043,245 @@ export function HttpView(p: {
       ? (el && el.selectionStart < el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : "")
       : (insideRo ? domSel.toString() : "");
 
-    const items: (MenuItem | "-")[] = [];
     const endpointItems = p.contextMenu?.({ selection: sel, text, isResponse }) ?? [];
-    if (endpointItems.length > 0) {
-      items.push(...endpointItems, "-");
+    const additions: MenuEntry[] = [];
+
+    // Browser actions (when not already supplied by the parent view)
+    const browserAdditions: MenuEntry[] = [];
+    if (!isResponse && text.trim()) {
+      const reqUrl = extractRequestUrl(text, p.target);
+      if (reqUrl && /^https?:\/\//i.test(reqUrl)) {
+        browserAdditions.push({
+          label: "Request in browser",
+          action: () => void openUrlInBrowser(reqUrl, p.onToast),
+        });
+      }
     }
+    if (isResponse && text.trim()) {
+      browserAdditions.push({
+        label: "Open response in browser",
+        action: () => setResponsePreviewOpen(true),
+      });
+    }
+    if (browserAdditions.length > 0) {
+      additions.push(...browserAdditions, "-");
+    }
+
+    // Copy, Codec/Diff & File actions
     if (sel) {
-      items.push({ label: "Copy selection", action: () => copyText(sel, p.onToast, "Selection copied") });
+      additions.push({
+        label: "Copy selection",
+        shortcut: "Ctrl+C",
+        action: () => copyText(sel, p.onToast, "Selection copied"),
+      });
+    }
+    if (text.trim()) {
+      additions.push({
+        label: "Copy prettified",
+        shortcut: "Ctrl+Alt+C",
+        action: () => copyText(prettyFormatMessage(text), p.onToast, "Prettified message copied"),
+      });
+    }
+    additions.push({
+      label: "Copy entire message",
+      action: () => copyText(text, p.onToast, "Message copied"),
+    });
+    const copyMoreChildren: MenuEntry[] = [];
+    if (!isResponse && text.trim()) {
+      const reqUrl = extractRequestUrl(text, p.target);
+      if (reqUrl) {
+        copyMoreChildren.push({
+          label: "Copy URL",
+          action: () => copyText(reqUrl, p.onToast, "URL copied"),
+        });
+      }
+    }
+    if (parts.head) {
+      copyMoreChildren.push({ label: "Copy headers", action: () => copyText(parts.head, p.onToast, "Headers copied") });
     }
     if (parts.body) {
-      items.push({ label: "Copy body", action: () => copyText(isPrettyBody && !editable ? shown : parts.body, p.onToast, "Body copied") });
+      copyMoreChildren.push({
+        label: "Copy body",
+        action: () => copyText(isPrettyBody && !editable ? shown : parts.body, p.onToast, "Body copied"),
+      });
     }
-    items.push({ label: "Copy entire message", action: () => copyText(text, p.onToast, "Message copied") });
+    if (!isResponse && text.trim()) {
+      if (copyMoreChildren.length > 0) copyMoreChildren.push("-");
+      copyMoreChildren.push(
+        { label: "Copy as fetch()", tag: "JS", action: () => copyText(toFetchSnippet(text, p.target), p.onToast, "fetch() copied") },
+        { label: "Copy as Python requests", tag: "Py", action: () => copyText(toPythonRequestsSnippet(text, p.target), p.onToast, "Python snippet copied") },
+        { label: "Copy as HTTPie", action: () => copyText(toHttpieSnippet(text, p.target), p.onToast, "HTTPie command copied") },
+      );
+    }
+    if (copyMoreChildren.length > 0) {
+      additions.push({ label: "Copy snippet", children: copyMoreChildren });
+    }
     if (sel) {
-      items.push({
+      additions.push({
+        label: "Save selected text to file…",
+        action: () => {
+          downloadTextFile("selection.txt", sel);
+          p.onToast?.("Saved selection to file", "info");
+        },
+      });
+    }
+    if (text.trim()) {
+      additions.push({
+        label: "Save item…",
+        action: () => {
+          const reqUrl = !isResponse ? extractRequestUrl(text, p.target) : p.target;
+          const fname = defaultItemFilename(reqUrl, isResponse ? "response.http" : "request.http");
+          downloadTextFile(fname, buildSaveItemContent(text));
+          p.onToast?.(`Saved ${fname}`, "info");
+        },
+      });
+    }
+    if (editable && p.onChange) {
+      additions.push({
+        label: "Paste text from file…",
+        action: () => void pasteFromFile(),
+      });
+    }
+
+    if (p.onSendToDecoder || p.onSendToComparer) {
+      const sendCodecDiffChildren: MenuEntry[] = [];
+      if (p.onSendToDecoder) {
+        sendCodecDiffChildren.push({
+          label: sel ? "Send selection to Codec" : "Send message to Codec",
+          action: () => p.onSendToDecoder!(sel || text),
+        });
+      }
+      if (p.onSendToComparer) {
+        sendCodecDiffChildren.push({
+          label: sel ? "Send selection to Diff" : "Send message to Diff",
+          action: () => p.onSendToComparer!(sel || text),
+        });
+      }
+      additions.push({ label: "Send to", children: sendCodecDiffChildren });
+    }
+
+    // Editable Transform & Request actions
+    if (editable && p.onChange) {
+      const noSelHint = hasEdSel ? undefined : "Select text in the editor first";
+      additions.push(
+        "-",
+        {
+          label: "Insert OOB Collaborator payload",
+          action: () => void insertOobPayload(),
+        },
+        {
+          label: "Encode / Decode",
+          children: [
+            {
+              label: "Encode selection",
+              disabled: !hasEdSel,
+              hint: noSelHint,
+              children: [
+                { label: "URL (%XX)", action: () => transformSelection(encodeAll) },
+                { label: "URL (encodeURIComponent)", action: () => transformSelection((s) => encodeCodec("url", s)) },
+                { label: "Base64", action: () => transformSelection((s) => encodeCodec("base64", s)) },
+                { label: "Base64URL", action: () => transformSelection((s) => encodeCodec("base64url", s)) },
+                { label: "Hex", action: () => transformSelection((s) => encodeCodec("hex", s)) },
+                { label: "ASCII Hex (\\xXX)", action: () => transformSelection((s) => encodeCodec("ascii-hex", s)) },
+                { label: "HTML entities", action: () => transformSelection((s) => encodeCodec("html", s)) },
+                { label: "Unicode escapes (\\uXXXX)", action: () => transformSelection((s) => encodeCodec("unicode", s)) },
+                { label: "Gzip → Base64", action: () => void transformSelectionAsync(gzipEncodeBase64) },
+              ],
+            },
+            {
+              label: "Decode selection",
+              disabled: !hasEdSel,
+              hint: noSelHint,
+              children: [
+                { label: "URL", action: () => transformSelection((s) => decode(s, true)) },
+                { label: "Base64", action: () => transformSelection((s) => decodeCodec("base64", s)) },
+                { label: "Base64URL", action: () => transformSelection((s) => decodeCodec("base64url", s)) },
+                { label: "Hex", action: () => transformSelection((s) => decodeCodec("hex", s)) },
+                { label: "ASCII Hex (\\xXX)", action: () => transformSelection((s) => decodeCodec("ascii-hex", s)) },
+                { label: "HTML entities", action: () => transformSelection((s) => decodeCodec("html", s)) },
+                { label: "Unicode escapes", action: () => transformSelection((s) => decodeCodec("unicode", s)) },
+                { label: "Gunzip (from Base64/raw)", action: () => void transformSelectionAsync(gzipDecodeFromText) },
+              ],
+            },
+            {
+              label: "Hash selection",
+              disabled: !hasEdSel,
+              hint: noSelHint,
+              children: [
+                { label: "MD5 (in-place)", action: () => transformSelection(md5Hex) },
+                { label: "SHA-1 (in-place)", action: () => void transformSelectionAsync((s) => digestHex("SHA-1", s)) },
+                { label: "SHA-256 (in-place)", action: () => void transformSelectionAsync((s) => digestHex("SHA-256", s)) },
+                { label: "SHA-512 (in-place)", action: () => void transformSelectionAsync((s) => digestHex("SHA-512", s)) },
+              ],
+            },
+            "-",
+            {
+              label: "URL-encode as you type",
+              toggle: {
+                checked: urlEncodeAsYouType,
+                onToggle: () => {
+                  setUrlEncodeAsYouType((prev) => {
+                    const next = !prev;
+                    p.onToast?.(
+                      next ? "URL-encode as you type enabled" : "URL-encode as you type disabled",
+                      "info",
+                    );
+                    return next;
+                  });
+                },
+              },
+            },
+          ],
+        },
+      );
+
+      if (p.allowRequestTools !== false && !isResponse) {
+        additions.push(
+          "-",
+          {
+            label: "Change request method (GET ↔ POST)",
+            action: () => p.onChange!(withBody(toggleRequestMethod(text), p.value)),
+          },
+          {
+            label: "Convert body format",
+            children: [
+              { label: "application/x-www-form-urlencoded", action: () => p.onChange!(withBody(convertBodyFormat(text, "urlencoded"), p.value)) },
+              { label: "application/json", action: () => p.onChange!(withBody(convertBodyFormat(text, "json"), p.value)) },
+              { label: "multipart/form-data", action: () => p.onChange!(withBody(convertBodyFormat(text, "multipart"), p.value)) },
+            ],
+          },
+          {
+            label: "Update Content-Length",
+            action: () => p.onChange!(withBody(updateContentLengthHeader(text), p.value)),
+          },
+          {
+            label: "Paste host / URL as request…",
+            action: () => {
+              setPasteUrlVal("");
+              setPasteUrlOpen(true);
+            },
+          },
+        );
+      }
+    }
+
+    // Edit actions (Cut / Copy / Paste / Search for selection)
+    const editItems: MenuEntry[] = [];
+    if (p.onChange && !editable) {
+      editItems.push({
+        label: "Switch to Pretty mode to edit",
+        hint: "Hex view is read-only",
+        action: () => setMode("pretty"),
+      });
+    } else if (editable && p.onChange) {
+      editItems.push(
+        { label: "Cut", shortcut: "Ctrl+X", disabled: !hasEdSel, action: cutSelection },
+        { label: "Copy", shortcut: "Ctrl+C", disabled: !sel, action: () => copyText(sel, p.onToast, "Copied") },
+        { label: "Paste", shortcut: "Ctrl+V", action: () => void pasteFromClipboard() },
+      );
+    }
+    if (sel) {
+      editItems.push({
         label: "Search for selection",
         action: () => {
           setQuery(sel);
@@ -992,114 +1289,11 @@ export function HttpView(p: {
         },
       });
     }
-    if (p.onSendToDecoder) {
-      items.push({
-        label: sel ? "Send selection to Codec" : "Send message to Codec",
-        action: () => p.onSendToDecoder!(sel || text),
-      });
-    }
-    if (p.onSendToComparer) {
-      items.push({
-        label: sel ? "Send selection to Diff" : "Send message to Diff",
-        action: () => p.onSendToComparer!(sel || text),
-      });
+    if (editItems.length > 0) {
+      additions.push("-", ...editItems);
     }
 
-    if (p.onChange && !editable) {
-      items.push("-");
-      items.push({
-        label: "Switch to Pretty mode to edit",
-        hint: "Hex view is read-only",
-        action: () => setMode("pretty"),
-      });
-    } else if (editable && p.onChange) {
-      const noSelHint = hasEdSel ? undefined : "Select text in the editor first";
-      items.push("-");
-      items.push({
-        label: "Encode selection",
-        disabled: !hasEdSel,
-        hint: noSelHint,
-        children: [
-          { label: "URL (%XX)", action: () => transformSelection(encodeAll) },
-          { label: "URL (encodeURIComponent)", action: () => transformSelection((s) => encodeCodec("url", s)) },
-          { label: "Base64", action: () => transformSelection((s) => encodeCodec("base64", s)) },
-          { label: "Base64URL", action: () => transformSelection((s) => encodeCodec("base64url", s)) },
-          { label: "Hex", action: () => transformSelection((s) => encodeCodec("hex", s)) },
-          { label: "ASCII Hex (\\xXX)", action: () => transformSelection((s) => encodeCodec("ascii-hex", s)) },
-          { label: "HTML entities", action: () => transformSelection((s) => encodeCodec("html", s)) },
-          { label: "Unicode escapes (\\uXXXX)", action: () => transformSelection((s) => encodeCodec("unicode", s)) },
-          { label: "Gzip → Base64", action: () => void transformSelectionAsync(gzipEncodeBase64) },
-        ],
-      });
-      items.push({
-        label: "Decode selection",
-        disabled: !hasEdSel,
-        hint: noSelHint,
-        children: [
-          { label: "URL", action: () => transformSelection((s) => decode(s, true)) },
-          { label: "Base64", action: () => transformSelection((s) => decodeCodec("base64", s)) },
-          { label: "Base64URL", action: () => transformSelection((s) => decodeCodec("base64url", s)) },
-          { label: "Hex", action: () => transformSelection((s) => decodeCodec("hex", s)) },
-          { label: "ASCII Hex (\\xXX)", action: () => transformSelection((s) => decodeCodec("ascii-hex", s)) },
-          { label: "HTML entities", action: () => transformSelection((s) => decodeCodec("html", s)) },
-          { label: "Unicode escapes", action: () => transformSelection((s) => decodeCodec("unicode", s)) },
-          { label: "Gunzip (from Base64/raw)", action: () => void transformSelectionAsync(gzipDecodeFromText) },
-        ],
-      });
-      items.push({
-        label: "Hash selection",
-        disabled: !hasEdSel,
-        hint: noSelHint,
-        children: [
-          { label: "MD5 (in-place)", action: () => transformSelection(md5Hex) },
-          { label: "SHA-1 (in-place)", action: () => void transformSelectionAsync((s) => digestHex("SHA-1", s)) },
-          { label: "SHA-256 (in-place)", action: () => void transformSelectionAsync((s) => digestHex("SHA-256", s)) },
-          { label: "SHA-512 (in-place)", action: () => void transformSelectionAsync((s) => digestHex("SHA-512", s)) },
-        ],
-      });
-
-      if (p.allowRequestTools !== false && !isResponse) {
-        items.push("-");
-        items.push({
-          label: "Change request method (GET ↔ POST)",
-          action: () => p.onChange!(withBody(toggleRequestMethod(text), p.value)),
-        });
-        items.push({
-          label: "Convert body format",
-          children: [
-            { label: "application/x-www-form-urlencoded", action: () => p.onChange!(withBody(convertBodyFormat(text, "urlencoded"), p.value)) },
-            { label: "application/json", action: () => p.onChange!(withBody(convertBodyFormat(text, "json"), p.value)) },
-            { label: "multipart/form-data", action: () => p.onChange!(withBody(convertBodyFormat(text, "multipart"), p.value)) },
-          ],
-        });
-        items.push({
-          label: "Update Content-Length",
-          action: () => p.onChange!(withBody(updateContentLengthHeader(text), p.value)),
-        });
-        items.push({
-          label: "Paste URL as request…",
-          action: () => {
-            setPasteUrlVal("");
-            setPasteUrlOpen(true);
-          },
-        });
-      }
-    }
-
-    if (!isResponse) {
-      items.push("-");
-      items.push({
-        label: "Copy URL / Snippet",
-        children: [
-          { label: "Copy request URL", action: () => copyText(extractRequestUrl(text, p.target), p.onToast, "URL copied") },
-          { label: "Copy as fetch()", action: () => copyText(toFetchSnippet(text, p.target), p.onToast, "fetch() copied") },
-          { label: "Copy as Python requests", action: () => copyText(toPythonRequestsSnippet(text, p.target), p.onToast, "Python snippet copied") },
-          { label: "Copy as HTTPie", action: () => copyText(toHttpieSnippet(text, p.target), p.onToast, "HTTPie command copied") },
-        ],
-      });
-    }
-
-    openMenu(e, cleanMenuSeparators(items));
+    openMenu(e, mergeCategoryMenus(endpointItems, additions));
   };
 
   const applyPasteUrl = () => {
@@ -1149,122 +1343,23 @@ export function HttpView(p: {
           </div>
         )}
 
-        {view !== "hex" && view !== "render" && (
-          <div className="seg" aria-label="Editor display toggles">
-            <button
-              type="button"
-              className={prefs.wrap ? "on" : ""}
-              onClick={() => updatePrefs({ wrap: !prefs.wrap })}
-              title={prefs.wrap ? "Word wrap is ON (click for horizontal scroll)" : "Word wrap is OFF (click to wrap lines)"}
-              aria-pressed={prefs.wrap}
-            >
-              ↩
-            </button>
-            <button
-              type="button"
-              className={prefs.showWs ? "on" : ""}
-              onClick={() => updatePrefs({ showWs: !prefs.showWs })}
-              title="Show non-printable and whitespace characters (spaces, tabs, CR/LF)"
-              aria-pressed={prefs.showWs}
-            >
-              \n
-            </button>
-            <button
-              ref={optionsBtnRef}
-              type="button"
-              className={showOptionsMenu ? "on" : ""}
-              onClick={() => setShowOptionsMenu((v) => !v)}
-              title="Editor display and formatting options"
-              aria-expanded={showOptionsMenu}
-              aria-label="Editor options"
-            >
-              ≡
-            </button>
-            <AnchoredPopover
-              open={showOptionsMenu}
-              anchorRef={optionsBtnRef}
-              onClose={() => setShowOptionsMenu(false)}
-              className="editor-opts-popover"
-              ariaLabel="Editor options"
-            >
-              <div className="popover-head">
-                <span>Editor Options</span>
-                <button type="button" className="icon-btn tiny" onClick={() => setShowOptionsMenu(false)} aria-label="Close">×</button>
-              </div>
-              <div className="popover-section">
-                <div className="popover-field-row">
-                  <span className="label">Font size</span>
-                  <div className="seg">
-                    {[11, 12, 13, 14, 15].map((sz) => (
-                      <button key={sz} type="button" className={prefs.fontSize === sz ? "on" : ""} onClick={() => updatePrefs({ fontSize: sz })}>
-                        {sz}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <label className="check popover-check">
-                  <input type="checkbox" checked={prefs.wrap} onChange={(e) => updatePrefs({ wrap: e.target.checked })} />
-                  Word wrap lines
-                </label>
-                <label className="check popover-check">
-                  <input type="checkbox" checked={prefs.showWs} onChange={(e) => updatePrefs({ showWs: e.target.checked })} />
-                  Show whitespace / non-printable chars
-                </label>
-                <label className="check popover-check">
-                  <input type="checkbox" checked={prefs.autoScrollMatch} onChange={(e) => updatePrefs({ autoScrollMatch: e.target.checked })} />
-                  Auto-scroll to first search match
-                </label>
-              </div>
-              {editable && p.onChange && (
-                <div className="popover-section">
-                  <div className="popover-section-title">Quick Message Actions</div>
-                  <div className="col gap-xs">
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() => {
-                        p.onChange!(withBody(prettyFormatMessage(text, true), p.value));
-                        setShowOptionsMenu(false);
-                      }}
-                    >
-                      Format / Pretty-print body
-                    </button>
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() => {
-                        const hasCrlf = /\r\n/.test(p.value);
-                        p.onChange!(hasCrlf ? p.value.replace(/\r\n/g, "\n") : p.value.replace(/\n/g, "\r\n"));
-                        setShowOptionsMenu(false);
-                      }}
-                    >
-                      Toggle CRLF ↔ LF line endings
-                    </button>
-                    {!isResponse && (
-                      <button
-                        type="button"
-                        className="btn small"
-                        onClick={() => {
-                          p.onChange!(withBody(updateContentLengthHeader(text), p.value));
-                          setShowOptionsMenu(false);
-                        }}
-                      >
-                        Update Content-Length
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-            </AnchoredPopover>
-          </div>
-        )}
-
         <div className="toolbar-end">
+          {editable && urlEncodeAsYouType && (
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => setUrlEncodeAsYouType(false)}
+              title="URL-encode as you type is ON — click to turn off"
+            >
+              %XX typing ON
+            </button>
+          )}
+          {p.extra}
           <button
             type="button"
-            className={`icon-btn tiny${isSearchVisible ? " active-accent" : ""}`}
+            className={`icon-btn tiny msg-search-btn${isSearchVisible ? " active-accent" : ""}`}
             onClick={() => {
-              if (isSearchVisible && !query) {
+              if (isSearchVisible) {
                 setSearchOpen(false);
               } else {
                 setSearchOpen(true);
@@ -1274,22 +1369,121 @@ export function HttpView(p: {
                 }, 20);
               }
             }}
-            title="Search message (⌘/Ctrl+F)"
+            title={isSearchVisible ? "Close search (keeps typed query)" : "Search message (⌘/Ctrl+F)"}
             aria-label="Search message"
+            aria-expanded={isSearchVisible}
           >
             ⌕
           </button>
-          {editable && (
-            <div className="seg">
-              <button onMouseDown={(e) => e.preventDefault()} onClick={() => transformSelection(encodeAll)} title="URL-encode the selection (⌘/Ctrl+U)">
-                Encode
+          {view !== "hex" && view !== "render" && (
+            <div className="seg msg-editor-toggles" aria-label="Editor display toggles">
+              <button
+                type="button"
+                className={prefs.wrap ? "on" : ""}
+                onClick={() => updatePrefs({ wrap: !prefs.wrap })}
+                title={prefs.wrap ? "Word wrap is ON (click for horizontal scroll)" : "Word wrap is OFF (click to wrap lines)"}
+                aria-pressed={prefs.wrap}
+              >
+                ↩
               </button>
-              <button onMouseDown={(e) => e.preventDefault()} onClick={() => transformSelection((s) => decode(s, true))} title="URL-decode the selection (⌘/Ctrl+Shift+U)">
-                Decode
+              <button
+                type="button"
+                className={prefs.showWs ? "on" : ""}
+                onClick={() => updatePrefs({ showWs: !prefs.showWs })}
+                title="Show non-printable and whitespace characters (spaces, tabs, CR/LF)"
+                aria-pressed={prefs.showWs}
+              >
+                \n
               </button>
+              <button
+                ref={optionsBtnRef}
+                type="button"
+                className={showOptionsMenu ? "on" : ""}
+                onClick={() => setShowOptionsMenu((v) => !v)}
+                title="Editor display and formatting options"
+                aria-expanded={showOptionsMenu}
+                aria-label="Editor options"
+              >
+                ≡
+              </button>
+              <AnchoredPopover
+                open={showOptionsMenu}
+                anchorRef={optionsBtnRef}
+                onClose={() => setShowOptionsMenu(false)}
+                className="editor-opts-popover"
+                ariaLabel="Editor options"
+              >
+                <div className="popover-head">
+                  <span>Editor Options</span>
+                  <button type="button" className="icon-btn tiny" onClick={() => setShowOptionsMenu(false)} aria-label="Close">×</button>
+                </div>
+                <div className="popover-section">
+                  <div className="popover-field-row">
+                    <span className="label">Font size</span>
+                    <div className="seg">
+                      {[11, 12, 13, 14, 15].map((sz) => (
+                        <button key={sz} type="button" className={prefs.fontSize === sz ? "on" : ""} onClick={() => updatePrefs({ fontSize: sz })}>
+                          {sz}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <label className="check popover-check">
+                    <input type="checkbox" checked={prefs.wrap} onChange={(e) => updatePrefs({ wrap: e.target.checked })} />
+                    Word wrap lines
+                  </label>
+                  <label className="check popover-check">
+                    <input type="checkbox" checked={prefs.showWs} onChange={(e) => updatePrefs({ showWs: e.target.checked })} />
+                    Show whitespace / non-printable chars
+                  </label>
+                  <label className="check popover-check">
+                    <input type="checkbox" checked={prefs.autoScrollMatch} onChange={(e) => updatePrefs({ autoScrollMatch: e.target.checked })} />
+                    Auto-scroll to first search match
+                  </label>
+                </div>
+                {editable && p.onChange && (
+                  <div className="popover-section">
+                    <div className="popover-section-title">Quick Message Actions</div>
+                    <div className="col gap-xs">
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={() => {
+                          p.onChange!(withBody(prettyFormatMessage(text, true), p.value));
+                          setShowOptionsMenu(false);
+                        }}
+                      >
+                        Format / Pretty-print body
+                      </button>
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={() => {
+                          const hasCrlf = /\r\n/.test(p.value);
+                          p.onChange!(hasCrlf ? p.value.replace(/\r\n/g, "\n") : p.value.replace(/\n/g, "\r\n"));
+                          setShowOptionsMenu(false);
+                        }}
+                      >
+                        Toggle CRLF ↔ LF line endings
+                      </button>
+                      {!isResponse && (
+                        <button
+                          type="button"
+                          className="btn small"
+                          onClick={() => {
+                            p.onChange!(withBody(updateContentLengthHeader(text), p.value));
+                            setShowOptionsMenu(false);
+                          }}
+                        >
+                          Update Content-Length
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </AnchoredPopover>
             </div>
           )}
-          {p.extra}
           {p.headerExtra}
         </div>
       </div>
@@ -1389,9 +1583,18 @@ export function HttpView(p: {
                     return;
                   }
                   const encode = matches("editor.urlEncode", chord, e.currentTarget, MAC);
-                  if (!encode && !matches("editor.urlDecode", chord, e.currentTarget, MAC)) return;
-                  e.preventDefault();
-                  transformSelection(encode ? encodeAll : (s) => decode(s, true));
+                  if (encode || matches("editor.urlDecode", chord, e.currentTarget, MAC)) {
+                    e.preventDefault();
+                    transformSelection(encode ? encodeAll : (s) => decode(s, true));
+                    return;
+                  }
+                  if (urlEncodeAsYouType && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1) {
+                    const encoded = urlEncodeKeyChar(e.key);
+                    if (encoded) {
+                      e.preventDefault();
+                      insertTextAtCursor(encoded);
+                    }
+                  }
                 }}
                 spellCheck={false}
                 value={isPrettyBody ? parts.body : text}
@@ -1598,6 +1801,71 @@ export function HttpView(p: {
             <div className="modal-foot">
               <button type="button" className="btn small" onClick={() => setPasteUrlOpen(false)}>Cancel</button>
               <button type="button" className="btn primary small" onClick={applyPasteUrl}>Load Request</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {responsePreviewOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Response browser preview"
+          onMouseDown={() => setResponsePreviewOpen(false)}
+        >
+          <div
+            className="modal-box"
+            style={{ width: "min(960px, 90vw)", height: "min(78vh, 720px)", display: "flex", flexDirection: "column" }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <span>Response Preview (Sandboxed)</span>
+              <button type="button" className="icon-btn tiny" onClick={() => setResponsePreviewOpen(false)} aria-label="Close">×</button>
+            </div>
+            <div className="modal-body" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", padding: 0 }}>
+              {(() => {
+                const preview = text.trim() ? renderable(normalizeHead(p.value)) : null;
+                if (preview?.kind === "html") {
+                  return (
+                    <iframe
+                      className="render"
+                      sandbox=""
+                      title="Sandboxed response preview"
+                      srcDoc={preview.srcdoc}
+                      style={{ width: "100%", height: "100%", border: 0, background: "#ffffff" }}
+                    />
+                  );
+                }
+                if (preview?.kind === "image") {
+                  return (
+                    <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 16, overflow: "auto" }}>
+                      <img src={preview.src} alt="Response preview" style={{ maxWidth: "100%", maxHeight: "100%" }} />
+                    </div>
+                  );
+                }
+                return (
+                  <pre className="code" style={{ flex: 1, margin: 0, padding: 14, overflow: "auto" }}>
+                    {parts.body || text}
+                  </pre>
+                );
+              })()}
+            </div>
+            <div className="modal-foot">
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => {
+                  const fname = defaultItemFilename(p.target, "response.html");
+                  downloadTextFile(fname, parts.body || text);
+                  p.onToast?.(`Saved ${fname}`, "info");
+                }}
+              >
+                Save response body…
+              </button>
+              <button type="button" className="btn primary small" onClick={() => setResponsePreviewOpen(false)}>
+                Close
+              </button>
             </div>
           </div>
         </div>

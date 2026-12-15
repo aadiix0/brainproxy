@@ -110,6 +110,7 @@ export function EventStreams({
     open(ev, [
       {
         label: "Send to Replay",
+        shortcut: "Ctrl+R",
         action: () => {
           if (s.history_id == null) return app.toast(`Stream #${s.id} has no recorded request`, "error");
           historyRequest(s.history_id)
@@ -135,6 +136,7 @@ export function EventStreams({
           )
           .catch((e) => app.toast(e.message, "error"));
       }),
+      "-",
       { label: "Copy URL", action: () => navigator.clipboard.writeText(s.url) },
     ]);
 

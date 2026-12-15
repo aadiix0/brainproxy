@@ -1688,10 +1688,18 @@ function ProxyPwnfox() {
         <p className="muted">{error ? `PwnFox settings couldn't be read: ${error}` : "Loading…"}</p>
       )}
       <p className="muted small">
-        Reads the <span className="mono">X-Pwnfox-Color</span> header sent by the PwnFox Firefox extension, highlights
-        rows in <strong>Traffic</strong> and <strong>Intercept</strong>, and tags them <span className="mono">pwnfox:&lt;color&gt;</span>.
-        Uncheck stripping if you want the header kept on the request (for example, to inspect or match it in rules). Applies
-        immediately to a running proxy without restarting.
+        Reads <span className="mono">X-Pwnfox-Color</span>, <span className="mono">X-PwnFoxy-Color</span>, or{" "}
+        <span className="mono">X-Pwnfox-Container</span> headers sent by browser container extensions, highlights
+        rows in <strong>Traffic</strong> and <strong>Intercept</strong>, and tags them{" "}
+        <span className="mono">pwnfox:&lt;color&gt;</span>. Uncheck stripping if you want the header kept on the
+        request (for example, to inspect or match it in rules). Applies immediately to a running proxy without
+        restarting.
+      </p>
+      <p className="muted small">
+        <strong>Firefox turquoise note:</strong> Official YesWeHack PwnFox has a known upstream bug on newer Firefox
+        builds (Issue #33) where the extension omits the header for the <em>turquoise</em> container. If turquoise tabs
+        arrive without a header, switch to the maintained <strong>PwnFoxy</strong> fork (fully supported here) or use
+        another container color.
       </p>
     </>
   );

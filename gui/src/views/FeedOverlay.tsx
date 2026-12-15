@@ -465,12 +465,11 @@ export function FeedOverlay({
             )}
             <button
               type="button"
-              className="icon-btn"
+              className="btn primary small"
               onClick={onClose}
               title="Close Feed (Esc)"
-              aria-label="Close Feed"
             >
-              ×
+              Close
             </button>
           </div>
         </header>

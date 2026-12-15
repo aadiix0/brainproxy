@@ -8,8 +8,9 @@
   },
   "scripts": {
     "dev": "vite gui",
-    "build": "npm run build --prefix gui",
-    "check": "npm run check --prefix gui",
+    "build": "tsc --noEmit -p gui && vite build gui",
+    "check": "tsc --noEmit -p gui",
+    "lint": "tsc --noEmit -p gui --erasableSyntaxOnly",
     "test": "npm run test --prefix gui"
   },
   "dependencies": {

@@ -146,6 +146,10 @@ interface State {
   cleanupBackupOnQuit: () => Promise<void>;
   tab: Tab;
   setTab: (t: Tab) => void;
+  /** Sidebar tabs currently showing the circling neon-blue send-to glow (value increments per send). */
+  glowingTabs: Partial<Record<Tab, number>>;
+  /** Triggers the circling neon-blue sidebar glow for a destination tab when not currently active. */
+  pulseTab: (t: Tab) => void;
   dashboardSub: "dash" | "scan" | "findings";
   setDashboardSub: (sub: "dash" | "scan" | "findings") => void;
   repeater: RepeaterTab[];
@@ -251,20 +255,40 @@ export function AppProvider({
 }) {
   const [tabState, setTabState] = useState<Tab>("dashboard");
   const [dashboardSub, setDashboardSub] = useState<"dash" | "scan" | "findings">("dash");
-  const setTab = useCallback((t: Tab) => {
-    if (t === "scanner") {
-      setTabState("dashboard");
-      setDashboardSub("scan");
-    } else if (t === "findings") {
-      setTabState("dashboard");
-      setDashboardSub("findings");
-    } else {
-      setTabState(t);
-    }
-  }, []);
+  const [glowingTabs, setGlowingTabs] = useState<Partial<Record<Tab, number>>>({});
+  const resolveSidebarTab = useCallback((t: Tab): Tab => (t === "scanner" || t === "findings" ? "dashboard" : t), []);
+  const setTab = useCallback(
+    (t: Tab) => {
+      const navTarget = resolveSidebarTab(t);
+      if (t === "scanner") {
+        setTabState("dashboard");
+        setDashboardSub("scan");
+      } else if (t === "findings") {
+        setTabState("dashboard");
+        setDashboardSub("findings");
+      } else {
+        setTabState(t);
+      }
+      setGlowingTabs((prev) => {
+        if (!prev[navTarget]) return prev;
+        const next = { ...prev };
+        delete next[navTarget];
+        return next;
+      });
+    },
+    [resolveSidebarTab],
+  );
   const tab = tabState;
   const tabRef = useRef<Tab>(tab);
   tabRef.current = tab;
+  const pulseTab = useCallback(
+    (t: Tab) => {
+      const navTarget = resolveSidebarTab(t);
+      if (tabRef.current === navTarget) return;
+      setGlowingTabs((prev) => ({ ...prev, [navTarget]: (prev[navTarget] ?? 0) + 1 }));
+    },
+    [resolveSidebarTab],
+  );
   const [repeater, setRepeaterState] = useState<RepeaterTab[]>([]);
   const [repeaterActive, setRepeaterActiveState] = useState(0);
   const [replayFolders, setReplayFoldersState] = useState<ReplayFolder[]>(() => defaultReplayFolders());
@@ -870,10 +894,11 @@ export function AppProvider({
     setRepeater((tabs) => [...tabs, { ...h, folder: tabFolder, key, title: h.title ?? String(tabs.length + 1) }]);
     setReplayActiveFolder(targetFolder);
     setRepeaterActive(key);
+    pulseTab("repeater");
     if (tabRef.current !== "repeater") {
       toast(`Sent "${title}" to Replay`, "info", () => setTab("repeater"));
     }
-  }, [setRepeater, setReplayActiveFolder, setRepeaterActive, setTab, toast]);
+  }, [pulseTab, setRepeater, setReplayActiveFolder, setRepeaterActive, setTab, toast]);
 
   const sendToOrganiser = useCallback(
     (h: OrganiserItemInput) => {
@@ -885,44 +910,47 @@ export function AppProvider({
         colName = res.state.collections.find((c) => c.id === res.item.collectionId)?.name ?? "Inbox";
         return res.state;
       });
+      pulseTab("organiser");
       toast(`Sent #${addedId} to Organiser (${colName})`, "info", () => setTab("organiser"));
     },
-    [setOrganiser, setTab, toast],
+    [pulseTab, setOrganiser, setTab, toast],
   );
 
   const sendToFuzzer = useCallback((h: Handoff) => {
     setFuzzerInput({ ...h });
+    pulseTab("fuzzer");
     if (tabRef.current !== "fuzzer") {
       toast("Sent to Fuzzer", "info", () => setTab("fuzzer"));
     }
-  }, [setTab, toast]);
+  }, [pulseTab, setTab, toast]);
 
   const sendToAccess = useCallback((picks: HistoryPick[]) => {
     setAccessInput([...picks]);
+    pulseTab("access");
     if (tabRef.current !== "access") {
       toast(`Sent ${picks.length} request${picks.length === 1 ? "" : "s"} to Access`, "info", () => setTab("access"));
     }
-  }, [setTab, toast]);
+  }, [pulseTab, setTab, toast]);
 
   const showJob = useCallback((id: number) => {
     setJobFocus({ id });
     setTab("scanner");
-  }, []);
+  }, [setTab]);
 
   const newFinding = useCallback((d: FindingDraft | null) => {
     setFindingDraft(d);
     if (d) setTab("findings");
-  }, []);
+  }, [setTab]);
 
   const openWizard = useCallback((open: boolean) => {
     setWizardOpen(open);
     if (open) setTab("dashboard");
-  }, []);
+  }, [setTab]);
 
   const openApiImport = useCallback((source: string, graphql: boolean) => {
     setApiImport({ source, graphql, key: newKey() });
     setTab("target");
-  }, []);
+  }, [setTab]);
 
   const openTraffic = useCallback((source: string) => {
     setTraffic({ source, key: newKey() });
@@ -937,24 +965,30 @@ export function AppProvider({
   const sendToComparer = useCallback(
     (text: string) => {
       setComparer([...comparerRef.current, text].slice(-12));
+      pulseTab("comparer");
       if (tabRef.current !== "comparer") {
         toast("Sent to Diff", "info", () => setTab("comparer"));
       }
     },
-    [setComparer, setTab, toast],
+    [pulseTab, setComparer, setTab, toast],
   );
 
   const sendToDecoder = useCallback((text: string) => {
     setDecoderInput({ text, key: newKey() });
+    pulseTab("decoder");
     if (tabRef.current !== "decoder") {
       toast("Sent to Codec", "info", () => setTab("decoder"));
     }
-  }, [setTab, toast]);
+  }, [pulseTab, setTab, toast]);
 
   const [authAnalyzerInput, setAuthAnalyzerInput] = useState<{ historyId: number; key: number } | null>(null);
   const sendToAuthAnalyzer = useCallback((historyId: number) => {
     setAuthAnalyzerInput({ historyId, key: newKey() });
-  }, []);
+    pulseTab("authAnalyzer");
+    if (tabRef.current !== "authAnalyzer") {
+      toast("Sent to Auth Analyzer", "info", () => setTab("authAnalyzer"));
+    }
+  }, [pulseTab, setTab, toast]);
 
   const value = useMemo<State>(
     () => ({
@@ -966,6 +1000,8 @@ export function AppProvider({
       cleanupBackupOnQuit,
       tab,
       setTab,
+      glowingTabs,
+      pulseTab,
       repeater,
       setRepeater,
       replayFolders,
@@ -1023,7 +1059,7 @@ export function AppProvider({
       dashboardSub,
       setDashboardSub,
     }),
-    [project, temp, saveAsWithTabs, flushReplayTabs, flushAllProjectData, cleanupBackupOnQuit, tab, dashboardSub,
+    [project, temp, saveAsWithTabs, flushReplayTabs, flushAllProjectData, cleanupBackupOnQuit, tab, setTab, glowingTabs, pulseTab, dashboardSub,
        repeater, setRepeater, replayFolders, setReplayFolders, replayActiveFolder, setReplayActiveFolder, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, setComparer, decoderInput, sendToDecoder, authAnalyzerInput, sendToAuthAnalyzer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, focusFinding, openFinding, feedOpen, feedTab, openFeed, feedEvents, recordFeedEvent, clearFeedEvents, backupConfig, backupPath, backupExists, backupRunning, backupProgressVisible, updateBackupConfig, runBackupNow, proxy],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
@@ -1037,14 +1073,16 @@ export function organiserMenuItems(
 ): MenuItem[] {
   const custom = collections.filter((c) => c.id !== INBOX_COLLECTION_ID);
   if (custom.length === 0) {
-    return [{ label, action: () => send(INBOX_COLLECTION_ID) }];
+    return [{ label, icon: "organiser", action: () => send(INBOX_COLLECTION_ID) }];
   }
   return [
-    { label, action: () => send(INBOX_COLLECTION_ID) },
+    { label, icon: "organiser", action: () => send(INBOX_COLLECTION_ID) },
     {
-      label: `${label} ›`,
+      label: `${label} collection`,
+      icon: "folder",
       children: collections.map((c) => ({
         label: c.name,
+        icon: "folder",
         action: () => send(c.id),
       })),
     },

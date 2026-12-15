@@ -400,6 +400,8 @@ test("multi-color Traffic highlight tags stay compatible with legacy highlight",
   assert.equal(highlightColorFromTags(["highlight"]), "yellow");
   assert.equal(highlightColorFromTags(["highlight", "highlight:red"]), "red");
   assert.equal(highlightColorFromTags(["highlight:cyan"]), "cyan");
+  assert.equal(highlightColorFromTags(["highlight:turquoise"]), "turquoise");
+  assert.equal(highlightColorFromTags(["highlight:teal"]), "turquoise");
 
   assert.deepEqual(highlightColorArgs(12, [], "red"), ["history", "tag", "12", "--add", "highlight", "--add", "highlight:red"]);
   assert.deepEqual(highlightColorArgs(12, ["highlight", "highlight:red", "pwnfox:blue"], "green"), [

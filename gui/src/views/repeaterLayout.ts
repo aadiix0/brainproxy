@@ -205,12 +205,58 @@ export function reorderGroupInStrip<T extends { key: number; group?: string; fol
       idx = rest.findIndex((t) => tabFolderId(t) === fId && t.group?.trim() === tg);
     }
   } else if (target.tabKey != null) {
-    idx = rest.findIndex((t) => t.key === target.tabKey);
-    if (idx >= 0 && side === "after") idx += 1;
+    const targetTab = rest.find((t) => t.key === target.tabKey);
+    const targetGroup = targetTab?.group?.trim();
+    if (targetGroup) {
+      if (side === "after") {
+        rest.forEach((t, i) => {
+          if (tabFolderId(t) === fId && t.group?.trim() === targetGroup) idx = i;
+        });
+        if (idx >= 0) idx += 1;
+      } else {
+        idx = rest.findIndex((t) => tabFolderId(t) === fId && t.group?.trim() === targetGroup);
+      }
+    } else {
+      idx = rest.findIndex((t) => t.key === target.tabKey);
+      if (idx >= 0 && side === "after") idx += 1;
+    }
   }
   if (idx < 0) return [...rest, ...moving];
   const next = [...rest];
   next.splice(idx, 0, ...moving);
+  return next;
+}
+
+/** Pulls a tab out of its group and places it as an ungrouped tab directly before (or after) `groupName` in `folderId`. */
+export function pullTabOutOfGroup<T extends { key: number; group?: string; folder?: string }>(
+  tabs: T[],
+  tabKey: number,
+  folderId: string,
+  groupName: string,
+  side: "before" | "after" = "before",
+): T[] {
+  const target = tabs.find((t) => t.key === tabKey);
+  if (!target) return tabs;
+  const fId = folderId.trim() || REPLAY_INBOX_ID;
+  const gName = groupName.trim();
+  const updated: T = {
+    ...target,
+    group: undefined,
+    folder: fId === REPLAY_INBOX_ID ? undefined : fId,
+  };
+  const rest = flattenStripOrder(tabs).filter((t) => t.key !== tabKey);
+  let idx = -1;
+  if (side === "after") {
+    rest.forEach((t, i) => {
+      if (tabFolderId(t) === fId && t.group?.trim() === gName) idx = i;
+    });
+    if (idx >= 0) idx += 1;
+  } else {
+    idx = rest.findIndex((t) => tabFolderId(t) === fId && t.group?.trim() === gName);
+  }
+  if (idx < 0) return [...rest, updated];
+  const next = [...rest];
+  next.splice(idx, 0, updated);
   return next;
 }
 

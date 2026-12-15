@@ -201,6 +201,19 @@ test("normalizeOrganiserState restores valid structures and repairs corrupted in
   assert.equal(restored.nextId, 5);
   assert.equal(restored.items[0].host, "target.test");
   assert.equal(restored.items[0].statusCode, 200);
+
+  const turq = normalizeOrganiserState({
+    items: [
+      {
+        id: 1,
+        collectionId: INBOX_COLLECTION_ID,
+        color: "turquoise",
+        rawRequest: "GET / HTTP/1.1\nHost: target.test\n\n",
+        target: "https://target.test",
+      },
+    ],
+  });
+  assert.equal(turq.items[0].color, "turquoise");
 });
 
 test("notesPreview and formatOrganiserTime produce clean table display strings", () => {

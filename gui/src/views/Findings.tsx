@@ -8,6 +8,7 @@ import { saveFailure } from "../ui/savePath.ts";
 import { copyAsCurl } from "../ui/CurlDialog";
 import { HttpView } from "../ui/HttpView";
 import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
+import { HttpPairSplit } from "../ui/PaneSwitcher";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
 import { useActions } from "../ui/useActions.ts";
@@ -1403,32 +1404,40 @@ export function FindingsView({ active }: { active: boolean }) {
                 </>
               )}
             </div>
-            <Split id="finding-msg" dir="row">
-              <HttpView
-                title={reqRanges.marked ? `Request · ${reqRanges.marked} marked` : "Request"}
-                value={entry ? bodyText(entry.request) : ""}
-                binary={isBinary(entry?.request)}
-                target={entry ? originOf(entry.url) : originOf(finding.url)}
-                placeholder="No recorded request"
-                ranges={reqRanges.ranges}
-                onSendToDecoder={app.sendToDecoder}
-                onSendToComparer={app.sendToComparer}
-                contextMenu={() => findingMsgContext(false)}
-                onToast={app.toast}
-              />
-              <HttpView
-                title="Response"
-                isResponse
-                value={entry ? rawResponse(entry) : ""}
-                binary={isBinary(entry?.response?.body)}
-                placeholder=""
-                highlight={finding.evidence}
-                onSendToDecoder={app.sendToDecoder}
-                onSendToComparer={app.sendToComparer}
-                contextMenu={() => findingMsgContext(true)}
-                onToast={app.toast}
-              />
-            </Split>
+            <HttpPairSplit
+              splitId="finding-msg"
+              scopeKey="findings"
+              renderRequest={(switcher) => (
+                <HttpView
+                  title={reqRanges.marked ? `Request · ${reqRanges.marked} marked` : "Request"}
+                  value={entry ? bodyText(entry.request) : ""}
+                  binary={isBinary(entry?.request)}
+                  target={entry ? originOf(entry.url) : originOf(finding.url)}
+                  placeholder="No recorded request"
+                  ranges={reqRanges.ranges}
+                  onSendToDecoder={app.sendToDecoder}
+                  onSendToComparer={app.sendToComparer}
+                  contextMenu={() => findingMsgContext(false)}
+                  onToast={app.toast}
+                  headerExtra={switcher}
+                />
+              )}
+              renderResponse={(switcher) => (
+                <HttpView
+                  title="Response"
+                  isResponse
+                  value={entry ? rawResponse(entry) : ""}
+                  binary={isBinary(entry?.response?.body)}
+                  placeholder=""
+                  highlight={finding.evidence}
+                  onSendToDecoder={app.sendToDecoder}
+                  onSendToComparer={app.sendToComparer}
+                  contextMenu={() => findingMsgContext(true)}
+                  onToast={app.toast}
+                  headerExtra={switcher}
+                />
+              )}
+            />
           </Split>
         ) : (
           <div className="blank">Select a finding to see its details and evidence.</div>

@@ -985,14 +985,14 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
       {
         label:
           targetRows.length > 1
-            ? `📦 Save ${targetRows.length} Selected to Vault`
-            : "📦 Save to Vault (Store Baseline)",
+            ? `Save ${targetRows.length} Selected to Vault`
+            : "Save to Vault (Store Baseline)",
         action: () => saveRowsToVault(targetRows.length > 0 ? targetRows : [row]),
       },
       ...(markedRows.length > 0 && (markedRows.length > 1 || markedRows[0]?.id !== row.id)
         ? [
             {
-              label: `📦 Save Marked Rows to Vault (${markedRows.length})`,
+              label: `Save Marked Rows to Vault (${markedRows.length})`,
               action: () => saveRowsToVault(markedRows),
             } satisfies MenuItem,
           ]
@@ -1026,8 +1026,10 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         disabled: !activeSession || !isStopped,
         action: () => autoSetParametersForRow(row),
       },
+      "-",
       {
         label: "Send Original to Replay",
+        shortcut: "Ctrl+R",
         action: () =>
           app.sendToRepeater({
             raw: row.rawRequest,

@@ -14,6 +14,7 @@ import {
   moveTabToEndOfFolder,
   moveTabToFolder,
   moveTabToGroup,
+  pullTabOutOfGroup,
   REPLAY_INBOX_ID,
   reorderGroupInStrip,
   reorderTabs,
@@ -203,5 +204,26 @@ describe("repeaterLayout", () => {
     assert.ok(pal.css.startsWith("#"));
     assert.ok(pal.bg.startsWith("color-mix("));
     assert.deepEqual(groupColorPalette("all project"), pal);
+  });
+
+  it("pulls tabs cleanly out of groups and reorders groups past another group's tabs", () => {
+    const tabs = [
+      { key: 1, group: "Auth" },
+      { key: 2, group: "Auth" },
+      { key: 3, group: "Billing" },
+      { key: 4, group: "Billing" },
+    ];
+    // Reorder group Auth after a tab belonging to Billing -> lands cleanly after all of Billing.
+    const movedGrp = reorderGroupInStrip(tabs, REPLAY_INBOX_ID, "Auth", { tabKey: 3 }, "after");
+    assert.deepEqual(movedGrp.map((t) => t.key), [3, 4, 1, 2]);
+
+    // Pull tab 2 out before Auth -> becomes ungrouped at index 0.
+    const pulled = pullTabOutOfGroup(tabs, 2, REPLAY_INBOX_ID, "Auth", "before");
+    assert.deepEqual(pulled.map((t) => [t.key, t.group ?? null]), [
+      [2, null],
+      [1, "Auth"],
+      [3, "Billing"],
+      [4, "Billing"],
+    ]);
   });
 });

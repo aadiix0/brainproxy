@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { bodyText, CliError, cancelCli, historyRequest, hostOf, isBinary, MAX_BODY, pathOf, rawResponse, run, textBytes, type Body, type HistoryEntry, type HistoryItem } from "../api";
-import { originOf, organiserMenuItems, useApp, type Handoff } from "../store";
+import { originOf, useApp, type Handoff } from "../store";
 import { AnchoredPopover } from "../ui/AnchoredPopover";
 import { ask, confirm } from "../ui/Confirm";
 import { copyAsCurl } from "../ui/CurlDialog";
@@ -10,6 +10,7 @@ import { HttpView } from "../ui/HttpView";
 import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
 import { Icon } from "../ui/Icons";
 import { Menu, useMenu } from "../ui/Menu";
+import { HttpPairSplit } from "../ui/PaneSwitcher";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
 import { useActions } from "../ui/useActions.ts";
@@ -82,6 +83,32 @@ import {
   type ProxySubTab,
 } from "./proxyHeader.ts";
 import { dispatchShowJsRecon } from "./jsRecon.ts";
+import {
+  buildSaveItemContent,
+  defaultItemFilename,
+  dispatchFocusSiteMap,
+  downloadTextFile,
+  openUrlInBrowser,
+  runPassiveScan,
+  updateHostScope,
+} from "../ui/contextTools.ts";
+import { normalizeSavedScripts } from "./siteMapFilter.ts";
+import {
+  countActiveTrafficHistoryFilters,
+  DEFAULT_TRAFFIC_HISTORY_FILTER,
+  evaluateTrafficHistoryRows,
+  loadLocalTrafficHistoryFilter,
+  loadLocalTrafficScripts,
+  normalizeTrafficHistoryFilter,
+  saveLocalTrafficHistoryFilter,
+  saveLocalTrafficScripts,
+  summarizeTrafficHistoryFilter,
+  trafficFilterNeedsDeepColumns,
+  type SavedTrafficScript,
+  type TrafficDeepColumns,
+  type TrafficHistoryFilter,
+} from "./trafficHistoryFilter.ts";
+import { TrafficFilterModal } from "./TrafficFilterModal.tsx";
 
 export function ProxyView({
   browsers = [],
@@ -121,8 +148,8 @@ export function ProxyView({
   return (
     <div className="col fill">
       <div className="subtabs proxy-subtabs">
-        <div className={`proxy-subtab-group${sub === "intercept" ? " active" : ""}`}>
-          {sub === "intercept" && browsers.length > 0 && onOpenBrowser && (
+        {browsers.length > 0 && onOpenBrowser && (
+          <div className="proxy-browser-dock">
             <button
               type="button"
               className="proxy-browser-btn"
@@ -139,10 +166,13 @@ export function ProxyView({
               title="Open a browser routed through the proxy"
               aria-label="Open browser through proxy"
             >
-              <Icon name="globe" size={14} />
+              <Icon name="globe" size={15} />
               <span className="proxy-browser-caret" aria-hidden="true">▾</span>
             </button>
-          )}
+            <span className="proxy-browser-divider" aria-hidden="true" />
+          </div>
+        )}
+        <div className={`proxy-subtab-group${sub === "intercept" ? " active" : ""}`}>
           <button type="button" className={sub === "intercept" ? "on" : ""} onClick={() => setSub("intercept")}>
             Intercept
           </button>
@@ -274,8 +304,6 @@ const COLUMNS: Column<HistoryItem>[] = [
     ),
   },
 ];
-
-const SOURCES = ["proxy", "send", "crawl", "crawl-browser", "fuzz", "scan", "import", "auth", "race", "ws"];
 
 const PLACEHOLDER: Record<SearchMode, string> = {
   text: "Filter: URL, title, or method",
@@ -524,8 +552,140 @@ function History({
     };
   }, [selected, row?.status, row?.error, app.toast]);
 
+  const [trafficHistoryFilter, setTrafficHistoryFilter] = useState<TrafficHistoryFilter>(loadLocalTrafficHistoryFilter);
+  const trafficHistoryFilterRef = useRef(trafficHistoryFilter);
+  trafficHistoryFilterRef.current = trafficHistoryFilter;
+  const [trafficScripts, setTrafficScripts] = useState<SavedTrafficScript[]>(loadLocalTrafficScripts);
+  const trafficScriptsRef = useRef(trafficScripts);
+  trafficScriptsRef.current = trafficScripts;
+  const [filterModalOpen, setFilterModalOpen] = useState(false);
+  const [modalDraftFilter, setModalDraftFilter] = useState<TrafficHistoryFilter | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    run<{ present?: boolean; data?: unknown }>(["project", "state", "traffic_history_filter"], {
+      project: app.project,
+    })
+      .then((res) => {
+        if (!live || !res?.present || !res.data) return;
+        const loaded = normalizeTrafficHistoryFilter(res.data);
+        trafficHistoryFilterRef.current = loaded;
+        setTrafficHistoryFilter(loaded);
+        saveLocalTrafficHistoryFilter(loaded);
+      })
+      .catch(() => {});
+    run<{ present?: boolean; data?: unknown }>(["project", "state", "traffic_history_scripts"], {
+      project: app.project,
+    })
+      .then((res) => {
+        if (!live || !res?.present || !res.data) return;
+        const loaded = normalizeSavedScripts(res.data);
+        trafficScriptsRef.current = loaded;
+        setTrafficScripts(loaded);
+        saveLocalTrafficScripts(loaded);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [app.project]);
+
+  const persistTrafficHistoryFilter = useCallback(
+    (next: TrafficHistoryFilter) => {
+      trafficHistoryFilterRef.current = next;
+      setTrafficHistoryFilter(next);
+      saveLocalTrafficHistoryFilter(next);
+      run(["project", "state", "traffic_history_filter", "--set"], {
+        project: app.project,
+        stdin: JSON.stringify(next),
+      }).catch(() => {});
+    },
+    [app.project],
+  );
+
+  const persistTrafficScripts = useCallback(
+    (next: SavedTrafficScript[]) => {
+      trafficScriptsRef.current = next;
+      setTrafficScripts(next);
+      saveLocalTrafficScripts(next);
+      run(["project", "state", "traffic_history_scripts", "--set"], {
+        project: app.project,
+        stdin: JSON.stringify(next),
+      }).catch(() => {});
+    },
+    [app.project],
+  );
+
+  const handleSaveTrafficScript = useCallback(
+    (name: string, code: string) => {
+      const now = new Date().toISOString();
+      const existing = trafficScriptsRef.current.find((s) => s.name.toLowerCase() === name.toLowerCase());
+      const next = existing
+        ? trafficScriptsRef.current.map((s) => (s.id === existing.id ? { ...s, name, code, updatedAt: now } : s))
+        : [
+            { id: `thf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name, code, updatedAt: now },
+            ...trafficScriptsRef.current,
+          ];
+      persistTrafficScripts(next);
+      app.toast(`Saved filter script "${name}"`, "info");
+    },
+    [persistTrafficScripts, app.toast],
+  );
+
+  const handleDeleteTrafficScript = useCallback(
+    (id: string) => {
+      persistTrafficScripts(trafficScriptsRef.current.filter((s) => s.id !== id));
+    },
+    [persistTrafficScripts],
+  );
+
+  const needsDeepTraffic =
+    trafficFilterNeedsDeepColumns(trafficHistoryFilter) ||
+    (filterModalOpen && modalDraftFilter != null && trafficFilterNeedsDeepColumns(modalDraftFilter));
+
+  const [deepTrafficData] = usePoll<{ byId: Map<number, TrafficDeepColumns>; loaded: boolean }>(
+    () =>
+      run<{ rows?: ({ id: number } & TrafficDeepColumns)[] }>([
+        "query",
+        "SELECT id, req_headers, resp_headers, req_body_text, resp_body_text FROM history ORDER BY id DESC",
+        "--shape",
+        "objects",
+        "--limit",
+        "20000",
+      ])
+        .then((d) => {
+          const map = new Map<number, TrafficDeepColumns>();
+          for (const item of d.rows ?? []) map.set(item.id, item);
+          return { byId: map, loaded: true };
+        })
+        .catch(() => ({ byId: new Map<number, TrafficDeepColumns>(), loaded: true })),
+    4000,
+    active && needsDeepTraffic,
+  );
+
+  const deepById = deepTrafficData?.byId;
   const refused = useMemo(() => rows.filter(isRefused).length, [rows]);
-  const shown = useMemo(() => visibleRows(rows, filter, found), [rows, filter, found]);
+  const baseShown = useMemo(() => visibleRows(rows, filter, found), [rows, filter, found]);
+  const historyFilterEval = useMemo(
+    () => evaluateTrafficHistoryRows(baseShown, trafficHistoryFilter, deepById),
+    [baseShown, trafficHistoryFilter, deepById],
+  );
+  const shown = historyFilterEval.matched;
+  const modalPreviewStats = useMemo(() => {
+    const targetFilter = filterModalOpen && modalDraftFilter ? modalDraftFilter : trafficHistoryFilter;
+    const draftNeedsDeep = trafficFilterNeedsDeepColumns(targetFilter);
+    if (filterModalOpen && draftNeedsDeep && !deepTrafficData?.loaded) {
+      return { matched: 0, total: rows.length, loading: true, error: null, runtimeErrors: 0 };
+    }
+    const res = evaluateTrafficHistoryRows(rows, targetFilter, deepById);
+    return {
+      matched: res.matched.length,
+      total: res.total,
+      loading: false,
+      error: res.error,
+      runtimeErrors: res.runtimeErrors,
+    };
+  }, [filterModalOpen, modalDraftFilter, trafficHistoryFilter, deepTrafficData?.loaded, rows, deepById]);
   const contents = searchFor(filter) != null;
   const note = contents ? (isCurrent(found, filter) ? searchNote(found, lastId.current) : "Searching…") : "";
 
@@ -581,6 +741,7 @@ function History({
   const noRow: string | false = row ? false : "Select a request in Traffic first";
   const rowBlocker = row ? scanBlocker(row) : null;
   useActions([
+    { id: "proxy.traffic.filter", title: "Open HTTP history filter…", group: "Proxy", where: "proxy", hidden: !active, keywords: "bambda script mime status scope filter", run: () => setFilterModalOpen(true) },
     { id: "proxy.traffic.export", title: "Export Traffic as HAR…", group: "Proxy", where: "proxy", hidden: !active, keywords: "save har file", run: () => setExporting(true) },
     ...[
       { id: "proxy.traffic.replay", title: "Send the selected request to Replay", run: (r: HistoryItem) => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } })) },
@@ -640,44 +801,60 @@ function History({
           collectionId,
         }),
       );
-    open(ev, [
-      { label: "Send to Replay", action: () => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } })) },
-      {
-        label: "Analyze in JS",
-        action: () => {
+    const revealSiteMap = (url: string, historyId: number) => {
+      app.setTab("target");
+      setTimeout(() => dispatchFocusSiteMap({ url, historyId }), 0);
+    };
+    open(
+      ev,
+      buildMessageContextMenu({
+        isResponse: false,
+        onSendToReplay: () =>
+          handoff(r.id, (h) =>
+            app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } }),
+          ),
+        onSendToOrganiser: sendOrg,
+        organiserCollections: app.organiser.collections,
+        onSendToFuzzer: () => handoff(r.id, app.sendToFuzzer),
+        onSendToAuthAnalyzer: () => app.sendToAuthAnalyzer(r.id),
+        onSendToCodec: () => handoff(r.id, (h) => app.sendToDecoder(h.raw)),
+        onSendRequestToDiff: () => handoff(r.id, (h) => app.sendToComparer(h.raw)),
+        onSendResponseToDiff: () => handoff(r.id, (h) => app.sendToComparer(rawResponse(h.entry))),
+        onAnalyzeJs: () => {
           app.setTab("target");
           setTimeout(() => dispatchShowJsRecon({ historyId: r.id }), 0);
         },
-      },
-      { label: "Send to Auth Analyzer", action: () => app.sendToAuthAnalyzer(r.id) },
-      ...organiserMenuItems(app.organiser.collections, sendOrg),
-      { label: "Send to Fuzzer", action: () => handoff(r.id, app.sendToFuzzer) },
-      { label: "Send request to Diff", action: () => handoff(r.id, (h) => app.sendToComparer(h.raw)) },
-      { label: "Send response to Diff", action: () => handoff(r.id, (h) => app.sendToComparer(rawResponse(h.entry))) },
-      { label: "Create finding…", action: () => app.newFinding({ url: r.url, method: r.method, history: [r.id] }) },
-      "-",
-      { label: "Scan this request…", action: () => scan(pick), disabled: !!noScan, hint: noScan ?? undefined },
-      { label: "Test access control…", action: () => withMutation(pick).then((p) => app.sendToAccess([p])), disabled: refused, hint: refused ? REFUSED_HINT : undefined },
-      "-",
-      { label: "CSRF proof of concept…", action: () => setPoc({ kind: "csrf", source: { historyId: r.id } }) },
-      { label: "Clickjacking proof of concept…", action: () => setPoc({ kind: "clickjacking", source: { historyId: r.id } }) },
-      "-",
-      { label: "Copy URL", action: () => navigator.clipboard.writeText(r.url) },
-      { label: "Copy as cURL", action: () => handoff(r.id, (h) => copyAsCurl(h.raw, h.target, h.binary, app.toast)) },
-      { label: "Add note…", action: () => promptNote(r) },
-      {
-        label: "Highlight",
-        children: ORGANISER_COLORS.map((c) => ({
-          label: `${currentColor === c.id ? "✓ " : ""}${c.label}`,
-          swatch: c.hex || "none",
-          action: () => highlightColor(r, c.id),
-        })),
-      },
-    ]);
+        onScan: () => scan(pick),
+        scanDisabled: !!noScan,
+        scanHint: noScan ?? undefined,
+        onPassiveScan: () => void runPassiveScan(app.toast),
+        onSendToAccess: () => withMutation(pick).then((p) => app.sendToAccess([p])),
+        accessDisabled: refused,
+        accessHint: refused ? REFUSED_HINT : undefined,
+        onCreateFinding: () => app.newFinding({ url: r.url, method: r.method, history: [r.id] }),
+        onCsrfPoc: () => setPoc({ kind: "csrf", source: { historyId: r.id } }),
+        onClickjackingPoc: () => setPoc({ kind: "clickjacking", source: { historyId: r.id } }),
+        onRequestInBrowser: () => void openUrlInBrowser(r.url, app.toast),
+        onAddHostToScope: () => void updateHostScope(r.url, "include", app.toast),
+        onExcludeHostFromScope: () => void updateHostScope(r.url, "exclude", app.toast),
+        onRevealInSiteMap: () => revealSiteMap(r.url, r.id),
+        onCopyUrl: () => navigator.clipboard.writeText(r.url).then(() => app.toast("URL copied")),
+        onCopyAsCurl: () => handoff(r.id, (h) => copyAsCurl(h.raw, h.target, h.binary, app.toast)),
+        onSaveItem: () =>
+          handoff(r.id, (h) => {
+            const fname = defaultItemFilename(r.url, `traffic-${r.id}.http`);
+            downloadTextFile(fname, buildSaveItemContent(h.raw, rawResponse(h.entry)));
+            app.toast(`Saved ${fname}`);
+          }),
+        highlight: {
+          current: currentColor,
+          colors: ORGANISER_COLORS,
+          onSelect: (id) => highlightColor(r, id as TrafficHighlightColor),
+        },
+        onAddNote: () => promptNote(r),
+      }),
+    );
   };
-
-  const toggleSource = (s: string) =>
-    setFilter((f) => ({ ...f, sources: f.sources.includes(s) ? f.sources.filter((x) => x !== s) : [...f.sources, s] }));
 
   // Saved filters are kept in the project (`history filters`), so they travel with it.
   const applied = appliedSaved(saved, filter, picked);
@@ -706,7 +883,16 @@ function History({
     keepSaved(deleteNamed(applied));
   };
 
-  const activeFilterCount = useMemo(() => countActiveTrafficFilters(filter), [filter]);
+  const activeFilterCount = useMemo(
+    () => countActiveTrafficFilters(filter) + countActiveTrafficHistoryFilters(trafficHistoryFilter),
+    [filter, trafficHistoryFilter],
+  );
+  const filterSummary = useMemo(() => summarizeTrafficHistoryFilter(trafficHistoryFilter), [trafficHistoryFilter]);
+  const resetAllTrafficFilters = () => {
+    setFilter(DEFAULT_FILTER);
+    setPicked(null);
+    persistTrafficHistoryFilter(DEFAULT_TRAFFIC_HISTORY_FILTER);
+  };
   const countText = contents
     ? `${shown.length} match${shown.length === 1 ? "" : "es"} of ${rows.length} items`
     : shown.length === rows.length
@@ -765,13 +951,27 @@ function History({
       onScan: () => scan(pick),
       scanDisabled: !!noScan,
       scanHint: noScan ?? undefined,
+      onPassiveScan: () => void runPassiveScan(app.toast),
       onSendToAccess: () => withMutation(pick).then((p) => app.sendToAccess([p])),
       accessDisabled: refused,
       accessHint: refused ? REFUSED_HINT : undefined,
       onCsrfPoc: () => setPoc({ kind: "csrf", source: { historyId: activeRow.id } }),
       onClickjackingPoc: () => setPoc({ kind: "clickjacking", source: { historyId: activeRow.id } }),
-      onCopyUrl: () => navigator.clipboard.writeText(activeRow.url),
+      onRequestInBrowser: () => void openUrlInBrowser(activeRow.url, app.toast),
+      onAddHostToScope: () => void updateHostScope(activeRow.url, "include", app.toast),
+      onExcludeHostFromScope: () => void updateHostScope(activeRow.url, "exclude", app.toast),
+      onRevealInSiteMap: () => {
+        app.setTab("target");
+        setTimeout(() => dispatchFocusSiteMap({ url: activeRow.url, historyId: activeRow.id }), 0);
+      },
+      onCopyUrl: () => navigator.clipboard.writeText(activeRow.url).then(() => app.toast("URL copied")),
       onCopyAsCurl: () => handoff(activeRow.id, (h) => copyAsCurl(h.raw, h.target, h.binary, app.toast)),
+      onSaveItem: () =>
+        handoff(activeRow.id, (h) => {
+          const fname = defaultItemFilename(activeRow.url, `traffic-${activeRow.id}.http`);
+          downloadTextFile(fname, buildSaveItemContent(h.raw, rawResponse(h.entry)));
+          app.toast(`Saved ${fname}`);
+        }),
       onAddNote: () => promptNote(activeRow),
       highlight: {
         current: currentColor,
@@ -804,10 +1004,7 @@ function History({
               <button
                 type="button"
                 className="proxy-inline-reset"
-                onClick={() => {
-                  setFilter(DEFAULT_FILTER);
-                  setPicked(null);
-                }}
+                onClick={resetAllTrafficFilters}
                 title="Reset all active Traffic filters"
               >
                 Reset
@@ -829,10 +1026,90 @@ function History({
           endSlot,
         )}
       {expanded && (
-        <div className="toolbar proxy-collapsible-bar">
+        <div className="thf-bar">
+          <button
+            type="button"
+            className="thf-summary-btn"
+            onClick={() => setFilterModalOpen(true)}
+            title="Click to configure HTTP history filter (Settings mode & Burp Bambda Script mode)"
+          >
+            <span className="smf-summary-icon" aria-hidden="true">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                <path
+                  d="M2.2 3.2h11.6L9.4 8.2v4.1l-2.8 1.2V8.2L2.2 3.2z"
+                  stroke="currentColor"
+                  strokeWidth="1.35"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </span>
+            <span className="smf-summary-label">Filter:</span>
+            {trafficHistoryFilter.mode === "script" && <span className="smf-mode-pill">Script</span>}
+            {historyFilterEval.error && (
+              <span className="smf-err-pill" title={historyFilterEval.error}>
+                Error
+              </span>
+            )}
+            <span className="smf-summary-text ellipsis">{filterSummary}</span>
+          </button>
+
+          <div className="thf-quick-pills">
+            <button
+              type="button"
+              className={`thf-chip${trafficHistoryFilter.mode === "settings" && trafficHistoryFilter.settings.onlyInScope ? " on" : ""}`}
+              onClick={() =>
+                persistTrafficHistoryFilter({
+                  ...trafficHistoryFilter,
+                  mode: "settings",
+                  settings: {
+                    ...trafficHistoryFilter.settings,
+                    onlyInScope: !trafficHistoryFilter.settings.onlyInScope,
+                  },
+                })
+              }
+              title="Show only in-scope requests"
+            >
+              In-scope{trafficHistoryFilter.settings.onlyInScope && refused > 0 ? ` (-${refused})` : ""}
+            </button>
+            <button
+              type="button"
+              className={`thf-chip${trafficHistoryFilter.mode === "settings" && trafficHistoryFilter.settings.extHideEnabled ? " on" : ""}`}
+              onClick={() =>
+                persistTrafficHistoryFilter({
+                  ...trafficHistoryFilter,
+                  mode: "settings",
+                  settings: {
+                    ...trafficHistoryFilter.settings,
+                    extHideEnabled: !trafficHistoryFilter.settings.extHideEnabled,
+                  },
+                })
+              }
+              title={`Hide file extensions (${trafficHistoryFilter.settings.extHide || "js,gif,jpg,png"})`}
+            >
+              Hide static
+            </button>
+            <button
+              type="button"
+              className={`thf-chip${trafficHistoryFilter.mode === "settings" && trafficHistoryFilter.settings.onlyParameterized ? " on" : ""}`}
+              onClick={() =>
+                persistTrafficHistoryFilter({
+                  ...trafficHistoryFilter,
+                  mode: "settings",
+                  settings: {
+                    ...trafficHistoryFilter.settings,
+                    onlyParameterized: !trafficHistoryFilter.settings.onlyParameterized,
+                  },
+                })
+              }
+              title="Show only parameterized requests"
+            >
+              Parameterized
+            </button>
+          </div>
+
           <input
             className="input"
-            style={{ width: 260 }}
+            style={{ width: 200 }}
             placeholder={PLACEHOLDER[modeOf(filter)]}
             title={modeOf(filter) === "query" ? QUERY_HELP : undefined}
             spellCheck={false}
@@ -858,8 +1135,8 @@ function History({
                 aria-label="Match case"
                 title={
                   filter.ignoreCase
-                    ? "Match case is off: letters match in any case (history list --ignore-case), é and É, ß and SS included. With .* on it is the regex's (?i), which folds one letter to one: ß doesn't match SS."
-                    : "Match case is on: the text must match in the case it was recorded. Click to match in any case."
+                    ? "Match case is off: letters match in any case."
+                    : "Match case is on: the text must match in the case it was recorded."
                 }
                 onClick={() => setFilter({ ...filter, ignoreCase: !filter.ignoreCase })}
               >
@@ -869,66 +1146,60 @@ function History({
                 className={filter.regex ? "on" : ""}
                 aria-pressed={filter.regex}
                 aria-label="Regex"
-                title={
-                  filter.regex
-                    ? "Regex is on: the text is a regex in Rust syntax, matched against the recorded bytes (history list --regex). (?m) makes ^ and $ match at each line."
-                    : "Regex is off: the text is matched literally. Click to search with a regex."
-                }
+                title={filter.regex ? "Regex is on." : "Regex is off. Click to search with a regex."}
                 onClick={() => setFilter({ ...filter, regex: !filter.regex })}
               >
                 .*
               </button>
             </div>
           )}
-          <div className="seg">
-            {SOURCES.map((s) => (
-              <button key={s} className={filter.sources.includes(s) ? "on" : ""} onClick={() => toggleSource(s)}>
-                {s}
-              </button>
-            ))}
-          </div>
-          <label className="check">
-            <input type="checkbox" checked={filter.hideErrors} onChange={(e) => setFilter({ ...filter, hideErrors: e.target.checked })} /> 2xx/3xx only
-          </label>
-          <label className="check">
-            <input type="checkbox" checked={filter.hideAssets} onChange={(e) => setFilter({ ...filter, hideAssets: e.target.checked })} /> Hide static assets
-          </label>
-          <label className="check" title="Requests the proxy refused because their host is outside the engagement scope (often browser background traffic)">
-            <input type="checkbox" checked={filter.hideRefused} onChange={(e) => setFilter({ ...filter, hideRefused: e.target.checked })} /> Hide out-of-scope
-            {filter.hideRefused && refused > 0 && <span className="muted"> ({refused})</span>}
-          </label>
-          <span className="sep" />
-          <select
-            className="input"
-            aria-label="Saved filters"
-            value={applied ?? ""}
-            disabled={!saved.length}
-            title="Saved filters for this project"
-            onChange={(e) => {
-              const s = saved.find((x) => x.name === e.target.value);
-              if (s) {
-                setPicked(s.name);
-                setFilter(s.filter);
-              }
-            }}
+
+          {saved.length > 0 && (
+            <select
+              className="input"
+              aria-label="Saved filters"
+              value={applied ?? ""}
+              title="Saved filters for this project"
+              onChange={(e) => {
+                const s = saved.find((x) => x.name === e.target.value);
+                if (s) {
+                  setPicked(s.name);
+                  setFilter(s.filter);
+                }
+              }}
+            >
+              <option value="">Saved filters</option>
+              {saved.map((s) => (
+                <option key={s.name} value={s.name}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => setFilterModalOpen(true)}
+            title="Open full Burp-style HTTP history filter (Settings & Script mode)"
           >
-            <option value="">{saved.length ? "Saved filters" : "No saved filters"}</option>
-            {saved.map((s) => (
-              <option key={s.name} value={s.name}>
-                {s.name}
-              </option>
-            ))}
-          </select>
-          <button className="btn" onClick={saveFilter} title="Name the current filter to apply it again later">
+            Filter…
+          </button>
+          <button className="btn small" onClick={saveFilter} title="Name the current search filter to apply it again later">
             Save…
           </button>
-          <button className="btn" disabled={!applied} onClick={deleteFilter} title={applied ? `Delete the saved filter ${applied}` : "Pick a saved filter to delete it"}>
-            Delete
-          </button>
-          <span className="sep" />
-          <button className="btn" onClick={() => setExporting(true)} title="Save what the filter shows as a HAR file, secrets masked">
+          {applied && (
+            <button className="btn small" onClick={deleteFilter} title={`Delete the saved filter ${applied}`}>
+              Delete
+            </button>
+          )}
+          <button className="btn small" onClick={() => setExporting(true)} title="Save what the filter shows as a HAR file, secrets masked">
             Export…
           </button>
+          {activeFilterCount > 0 && (
+            <button type="button" className="btn small" onClick={resetAllTrafficFilters} title="Reset all active Traffic filters">
+              Reset
+            </button>
+          )}
         </div>
       )}
       {exporting && <TrafficExport filter={filter} shown={shown.length} close={() => setExporting(false)} />}
@@ -955,168 +1226,191 @@ function History({
                 : "No traffic yet. Start the proxy and point a browser at it, or use Replay."
           }
         />
-        <Split id="history-msg" dir="row">
-          <HttpView
-            title={
-              entry?.original_request ? (
-                <span className="popover-anchor msg-variant-wrap">
-                  <button
-                    ref={reqVariantBtnRef}
-                    type="button"
-                    className={`msg-variant-btn${reqVariantOpen ? " open" : ""}`}
-                    onClick={() => setReqVariantOpen((v) => !v)}
-                    title={ruleEditNote(entry.entry.edited_by)}
-                    aria-haspopup="menu"
-                    aria-expanded={reqVariantOpen}
-                  >
-                    <span>{beforeRules ? "Original request" : modifiedRequestLabel(entry.entry.edited_by)}</span>
-                    <span className="msg-variant-caret" aria-hidden="true">▾</span>
-                  </button>
-                  <AnchoredPopover
-                    open={reqVariantOpen}
-                    anchorRef={reqVariantBtnRef}
-                    onClose={() => setReqVariantOpen(false)}
-                    className="msg-variant-popover"
-                    role="menu"
-                    ariaLabel="Request version"
-                  >
+        <HttpPairSplit
+          splitId="history-msg"
+          scopeKey="proxy-traffic"
+          modes={["side", "single"]}
+          renderRequest={(switcher) => (
+            <HttpView
+              title={
+                entry?.original_request ? (
+                  <span className="popover-anchor msg-variant-wrap">
                     <button
+                      ref={reqVariantBtnRef}
                       type="button"
-                      role="menuitemradio"
-                      aria-checked={beforeRules}
-                      className={`menu-item msg-variant-item${beforeRules ? " on" : ""}`}
-                      onClick={() => {
-                        setBeforeRules(true);
-                        setReqVariantOpen(false);
-                      }}
+                      className={`msg-variant-btn${reqVariantOpen ? " open" : ""}`}
+                      onClick={() => setReqVariantOpen((v) => !v)}
+                      title={ruleEditNote(entry.entry.edited_by)}
+                      aria-haspopup="menu"
+                      aria-expanded={reqVariantOpen}
                     >
-                      <span className="msg-variant-check" aria-hidden="true">{beforeRules ? "✓" : ""}</span>
-                      <span>Original request</span>
+                      <span>{beforeRules ? "Original request" : modifiedRequestLabel(entry.entry.edited_by)}</span>
+                      <span className="msg-variant-caret" aria-hidden="true">▾</span>
                     </button>
-                    <button
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={!beforeRules}
-                      className={`menu-item msg-variant-item${!beforeRules ? " on" : ""}`}
-                      onClick={() => {
-                        setBeforeRules(false);
-                        setReqVariantOpen(false);
-                      }}
+                    <AnchoredPopover
+                      open={reqVariantOpen}
+                      anchorRef={reqVariantBtnRef}
+                      onClose={() => setReqVariantOpen(false)}
+                      className="msg-variant-popover"
+                      role="menu"
+                      ariaLabel="Request version"
                     >
-                      <span className="msg-variant-check" aria-hidden="true">{!beforeRules ? "✓" : ""}</span>
-                      <span>{modifiedRequestLabel(entry.entry.edited_by)}</span>
-                    </button>
-                  </AnchoredPopover>
-                </span>
-              ) : (
-                "Request"
-              )
-            }
-            value={entry ? bodyText(beforeRules && entry.original_request ? entry.original_request : entry.request) : ""}
-            binary={isBinary(beforeRules && entry?.original_request ? entry.original_request : entry?.request)}
-            target={activeRow ? originOf(activeRow.url) : undefined}
-            placeholder="Select a request"
-            onSendToDecoder={app.sendToDecoder}
-            onSendToComparer={app.sendToComparer}
-            onToast={app.toast}
-            contextMenu={() => msgContext(false)}
-            extra={
-              <>
-                {reqColor && (
-                  <span
-                    className={`msg-color-indicator pwnfox-${reqColor}`}
-                    title={
-                      activePwnfox
-                        ? `PwnFox container: ${activePwnfox} (filter: tag:pwnfox:${activePwnfox})`
-                        : `Highlight: ${activeHighlight}`
-                    }
-                  >
-                    <span className="msg-color-dot" aria-hidden="true" />
-                    <span>{activePwnfox ? `PwnFox · ${activePwnfox}` : activeHighlight}</span>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={beforeRules}
+                        className={`menu-item msg-variant-item${beforeRules ? " on" : ""}`}
+                        onClick={() => {
+                          setBeforeRules(true);
+                          setReqVariantOpen(false);
+                        }}
+                      >
+                        <span className="msg-variant-check" aria-hidden="true">{beforeRules ? "✓" : ""}</span>
+                        <span>Original request</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={!beforeRules}
+                        className={`menu-item msg-variant-item${!beforeRules ? " on" : ""}`}
+                        onClick={() => {
+                          setBeforeRules(false);
+                          setReqVariantOpen(false);
+                        }}
+                      >
+                        <span className="msg-variant-check" aria-hidden="true">{!beforeRules ? "✓" : ""}</span>
+                        <span>{modifiedRequestLabel(entry.entry.edited_by)}</span>
+                      </button>
+                    </AnchoredPopover>
                   </span>
-                )}
-              </>
-            }
-          />
-          <HttpView
-            title={
-              entry?.modified_response ? (
-                <span className="popover-anchor msg-variant-wrap">
-                  <button
-                    ref={respVariantBtnRef}
-                    type="button"
-                    className={`msg-variant-btn${respVariantOpen ? " open" : ""}`}
-                    onClick={() => setRespVariantOpen((v) => !v)}
-                    title={ruleEditNote(entry.response_edits)}
-                    aria-haspopup="menu"
-                    aria-expanded={respVariantOpen}
-                  >
-                    <span>{afterRules ? modifiedResponseLabel(entry.response_edits) : "Original response"}</span>
-                    <span className="msg-variant-caret" aria-hidden="true">▾</span>
-                  </button>
-                  <AnchoredPopover
-                    open={respVariantOpen}
-                    anchorRef={respVariantBtnRef}
-                    onClose={() => setRespVariantOpen(false)}
-                    className="msg-variant-popover"
-                    role="menu"
-                    ariaLabel="Response version"
-                  >
-                    <button
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={!afterRules}
-                      className={`menu-item msg-variant-item${!afterRules ? " on" : ""}`}
-                      onClick={() => {
-                        setAfterRules(false);
-                        setRespVariantOpen(false);
-                      }}
+                ) : (
+                  "Request"
+                )
+              }
+              value={entry ? bodyText(beforeRules && entry.original_request ? entry.original_request : entry.request) : ""}
+              binary={isBinary(beforeRules && entry?.original_request ? entry.original_request : entry?.request)}
+              target={activeRow ? originOf(activeRow.url) : undefined}
+              placeholder="Select a request"
+              onSendToDecoder={app.sendToDecoder}
+              onSendToComparer={app.sendToComparer}
+              onToast={app.toast}
+              contextMenu={() => msgContext(false)}
+              headerExtra={switcher}
+              extra={
+                <>
+                  {reqColor && (
+                    <span
+                      className={`msg-color-indicator pwnfox-${reqColor}`}
+                      title={
+                        activePwnfox
+                          ? `PwnFox container: ${activePwnfox} (filter: tag:pwnfox:${activePwnfox})`
+                          : `Highlight: ${activeHighlight}`
+                      }
                     >
-                      <span className="msg-variant-check" aria-hidden="true">{!afterRules ? "✓" : ""}</span>
-                      <span>Original response</span>
-                    </button>
+                      <span className="msg-color-dot" aria-hidden="true" />
+                      <span>{activePwnfox ? `PwnFox · ${activePwnfox}` : activeHighlight}</span>
+                    </span>
+                  )}
+                </>
+              }
+            />
+          )}
+          renderResponse={(switcher) => (
+            <HttpView
+              title={
+                entry?.modified_response ? (
+                  <span className="popover-anchor msg-variant-wrap">
                     <button
+                      ref={respVariantBtnRef}
                       type="button"
-                      role="menuitemradio"
-                      aria-checked={afterRules}
-                      className={`menu-item msg-variant-item${afterRules ? " on" : ""}`}
-                      onClick={() => {
-                        setAfterRules(true);
-                        setRespVariantOpen(false);
-                      }}
+                      className={`msg-variant-btn${respVariantOpen ? " open" : ""}`}
+                      onClick={() => setRespVariantOpen((v) => !v)}
+                      title={ruleEditNote(entry.response_edits)}
+                      aria-haspopup="menu"
+                      aria-expanded={respVariantOpen}
                     >
-                      <span className="msg-variant-check" aria-hidden="true">{afterRules ? "✓" : ""}</span>
-                      <span>{modifiedResponseLabel(entry.response_edits)}</span>
+                      <span>{afterRules ? modifiedResponseLabel(entry.response_edits) : "Original response"}</span>
+                      <span className="msg-variant-caret" aria-hidden="true">▾</span>
                     </button>
-                  </AnchoredPopover>
-                </span>
-              ) : (
-                "Response"
-              )
-            }
-            isResponse
-            value={entry ? (afterRules && entry.modified_response ? bodyText(entry.modified_response) : rawResponse(entry)) : ""}
-            binary={isBinary(afterRules && entry?.modified_response ? entry.modified_response : entry?.response?.body)}
-            placeholder={entry?.entry.error ?? ""}
-            onSendToDecoder={app.sendToDecoder}
-            onSendToComparer={app.sendToComparer}
-            onToast={app.toast}
-            contextMenu={() => msgContext(true)}
-            extra={
-              <>
-                {scriptStop(entry?.entry.edited_by) && (
-                  <span className="warn-text" role="note">
-                    {scriptStop(entry?.entry.edited_by)?.note}
+                    <AnchoredPopover
+                      open={respVariantOpen}
+                      anchorRef={respVariantBtnRef}
+                      onClose={() => setRespVariantOpen(false)}
+                      className="msg-variant-popover"
+                      role="menu"
+                      ariaLabel="Response version"
+                    >
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={!afterRules}
+                        className={`menu-item msg-variant-item${!afterRules ? " on" : ""}`}
+                        onClick={() => {
+                          setAfterRules(false);
+                          setRespVariantOpen(false);
+                        }}
+                      >
+                        <span className="msg-variant-check" aria-hidden="true">{!afterRules ? "✓" : ""}</span>
+                        <span>Original response</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={afterRules}
+                        className={`menu-item msg-variant-item${afterRules ? " on" : ""}`}
+                        onClick={() => {
+                          setAfterRules(true);
+                          setRespVariantOpen(false);
+                        }}
+                      >
+                        <span className="msg-variant-check" aria-hidden="true">{afterRules ? "✓" : ""}</span>
+                        <span>{modifiedResponseLabel(entry.response_edits)}</span>
+                      </button>
+                    </AnchoredPopover>
                   </span>
-                )}
-                {entry?.duration_ms != null && <span className="muted">{entry.duration_ms} ms</span>}
-              </>
-            }
-          />
-        </Split>
+                ) : (
+                  "Response"
+                )
+              }
+              isResponse
+              value={entry ? (afterRules && entry.modified_response ? bodyText(entry.modified_response) : rawResponse(entry)) : ""}
+              binary={isBinary(afterRules && entry?.modified_response ? entry.modified_response : entry?.response?.body)}
+              placeholder={entry?.entry.error ?? ""}
+              onSendToDecoder={app.sendToDecoder}
+              onSendToComparer={app.sendToComparer}
+              onToast={app.toast}
+              contextMenu={() => msgContext(true)}
+              headerExtra={switcher}
+              extra={
+                <>
+                  {scriptStop(entry?.entry.edited_by) && (
+                    <span className="warn-text" role="note">
+                      {scriptStop(entry?.entry.edited_by)?.note}
+                    </span>
+                  )}
+                  {entry?.duration_ms != null && <span className="muted">{entry.duration_ms} ms</span>}
+                </>
+              }
+            />
+          )}
+        />
       </Split>
       <Menu menu={menu} close={close} />
       {poc && <PocDialog kind={poc.kind} source={poc.source} close={() => setPoc(null)} />}
+      <TrafficFilterModal
+        open={filterModalOpen}
+        value={trafficHistoryFilter}
+        savedScripts={trafficScripts}
+        preview={modalPreviewStats}
+        onDraftChange={setModalDraftFilter}
+        onApply={(next, closeAfter) => {
+          persistTrafficHistoryFilter(next);
+          if (closeAfter) setFilterModalOpen(false);
+        }}
+        onClose={() => setFilterModalOpen(false)}
+        onSaveScript={handleSaveTrafficScript}
+        onDeleteScript={handleDeleteTrafficScript}
+      />
     </div>
   );
 }
@@ -1334,24 +1628,31 @@ function Intercept({
     });
   const onHeldContextMenu = (r: Held, ev: React.MouseEvent) => {
     const manual = heldColors[r.id] ?? "none";
-    openHeldMenu(ev, [
-      {
-        label: "Highlight",
-        children: ORGANISER_COLORS.map((c) => ({
-          label: `${manual === c.id ? "✓ " : ""}${c.label}`,
-          swatch: c.hex || "none",
-          action: () =>
+    openHeldMenu(
+      ev,
+      buildMessageContextMenu({
+        isResponse: r.direction === "response",
+        onRequestInBrowser: () => void openUrlInBrowser(r.url, app.toast),
+        onAddHostToScope: () => void updateHostScope(r.url, "include", app.toast),
+        onExcludeHostFromScope: () => void updateHostScope(r.url, "exclude", app.toast),
+        onRevealInSiteMap: () => {
+          app.setTab("target");
+          setTimeout(() => dispatchFocusSiteMap({ url: r.url }), 0);
+        },
+        onCopyUrl: () => navigator.clipboard.writeText(r.url).then(() => app.toast("URL copied")),
+        highlight: {
+          current: manual,
+          colors: ORGANISER_COLORS,
+          onSelect: (cid) =>
             setHeldColors((prev) => {
               const next = { ...prev };
-              if (c.id === "none") delete next[r.id];
-              else next[r.id] = c.id;
+              if (cid === "none") delete next[r.id];
+              else next[r.id] = cid as OrganiserColor;
               return next;
             }),
-        })),
-      },
-      "-",
-      { label: "Copy URL", action: () => navigator.clipboard.writeText(r.url) },
-    ]);
+        },
+      }),
+    );
   };
   const nothingHeld: string | false = message ? false : "Nothing is held";
   useActions([
@@ -1578,7 +1879,15 @@ function Intercept({
               onSendToFuzzer: canSendReq
                 ? () => app.sendToFuzzer({ raw: message.text, binary: message.binary, target: originOf(item.url) })
                 : undefined,
-              onCopyUrl: () => navigator.clipboard.writeText(item.url),
+              onPassiveScan: () => void runPassiveScan(app.toast),
+              onRequestInBrowser: () => void openUrlInBrowser(item.url, app.toast),
+              onAddHostToScope: () => void updateHostScope(item.url, "include", app.toast),
+              onExcludeHostFromScope: () => void updateHostScope(item.url, "exclude", app.toast),
+              onRevealInSiteMap: () => {
+                app.setTab("target");
+                setTimeout(() => dispatchFocusSiteMap({ url: item.url }), 0);
+              },
+              onCopyUrl: () => navigator.clipboard.writeText(item.url).then(() => app.toast("URL copied")),
               onCopyAsCurl: canSendReq
                 ? () => copyAsCurl(message.text, originOf(item.url), message.binary, app.toast)
                 : undefined,

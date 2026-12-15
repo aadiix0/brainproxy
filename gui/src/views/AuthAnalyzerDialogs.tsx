@@ -861,7 +861,9 @@ export function EndpointVaultModal({
               · {vault.length} stored
             </span>
           </span>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
+          <button type="button" className="btn primary small" onClick={onClose} title="Close Endpoint Baseline Vault (Esc)">
+            Close
+          </button>
         </div>
 
         {vault.length === 0 ? (
@@ -1154,10 +1156,6 @@ export function EndpointVaultModal({
             </div>
           </div>
         )}
-
-        <div className="modal-foot">
-          <button type="button" className="btn primary" onClick={onClose}>Close</button>
-        </div>
       </div>
     </div>
   );

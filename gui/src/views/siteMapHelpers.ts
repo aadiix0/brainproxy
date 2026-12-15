@@ -9,7 +9,7 @@ import type { JsFileRecord, JsFindingItem } from "./jsReconEngine.ts";
 export const SITEMAP_TITLE_PREFIX = "hl-title:";
 export const MAX_HIGHLIGHT_TITLE = 48;
 
-export type SiteMapViewMode = "contents" | "issues" | "split";
+export type SiteMapViewMode = "contents" | "split";
 export type SiteMapDrawerPanel = "inspector" | "notes";
 export type SiteMapDrawerDock = "closed" | "tabs" | "stacked";
 
@@ -18,6 +18,8 @@ export interface SiteMapPrefs {
   drawerDock: SiteMapDrawerDock;
   drawerPanel: SiteMapDrawerPanel;
   drawerWidth: number;
+  showTreeBadges: boolean;
+  onlyIssueNodes: boolean;
 }
 
 export const DEFAULT_SITEMAP_PREFS: SiteMapPrefs = {
@@ -25,23 +27,37 @@ export const DEFAULT_SITEMAP_PREFS: SiteMapPrefs = {
   drawerDock: "closed",
   drawerPanel: "inspector",
   drawerWidth: 340,
+  showTreeBadges: false,
+  onlyIssueNodes: false,
 };
 
 const SITEMAP_PREFS_KEY = "brainproxy.sitemap.prefs.v1";
+
+/** Normalizes persisted Site map view modes (legacy `"issues"` upgrades cleanly to `"split"`). */
+export function normalizeSiteMapViewMode(raw: unknown): SiteMapViewMode {
+  return raw === "split" || raw === "issues" ? "split" : "contents";
+}
+
+export function normalizeSiteMapPrefs(raw: Partial<SiteMapPrefs> | null | undefined): SiteMapPrefs {
+  const p = raw ?? {};
+  return {
+    viewMode: normalizeSiteMapViewMode(p.viewMode),
+    drawerDock: p.drawerDock === "tabs" || p.drawerDock === "stacked" ? p.drawerDock : "closed",
+    drawerPanel: p.drawerPanel === "notes" ? "notes" : "inspector",
+    drawerWidth:
+      typeof p.drawerWidth === "number" && Number.isFinite(p.drawerWidth)
+        ? Math.max(240, Math.min(640, Math.round(p.drawerWidth)))
+        : 340,
+    showTreeBadges: typeof p.showTreeBadges === "boolean" ? p.showTreeBadges : false,
+    onlyIssueNodes: typeof p.onlyIssueNodes === "boolean" ? p.onlyIssueNodes : false,
+  };
+}
 
 export function loadSiteMapPrefs(): SiteMapPrefs {
   try {
     const raw = localStorage.getItem(SITEMAP_PREFS_KEY);
     if (!raw) return DEFAULT_SITEMAP_PREFS;
-    const p = JSON.parse(raw);
-    return {
-      viewMode: p.viewMode === "issues" || p.viewMode === "split" ? p.viewMode : "contents",
-      drawerDock: p.drawerDock === "tabs" || p.drawerDock === "stacked" ? p.drawerDock : "closed",
-      drawerPanel: p.drawerPanel === "notes" ? "notes" : "inspector",
-      drawerWidth: typeof p.drawerWidth === "number" && Number.isFinite(p.drawerWidth)
-        ? Math.max(240, Math.min(640, Math.round(p.drawerWidth)))
-        : 340,
-    };
+    return normalizeSiteMapPrefs(JSON.parse(raw));
   } catch {
     return DEFAULT_SITEMAP_PREFS;
   }
@@ -53,6 +69,144 @@ export function saveSiteMapPrefs(prefs: SiteMapPrefs): void {
   } catch {
     /* ignore storage unavailable */
   }
+}
+
+export type TargetCollapsibleTab = "map" | "js";
+
+export interface TargetExpandedState {
+  map: boolean;
+  js: boolean;
+}
+
+const TARGET_EXPANDED_KEY = "brainproxy.target.filters_expanded.v1";
+
+export const DEFAULT_TARGET_EXPANDED: TargetExpandedState = {
+  map: false,
+  js: false,
+};
+
+export function loadTargetExpanded(): TargetExpandedState {
+  try {
+    const raw = localStorage.getItem(TARGET_EXPANDED_KEY);
+    if (!raw) return DEFAULT_TARGET_EXPANDED;
+    const p = JSON.parse(raw);
+    return {
+      map: typeof p.map === "boolean" ? p.map : false,
+      js: typeof p.js === "boolean" ? p.js : false,
+    };
+  } catch {
+    return DEFAULT_TARGET_EXPANDED;
+  }
+}
+
+export function saveTargetExpanded(state: TargetExpandedState): void {
+  try {
+    localStorage.setItem(TARGET_EXPANDED_KEY, JSON.stringify(state));
+  } catch {
+    /* ignore storage unavailable */
+  }
+}
+
+export type SiteMapLeafKind = "js" | "api" | "auth" | "asset" | "page";
+
+const JS_EXT_RE = /\.(m?js|cjs|jsx|tsx?|js\.map|map)$/i;
+const ASSET_EXT_RE = /\.(css|scss|less|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|pdf)$/i;
+const API_EXT_RE = /\.(json|xml|ya?ml|graphql|gql|proto)$/i;
+const AUTH_SEG_RE = /(?:^|\/)(login|signin|sign-in|signup|sign-up|register|auth|oauth2?|oidc|sso|token|tokens|session|logout|signout|admin|password|reset|verify|mfa|2fa|jwt|callback)(?:$|\/|\.)/i;
+const API_PATH_RE = /(?:^|\/)(api|v[1-9]\d*|graphql|gql|rpc|rest|ajax|webhook|webhooks)(?:$|\/)/i;
+const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/** Classifies a leaf Site map node into a color-coded resource type for its tree icon. */
+export function classifyLeafResource(
+  path: string,
+  name: string,
+  methods?: Iterable<string>,
+): SiteMapLeafKind {
+  const cleanName = (name || "").split(/[?#]/, 1)[0].trim();
+  const cleanPath = (path || "").split(/[?#]/, 1)[0].trim();
+
+  if (JS_EXT_RE.test(cleanName) || JS_EXT_RE.test(cleanPath)) return "js";
+  if (ASSET_EXT_RE.test(cleanName) || ASSET_EXT_RE.test(cleanPath)) return "asset";
+  if (AUTH_SEG_RE.test(cleanPath) || AUTH_SEG_RE.test(cleanName)) return "auth";
+  if (API_EXT_RE.test(cleanName) || API_PATH_RE.test(cleanPath)) return "api";
+  if (methods) {
+    for (const m of methods) {
+      if (MUTATION_METHODS.has(m.toUpperCase())) return "api";
+    }
+  }
+  return "page";
+}
+
+export interface SiteMapTreeNodeLike {
+  key: string;
+  origin: string;
+  path: string;
+  name: string;
+  risk: number;
+  children: Map<string, SiteMapTreeNodeLike>;
+}
+
+/** Filters a Site map tree by substring query and/or issue presence, keeping matching ancestor chains. */
+export function filterSiteMapTree<T extends SiteMapTreeNodeLike>(
+  roots: T[],
+  opts: { query: string; onlyIssues: boolean },
+): { roots: T[]; forceExpand: boolean } {
+  const q = opts.query.trim().toLowerCase();
+  const onlyIssues = opts.onlyIssues;
+  if (!q && !onlyIssues) {
+    return { roots, forceExpand: false };
+  }
+
+  const visit = (node: T): T | null => {
+    const filteredKids = new Map<string, T>();
+    for (const [seg, child] of node.children.entries()) {
+      const kept = visit(child as T);
+      if (kept) filteredKids.set(seg, kept);
+    }
+
+    const textHit =
+      !q ||
+      node.name.toLowerCase().includes(q) ||
+      node.path.toLowerCase().includes(q) ||
+      node.origin.toLowerCase().includes(q);
+    const issueHit = !onlyIssues || node.risk >= 0;
+
+    if (filteredKids.size > 0 || (textHit && issueHit)) {
+      return {
+        ...node,
+        children: filteredKids,
+      };
+    }
+    return null;
+  };
+
+  const out: T[] = [];
+  for (const r of roots) {
+    const kept = visit(r);
+    if (kept) out.push(kept);
+  }
+  return { roots: out, forceExpand: q.length > 0 };
+}
+
+/** Collects keys of all root and nested branch nodes that have children. */
+export function collectBranchKeys<T extends SiteMapTreeNodeLike>(roots: T[]): {
+  rootKeys: string[];
+  nestedBranchKeys: string[];
+} {
+  const rootKeys: string[] = [];
+  const nestedBranchKeys: string[] = [];
+
+  const walk = (node: T, depth: number) => {
+    if (node.children.size === 0) return;
+    if (depth === 0) rootKeys.push(node.key);
+    else nestedBranchKeys.push(node.key);
+    for (const child of node.children.values()) {
+      walk(child as T, depth + 1);
+    }
+  };
+
+  for (const r of roots) walk(r, 0);
+  return { rootKeys, nestedBranchKeys };
 }
 
 /** Cleans a user-provided highlight title for safe tag storage. */

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { historyRequest, pathOf, rawResponse, run } from "../api";
 import { originOf, organiserMenuItems, useApp } from "../store";
 import { DataTable, type Column } from "../ui/DataTable";
@@ -62,9 +63,15 @@ interface ContextInspect {
 export function JsRecon({
   active,
   onUnreadChange,
+  filtersExpanded = true,
+  onToggleFilters,
+  headerSlot,
 }: {
   active: boolean;
   onUnreadChange?: (count: number) => void;
+  filtersExpanded?: boolean;
+  onToggleFilters?: () => void;
+  headerSlot?: HTMLDivElement | null;
 }) {
   const app = useApp();
   const [mode, setMode] = useState<JsWorkspaceMode>("recon");
@@ -1064,9 +1071,48 @@ export function JsRecon({
     );
   };
 
+  const activeJsFilterCount =
+    (search.trim() ? 1 : 0) + (!hideVendor ? 1 : 0) + (!includeInline ? 1 : 0);
+
   return (
     <div className="col fill">
-      <div className="toolbar">
+      {headerSlot &&
+        onToggleFilters &&
+        createPortal(
+          <>
+            <button
+              type="button"
+              className={`proxy-collapse-btn${filtersExpanded ? " open" : ""}${activeJsFilterCount > 0 ? " has-active" : ""}`}
+              onClick={onToggleFilters}
+              aria-expanded={filtersExpanded}
+              title={filtersExpanded ? "Collapse JS filters" : "Expand JS filters"}
+            >
+              <span className="proxy-collapse-arrow" aria-hidden="true">▸</span>
+              {activeJsFilterCount > 0 && (
+                <span className="proxy-filter-badge" title={`${activeJsFilterCount} active filter${activeJsFilterCount === 1 ? "" : "s"}`}>
+                  {activeJsFilterCount}
+                </span>
+              )}
+            </button>
+            {!filtersExpanded && activeJsFilterCount > 0 && (
+              <button
+                type="button"
+                className="proxy-inline-reset"
+                onClick={() => {
+                  setSearch("");
+                  setHideVendor(true);
+                  setIncludeInline(true);
+                }}
+                title="Reset JS filters"
+              >
+                Reset
+              </button>
+            )}
+          </>,
+          headerSlot,
+        )}
+
+      <div className="toolbar js-mode-bar">
         <div className="seg" role="tablist" aria-label="JS workspace section">
           <button className={mode === "recon" ? "on" : ""} onClick={() => setMode("recon")}>
             Endpoints &amp; Parameters
@@ -1075,20 +1121,6 @@ export function JsRecon({
             Secrets &amp; Sinks{secCounts.all > 0 ? ` (${secCounts.all})` : ""}
           </button>
         </div>
-
-        <label className="check" title="Hide scripts matching vendor and exclusion patterns (jQuery, analytics, etc.)">
-          <input type="checkbox" checked={hideVendor} onChange={(e) => setHideVendor(e.target.checked)} /> Hide vendor libs
-        </label>
-        <label className="check" title="Include inline <script> blocks extracted from captured HTML responses">
-          <input type="checkbox" checked={includeInline} onChange={(e) => setIncludeInline(e.target.checked)} /> Inline &lt;script&gt;
-        </label>
-
-        <input
-          className="input js-search"
-          placeholder="Filter endpoints, params, secrets, sinks..."
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-        />
 
         <div className="toolbar-end">
           <button className="btn small" onClick={() => setAnalyzeOpen(true)} title="Paste or upload a JS file to analyze immediately">
@@ -1105,6 +1137,36 @@ export function JsRecon({
           </button>
         </div>
       </div>
+
+      {filtersExpanded && (
+        <div className="toolbar proxy-collapsible-bar js-filter-bar">
+          <label className="check" title="Hide scripts matching vendor and exclusion patterns (jQuery, analytics, etc.)">
+            <input type="checkbox" checked={hideVendor} onChange={(e) => setHideVendor(e.target.checked)} /> Hide vendor libs
+          </label>
+          <label className="check" title="Include inline <script> blocks extracted from captured HTML responses">
+            <input type="checkbox" checked={includeInline} onChange={(e) => setIncludeInline(e.target.checked)} /> Inline &lt;script&gt;
+          </label>
+          <input
+            className="input js-search"
+            placeholder="Filter endpoints, params, secrets, sinks..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          {activeJsFilterCount > 0 && (
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => {
+                setSearch("");
+                setHideVendor(true);
+                setIncludeInline(true);
+              }}
+            >
+              Reset
+            </button>
+          )}
+        </div>
+      )}
 
       {summary.files.length === 0 ? (
         <div className="empty js-empty-hero">

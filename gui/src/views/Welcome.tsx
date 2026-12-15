@@ -13,6 +13,15 @@ import { MadeBy } from "../ui/Brand";
 import { baseName, deletedNotice, forgetProject } from "./deleteProject";
 import { copySaved } from "./trafficFilter";
 import { isAbsolute } from "./recentProjects";
+import {
+  loadNewProjectPrefs,
+  parentDirOf,
+  projectFileName,
+  resolveProjectPath,
+  saveNewProjectPrefs,
+  type ProgramKind,
+  type ProgramVisibility,
+} from "./projectPath";
 
 const RECENT = "recent-projects";
 
@@ -46,13 +55,7 @@ export const FILTERS = [{ name: "brainproxy project", extensions: ["bpdb"] }];
 
 /** A file name from an engagement name: "Acme Web (Q4)" -> "acme-web-q4.bpdb". */
 function fileName(name: string): string {
-  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-  return `${slug || "engagement"}.bpdb`;
-}
-
-function dirOf(path: string): string {
-  const i = path.lastIndexOf("/");
-  return i > 0 ? path.slice(0, i) : "";
+  return projectFileName(name);
 }
 
 const FULL_PATH = "Use a full path, e.g. /home/you/engagements";
@@ -64,7 +67,7 @@ export async function chooseProjectFile(name: string): Promise<string | null> {
     const dialog = await import("@tauri-apps/plugin-dialog");
     p = await dialog.save({ filters: FILTERS, defaultPath: fileName(name) });
   } else {
-    const dir = dirOf(recent()[0] ?? "");
+    const dir = parentDirOf(recent()[0] ?? "");
     p = window.prompt("Save the engagement as (full path):", dir ? `${dir}/${fileName(name)}` : "")?.trim() || null;
     if (p && !isAbsolute(p)) throw new Error(`${FULL_PATH}/${fileName(name)}.`);
   }
@@ -350,12 +353,26 @@ const PLATFORMS = [
   { id: "custom", label: "Custom…", slug: "" },
 ] as const;
 
+const VISIBILITIES: readonly { id: ProgramVisibility; label: string }[] = [
+  { id: "", label: "None" },
+  { id: "private", label: "Private" },
+  { id: "public", label: "Public" },
+];
+
+const PROGRAM_KINDS: readonly { id: ProgramKind; label: string }[] = [
+  { id: "", label: "None" },
+  { id: "VDP", label: "VDP" },
+  { id: "BBP", label: "BBP" },
+];
+
 function NewEngagement({ open, cancel, temp }: { open: Open; cancel: () => void; temp: TempPlace | null }) {
+  const savedPrefs = useMemo(() => loadNewProjectPrefs(), []);
   const [name, setName] = useState("My Engagement");
-  const [platform, setPlatform] = useState<string>("none");
-  const [customPlatform, setCustomPlatform] = useState<string>("");
-  const [dir, setDir] = useState(() => dirOf(recent()[0] ?? "") || "/app/applet");
-  const [file, setFile] = useState<string | null>(null); // set when the user picked a file explicitly
+  const [platform, setPlatform] = useState<string>(savedPrefs.platform || "none");
+  const [customPlatform, setCustomPlatform] = useState<string>(savedPrefs.customPlatform || "");
+  const [visibility, setVisibility] = useState<ProgramVisibility>("");
+  const [programKind, setProgramKind] = useState<ProgramKind>("");
+  const [dir, setDir] = useState(() => savedPrefs.baseDir || parentDirOf(recent()[0] ?? "") || "/app/applet");
   const [targets, setTargets] = useState("0.0.0.0/0\nlocalhost");
   const [excludes, setExcludes] = useState("");
   const [showExcludes, setShowExcludes] = useState(false);
@@ -366,29 +383,52 @@ function NewEngagement({ open, cancel, temp }: { open: Open; cancel: () => void;
   const effectivePlatform = platform === "custom"
     ? customPlatform.trim()
     : (PLATFORMS.find((p) => p.id === platform)?.slug || "");
-  const platformSlug = effectivePlatform ? effectivePlatform.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") : "";
 
   const included = useMemo(() => (targets.trim() ? targets.split("\n").map(parseTarget).filter((t) => t != null) : [{ value: "0.0.0.0/0", ok: true }]), [targets]);
   const excluded = useMemo(() => excludes.split("\n").map(parseTarget).filter((t) => t != null), [excludes]);
   const bad = [...included, ...excluded].filter((t) => !t.ok);
   const valid = included.filter((t) => t.ok).length;
 
-  const baseFile = fileName(name || "engagement");
-  const projectPath = file ?? (dir
-    ? (platformSlug ? `${dir.replace(/\/$/, "")}/${platformSlug}/${baseFile}` : `${dir.replace(/\/$/, "")}/${baseFile}`)
-    : (platformSlug ? `/app/applet/${platformSlug}/${baseFile}` : `/app/applet/${baseFile}`));
+  const resolved = useMemo(
+    () =>
+      resolveProjectPath({
+        baseDir: dir,
+        name,
+        platformSlug: effectivePlatform,
+        visibility,
+        programKind,
+        fallbackDir: "/app/applet",
+      }),
+    [dir, name, effectivePlatform, visibility, programKind],
+  );
+  const projectPath = resolved.fullPath;
+  const fullName = resolved.displayName;
   const relative = !inTauri ? false : (!!projectPath && !isAbsolute(projectPath));
-  const ready = bad.length === 0 && (temp ? true : !!projectPath) && authorized && !busy;
+  const ready = bad.length === 0 && (temp ? true : !!projectPath && !relative) && authorized && !busy;
+
+  const updateDir = (nextDir: string) => {
+    setDir(nextDir);
+    saveNewProjectPrefs({ baseDir: nextDir });
+  };
+
+  const updatePlatform = (nextPlatform: string, nextCustom?: string) => {
+    setPlatform(nextPlatform);
+    const customVal = nextCustom !== undefined ? nextCustom : nextPlatform === "custom" ? customPlatform : "";
+    if (nextPlatform !== "custom") setCustomPlatform("");
+    saveNewProjectPrefs({ platform: nextPlatform, customPlatform: customVal });
+  };
 
   const chooseLocation = async () => {
     const dialog = await import("@tauri-apps/plugin-dialog");
-    const p = await dialog.save({ filters: FILTERS, defaultPath: projectPath || fileName(name) });
-    if (typeof p === "string") setFile(p.endsWith(".bpdb") ? p : `${p}.bpdb`);
+    const picked = await dialog.open({
+      directory: true,
+      multiple: false,
+      defaultPath: dir || undefined,
+    });
+    if (typeof picked === "string" && picked.trim()) {
+      updateDir(picked.trim());
+    }
   };
-
-  const fullName = effectivePlatform && !name.toLowerCase().includes(effectivePlatform.toLowerCase())
-    ? `[${effectivePlatform}] ${name.trim()}`
-    : name.trim();
 
   const engagementStart = () =>
     run([
@@ -423,6 +463,7 @@ function NewEngagement({ open, cancel, temp }: { open: Open; cancel: () => void;
     if (temp) return createTemp();
     setBusy(true);
     setError("");
+    saveNewProjectPrefs({ baseDir: dir, platform, customPlatform });
     setProject(projectPath);
     try {
       await engagementStart();
@@ -443,34 +484,80 @@ function NewEngagement({ open, cancel, temp }: { open: Open; cancel: () => void;
       <div className="engage-step">
         <span className="step-n">1</span>
         <div className="grow">
-          <label className="label">Engagement name</label>
-          <input className="input full" autoFocus placeholder="e.g. Acme customer portal, Q4 retest" value={name} onChange={(e) => setName(e.target.value)} />
-          <div style={{ marginTop: 10 }}>
-            <label className="label" style={{ marginBottom: 4 }}>Platform / Program Tag</label>
-            <div className="row gap" style={{ flexWrap: "wrap", alignItems: "center" }}>
-              {PLATFORMS.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className={`btn small ${platform === p.id ? "primary" : ""}`}
-                  onClick={() => {
-                    setPlatform(p.id);
-                    if (p.id !== "custom") setCustomPlatform("");
-                  }}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-            {platform === "custom" && (
-              <input
-                className="input full"
-                style={{ marginTop: 6 }}
-                placeholder="Custom platform or client name (e.g. Synack, Cobalt, Private Client)"
-                value={customPlatform}
-                onChange={(e) => setCustomPlatform(e.target.value)}
-              />
+          <div className="row spread" style={{ alignItems: "center", marginBottom: 4 }}>
+            <label className="label" style={{ margin: 0 }}>Engagement name</label>
+            {programKind && fullName && (
+              <span className="small muted mono" title="Final engagement name">
+                → {fullName}
+              </span>
             )}
+          </div>
+          <input className="input full" autoFocus placeholder="e.g. Acme customer portal, Q4 retest" value={name} onChange={(e) => setName(e.target.value)} />
+
+          <div className="engage-tag-grid">
+            <div>
+              <label className="label" style={{ marginBottom: 4 }}>Platform / Program (optional)</label>
+              <div className="row gap" style={{ flexWrap: "wrap", alignItems: "center" }}>
+                {PLATFORMS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`btn small ${platform === p.id ? "primary" : ""}`}
+                    onClick={() => updatePlatform(p.id)}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              {platform === "custom" && (
+                <input
+                  className="input full"
+                  style={{ marginTop: 6 }}
+                  placeholder="Custom platform or client name (e.g. Synack, Cobalt)"
+                  value={customPlatform}
+                  onChange={(e) => {
+                    setCustomPlatform(e.target.value);
+                    saveNewProjectPrefs({ platform: "custom", customPlatform: e.target.value });
+                  }}
+                />
+              )}
+            </div>
+
+            <div className="engage-opt-row">
+              {!temp && (
+                <div>
+                  <label className="label" style={{ marginBottom: 4 }}>Visibility folder (optional)</label>
+                  <div className="row gap" style={{ flexWrap: "wrap", alignItems: "center" }}>
+                    {VISIBILITIES.map((v) => (
+                      <button
+                        key={v.id || "none"}
+                        type="button"
+                        className={`btn small ${visibility === v.id ? "primary" : ""}`}
+                        onClick={() => setVisibility(v.id)}
+                      >
+                        {v.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="label" style={{ marginBottom: 4 }}>Program type suffix (optional)</label>
+                <div className="row gap" style={{ flexWrap: "wrap", alignItems: "center" }}>
+                  {PROGRAM_KINDS.map((k) => (
+                    <button
+                      key={k.id || "none"}
+                      type="button"
+                      className={`btn small ${programKind === k.id ? "primary" : ""}`}
+                      onClick={() => setProgramKind(k.id)}
+                    >
+                      {k.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -495,19 +582,30 @@ function NewEngagement({ open, cancel, temp }: { open: Open; cancel: () => void;
       <div className="engage-step">
         <span className="step-n">2</span>
         <div className="grow">
-          <label className="label">Project file</label>
-          {inTauri ? (
-            <div className="row gap">
-              <span className={`mono path ${projectPath ? "" : "muted"}`}>{projectPath || "Choose where to save the project"}</span>
-              <button className="btn" onClick={chooseLocation}>
-                Choose location…
+          <label className="label">Project folder</label>
+          <div className="row gap">
+            <input
+              className="input grow mono"
+              placeholder="Base folder, e.g. /Users/me/engagements"
+              value={dir}
+              onChange={(e) => updateDir(e.target.value)}
+            />
+            {inTauri && (
+              <button type="button" className="btn" onClick={chooseLocation}>
+                Choose folder…
               </button>
+            )}
+          </div>
+          {projectPath && (
+            <div className="engage-path-preview" title="Missing folders are created automatically when you start the engagement">
+              <span className="engage-path-preview-label">Saved to</span>
+              <span className="mono engage-path-preview-val">{projectPath}</span>
+              {resolved.addedFolders.length > 0 && (
+                <span className="engage-path-preview-badge">
+                  + {resolved.addedFolders.join(" / ")}
+                </span>
+              )}
             </div>
-          ) : (
-            <>
-              <input className="input full mono" placeholder="Folder, e.g. /Users/me/engagements" value={dir} onChange={(e) => setDir(e.target.value)} />
-              {projectPath && <div className="hint mono">{projectPath}</div>}
-            </>
           )}
           {relative && <div className="error">{FULL_PATH} (missing folders are created).</div>}
         </div>

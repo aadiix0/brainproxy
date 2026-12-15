@@ -2,11 +2,17 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   buildSiteMapIssues,
+  classifyLeafResource,
+  collectBranchKeys,
+  filterSiteMapTree,
   highlightTitleFromTags,
+  normalizeSiteMapPrefs,
+  normalizeSiteMapViewMode,
   sanitizeHighlightTitle,
   siteMapHighlightArgs,
   siteMapHighlightBadge,
   withSiteMapHighlight,
+  type SiteMapTreeNodeLike,
 } from "./siteMapHelpers.ts";
 
 describe("siteMapHelpers", () => {
@@ -265,4 +271,94 @@ describe("siteMapHelpers", () => {
     assert.equal(linkfinder.children?.length, 1);
     assert.equal(linkfinder.children?.[0].label, "/assets/chunk.js");
   });
+
+  it("normalizes 2-way Site map view mode (upgrading legacy issues mode to split) and tree prefs", () => {
+    assert.equal(normalizeSiteMapViewMode("contents"), "contents");
+    assert.equal(normalizeSiteMapViewMode("split"), "split");
+    assert.equal(normalizeSiteMapViewMode("issues"), "split");
+    assert.equal(normalizeSiteMapViewMode("unknown"), "contents");
+
+    const prefs = normalizeSiteMapPrefs({
+      viewMode: "issues" as unknown as "split",
+      drawerWidth: 999,
+      showTreeBadges: true,
+      onlyIssueNodes: true,
+    });
+    assert.equal(prefs.viewMode, "split");
+    assert.equal(prefs.drawerWidth, 640);
+    assert.equal(prefs.showTreeBadges, true);
+    assert.equal(prefs.onlyIssueNodes, true);
+
+    const defaults = normalizeSiteMapPrefs(undefined);
+    assert.equal(defaults.viewMode, "contents");
+    assert.equal(defaults.showTreeBadges, false);
+    assert.equal(defaults.onlyIssueNodes, false);
+  });
+
+  it("classifies Site map leaf nodes into JS, API, Auth, Asset, and Page resource types", () => {
+    assert.equal(classifyLeafResource("/static/app.bundle.js", "app.bundle.js"), "js");
+    assert.equal(classifyLeafResource("/assets/chunk.mjs?v=2", "chunk.mjs?v=2"), "js");
+    assert.equal(classifyLeafResource("/static/app.js.map", "app.js.map"), "js");
+
+    assert.equal(classifyLeafResource("/assets/logo.svg", "logo.svg"), "asset");
+    assert.equal(classifyLeafResource("/css/theme.css", "theme.css"), "asset");
+    assert.equal(classifyLeafResource("/fonts/geist.woff2", "geist.woff2"), "asset");
+
+    assert.equal(classifyLeafResource("/oauth/token", "token"), "auth");
+    assert.equal(classifyLeafResource("/api/v1/login", "login"), "auth");
+    assert.equal(classifyLeafResource("/admin/users", "users"), "auth");
+
+    assert.equal(classifyLeafResource("/api/v2/orders", "orders"), "api");
+    assert.equal(classifyLeafResource("/graphql", "graphql"), "api");
+    assert.equal(classifyLeafResource("/config.json", "config.json"), "api");
+    assert.equal(classifyLeafResource("/items/submit", "submit", ["POST"]), "api");
+
+    assert.equal(classifyLeafResource("/dashboard", "dashboard", ["GET"]), "page");
+    assert.equal(classifyLeafResource("/index.html", "index.html", ["GET"]), "page");
+  });
+
+  it("filters Site map trees while preserving matching ancestor chains and collects branch keys", () => {
+    const mk = (
+      key: string,
+      origin: string,
+      path: string,
+      name: string,
+      risk: number,
+      kids: SiteMapTreeNodeLike[] = [],
+    ): SiteMapTreeNodeLike => ({
+      key,
+      origin,
+      path,
+      name,
+      risk,
+      children: new Map(kids.map((k) => [k.name, k])),
+    });
+
+    const jsLeaf = mk("https://a.test|/static/app.js", "https://a.test", "/static/app.js", "app.js", -1);
+    const staticDir = mk("https://a.test|/static", "https://a.test", "/static", "static", -1, [jsLeaf]);
+    const loginLeaf = mk("https://a.test|/api/login", "https://a.test", "/api/login", "login", 3);
+    const apiDir = mk("https://a.test|/api", "https://a.test", "/api", "api", 3, [loginLeaf]);
+    const rootA = mk("https://a.test|", "https://a.test", "", "https://a.test", 3, [staticDir, apiDir]);
+    const rootB = mk("https://b.test|", "https://b.test", "", "https://b.test", -1);
+
+    // Search query keeps ancestor chain and forces expansion
+    const byQuery = filterSiteMapTree([rootA, rootB], { query: "app.js", onlyIssues: false });
+    assert.equal(byQuery.forceExpand, true);
+    assert.equal(byQuery.roots.length, 1);
+    assert.equal(byQuery.roots[0].key, rootA.key);
+    assert.deepEqual([...byQuery.roots[0].children.keys()], ["static"]);
+    assert.deepEqual([...byQuery.roots[0].children.get("static")!.children.keys()], ["app.js"]);
+
+    // Issues-only keeps branches with findings
+    const byIssues = filterSiteMapTree([rootA, rootB], { query: "", onlyIssues: true });
+    assert.equal(byIssues.forceExpand, false);
+    assert.equal(byIssues.roots.length, 1);
+    assert.deepEqual([...byIssues.roots[0].children.keys()], ["api"]);
+
+    // Branch key collection separates roots from nested directories
+    const keys = collectBranchKeys([rootA, rootB]);
+    assert.deepEqual(keys.rootKeys, [rootA.key]);
+    assert.deepEqual(keys.nestedBranchKeys, [staticDir.key, apiDir.key]);
+  });
 });
+

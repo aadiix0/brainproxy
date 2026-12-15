@@ -24,7 +24,7 @@ pub const AUTHZ_KEY: &str = "authz";
 pub const PWNFOX_KEY: &str = "pwnfox";
 pub const PWNFOX_HEADER: &str = "X-Pwnfox-Color";
 /// All recognized PwnFox/PwnFoxy container color request headers (case-insensitive).
-pub const PWNFOX_HEADERS: &[&str] = &[PWNFOX_HEADER, "X-PwnFoxy-Color"];
+pub const PWNFOX_HEADERS: &[&str] = &[PWNFOX_HEADER, "X-PwnFoxy-Color", "X-Pwnfox-Container"];
 
 fn default_true() -> bool {
     true
@@ -55,14 +55,27 @@ pub fn is_pwnfox_header(name: &str) -> bool {
     PWNFOX_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h))
 }
 
-/// Extracts and normalizes the PwnFox container color from `X-Pwnfox-Color` / `X-PwnFoxy-Color`,
-/// mapping common turquoise/cyan aliases (`teal`, `aqua`, `turqoise`) cleanly.
+/// Extracts and normalizes the PwnFox container color from `X-Pwnfox-Color` / `X-PwnFoxy-Color` /
+/// `X-Pwnfox-Container`, mapping common turquoise/cyan aliases and Firefox container hex codes cleanly.
 pub fn pwnfox_color(headers: &[(String, String)]) -> Option<&'static str> {
     let raw = headers.iter().find(|(k, _)| is_pwnfox_header(k)).map(|(_, v)| v.trim())?;
     if let Some(exact) = PWNFOX_COLORS.iter().copied().find(|c| raw.eq_ignore_ascii_case(c)) {
         return Some(exact);
     }
-    if raw.eq_ignore_ascii_case("teal") || raw.eq_ignore_ascii_case("aqua") || raw.eq_ignore_ascii_case("turqoise") {
+    const TURQUOISE_ALIASES: &[&str] = &[
+        "teal",
+        "aqua",
+        "turqoise",
+        "torquoise",
+        "turquois",
+        "light_blue",
+        "lightblue",
+        "light-blue",
+        "#00c79a",
+        "#14b8a6",
+        "#37adff",
+    ];
+    if TURQUOISE_ALIASES.iter().any(|a| raw.eq_ignore_ascii_case(a)) {
         return Some("turquoise");
     }
     None
@@ -464,9 +477,16 @@ mod tests {
         assert_eq!(pwnfox_color(&headers("teal")), Some("turquoise"));
         assert_eq!(pwnfox_color(&headers("aqua")), Some("turquoise"));
         assert_eq!(pwnfox_color(&headers("turqoise")), Some("turquoise"));
+        assert_eq!(pwnfox_color(&headers("torquoise")), Some("turquoise"));
+        assert_eq!(pwnfox_color(&headers("light_blue")), Some("turquoise"));
+        assert_eq!(pwnfox_color(&headers("#00c79a")), Some("turquoise"));
         assert_eq!(pwnfox_color(&headers("RED")), Some("red"));
         assert_eq!(
             pwnfox_color(&[("Host".into(), "a.test".into()), ("X-PwnFoxy-Color".into(), "turquoise".into())]),
+            Some("turquoise")
+        );
+        assert_eq!(
+            pwnfox_color(&[("Host".into(), "a.test".into()), ("X-Pwnfox-Container".into(), "turquoise".into())]),
             Some("turquoise")
         );
         assert_eq!(pwnfox_color(&headers("unknown")), None);

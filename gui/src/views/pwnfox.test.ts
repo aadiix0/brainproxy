@@ -38,6 +38,9 @@ test("pwnfoxColor and pwnfoxColorFromTags validate known colors and cyan/turquoi
   assert.equal(pwnfoxColor("teal"), "turquoise");
   assert.equal(pwnfoxColor("aqua"), "turquoise");
   assert.equal(pwnfoxColor("turqoise"), "turquoise");
+  assert.equal(pwnfoxColor("torquoise"), "turquoise");
+  assert.equal(pwnfoxColor("light_blue"), "turquoise");
+  assert.equal(pwnfoxColor("#00c79a"), "turquoise");
   assert.equal(pwnfoxColor("evil-class"), null);
   assert.equal(pwnfoxColorFromTags(["highlight", "pwnfox:red"]), "red");
   assert.equal(pwnfoxColorFromTags(["pwnfox:teal"]), "turquoise");

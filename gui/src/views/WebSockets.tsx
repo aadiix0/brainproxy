@@ -218,6 +218,7 @@ export function WebSockets({
     open(ev, [
       {
         label: "Send to Replay",
+        shortcut: "Ctrl+R",
         // `--opcode` takes one type: each type's first ones, merged in order.
         action: () =>
           Promise.all(
@@ -246,6 +247,7 @@ export function WebSockets({
           )
           .catch((e) => app.toast(e.message, "error"));
       }),
+      "-",
       { label: "Copy URL", action: () => navigator.clipboard.writeText(c.url) },
     ]);
 

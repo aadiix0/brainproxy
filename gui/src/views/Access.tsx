@@ -7,6 +7,7 @@ import { bodyText, rawResponse, run, type HistoryEntry } from "../api";
 import { useApp } from "../store";
 import { confirm } from "../ui/Confirm";
 import { HttpView } from "../ui/HttpView";
+import { HttpPairSplit } from "../ui/PaneSwitcher";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
 import { afterStart, grid, KIND_LABEL, KINDS, liveArgs, notTested, parseSkipPaths, runArgs, runLabel, skipSetArgs, type AuthzRun, type CellKind, type Matrix, type RunForm } from "./accessMatrix";
@@ -386,10 +387,19 @@ function Compare({ runId, picked, onClose }: { runId: number; picked: Picked; on
           <p>Loading…</p>
         </div>
       ) : (
-        <Split id="access-compare" dir="row" initial={0.5}>
-          <HttpView value={text(pair.base)} title={`${picked.owner} (baseline) · #${picked.baselineId}`} />
-          <HttpView value={text(pair.other)} title={`${picked.identity} · #${picked.historyId}`} />
-        </Split>
+        <HttpPairSplit
+          splitId="access-compare"
+          scopeKey="access-compare"
+          initial={0.5}
+          reqLabel={picked.owner || "Baseline"}
+          respLabel={picked.identity || "Replayed"}
+          renderRequest={(switcher) => (
+            <HttpView value={text(pair.base)} title={`${picked.owner} (baseline) · #${picked.baselineId}`} headerExtra={switcher} />
+          )}
+          renderResponse={(switcher) => (
+            <HttpView value={text(pair.other)} title={`${picked.identity} · #${picked.historyId}`} headerExtra={switcher} />
+          )}
+        />
       )}
     </div>
   );
