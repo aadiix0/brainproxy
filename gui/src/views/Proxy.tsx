@@ -9,7 +9,7 @@ import { DataTable, type Column } from "../ui/DataTable";
 import { HttpView } from "../ui/HttpView";
 import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
 import { Icon } from "../ui/Icons";
-import { Menu, useMenu } from "../ui/Menu";
+import { Menu, useMenu, type MenuEntry } from "../ui/Menu";
 import { HttpPairSplit } from "../ui/PaneSwitcher";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
@@ -340,6 +340,25 @@ function History({
   const app = useApp();
   const [rows, setRows] = useState<HistoryItem[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [clearedBefore, setClearedBefore] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem("brainproxy:traffic_cleared_before:" + app.project);
+      return raw ? parseInt(raw, 10) || 0 : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [clearedIds, setClearedIds] = useState<Set<number>>(() => {
+    try {
+      const raw = localStorage.getItem("brainproxy:traffic_cleared_ids:" + app.project);
+      if (!raw) return new Set<number>();
+      const arr = JSON.parse(raw);
+      return new Set<number>(Array.isArray(arr) ? arr : []);
+    } catch {
+      return new Set<number>();
+    }
+  });
   const [entry, setEntry] = useState<HistoryEntry | null>(null);
   const [filter, setFilter] = useState<TrafficFilter>(DEFAULT_FILTER);
   const [saved, setSaved] = useState<SavedFilter[]>([]);
@@ -585,6 +604,20 @@ function History({
         saveLocalTrafficScripts(loaded);
       })
       .catch(() => {});
+    run<{ present?: boolean; data?: unknown }>(["project", "state", "traffic_cleared_state"], {
+      project: app.project,
+    })
+      .then((res) => {
+        if (!live || !res?.present || !res.data) return;
+        const d = res.data as { clearedBefore?: number; clearedIds?: number[] };
+        if (typeof d.clearedBefore === "number") {
+          setClearedBefore(d.clearedBefore);
+        }
+        if (Array.isArray(d.clearedIds)) {
+          setClearedIds(new Set(d.clearedIds));
+        }
+      })
+      .catch(() => {});
     return () => {
       live = false;
     };
@@ -639,6 +672,65 @@ function History({
     [persistTrafficScripts],
   );
 
+  const persistClearedState = useCallback(
+    (before: number, idsSet: Set<number>) => {
+      setClearedBefore(before);
+      setClearedIds(idsSet);
+      try {
+        localStorage.setItem("brainproxy:traffic_cleared_before:" + app.project, String(before));
+        localStorage.setItem("brainproxy:traffic_cleared_ids:" + app.project, JSON.stringify([...idsSet]));
+      } catch {}
+      run(["project", "state", "traffic_cleared_state", "--set"], {
+        project: app.project,
+        stdin: JSON.stringify({ clearedBefore: before, clearedIds: [...idsSet] }),
+      }).catch(() => {});
+    },
+    [app.project],
+  );
+
+  const handleClearTraffic = useCallback(async () => {
+    if (
+      !(await confirm(
+        "Clear HTTP traffic history?",
+        "Are you sure you want to clear the HTTP traffic history? (Note: Site Map endpoints and target data will not be cleared.)",
+        "Clear traffic",
+        "Cancel",
+      ))
+    ) {
+      return;
+    }
+    const maxId = rows.reduce((m, r) => Math.max(m, r.id), lastId.current);
+    persistClearedState(maxId, new Set<number>());
+    setSelected(null);
+    setSelectedIds([]);
+    setEntry(null);
+    app.toast("Traffic history cleared", "info");
+  }, [rows, persistClearedState, app]);
+
+  const handleDeleteRequests = useCallback(
+    (targetIds: number[]) => {
+      if (!targetIds.length) return;
+      const nextSet = new Set(clearedIds);
+      for (const id of targetIds) nextSet.add(id);
+      persistClearedState(clearedBefore, nextSet);
+      setSelectedIds((prev) => prev.filter((id) => !targetIds.includes(id)));
+      if (selected != null && targetIds.includes(selected)) {
+        setSelected(null);
+        setEntry(null);
+      }
+      app.toast(
+        targetIds.length === 1 ? `Deleted request #${targetIds[0]}` : `Deleted ${targetIds.length} requests`,
+        "info",
+      );
+    },
+    [clearedBefore, clearedIds, persistClearedState, selected, app],
+  );
+
+  const unclearedRows = useMemo(() => {
+    if (clearedBefore === 0 && clearedIds.size === 0) return rows;
+    return rows.filter((r) => r.id > clearedBefore && !clearedIds.has(r.id));
+  }, [rows, clearedBefore, clearedIds]);
+
   const needsDeepTraffic =
     trafficFilterNeedsDeepColumns(trafficHistoryFilter) ||
     (filterModalOpen && modalDraftFilter != null && trafficFilterNeedsDeepColumns(modalDraftFilter));
@@ -664,8 +756,8 @@ function History({
   );
 
   const deepById = deepTrafficData?.byId;
-  const refused = useMemo(() => rows.filter(isRefused).length, [rows]);
-  const baseShown = useMemo(() => visibleRows(rows, filter, found), [rows, filter, found]);
+  const refused = useMemo(() => unclearedRows.filter(isRefused).length, [unclearedRows]);
+  const baseShown = useMemo(() => visibleRows(unclearedRows, filter, found), [unclearedRows, filter, found]);
   const historyFilterEval = useMemo(
     () => evaluateTrafficHistoryRows(baseShown, trafficHistoryFilter, deepById),
     [baseShown, trafficHistoryFilter, deepById],
@@ -675,9 +767,9 @@ function History({
     const targetFilter = filterModalOpen && modalDraftFilter ? modalDraftFilter : trafficHistoryFilter;
     const draftNeedsDeep = trafficFilterNeedsDeepColumns(targetFilter);
     if (filterModalOpen && draftNeedsDeep && !deepTrafficData?.loaded) {
-      return { matched: 0, total: rows.length, loading: true, error: null, runtimeErrors: 0 };
+      return { matched: 0, total: unclearedRows.length, loading: true, error: null, runtimeErrors: 0 };
     }
-    const res = evaluateTrafficHistoryRows(rows, targetFilter, deepById);
+    const res = evaluateTrafficHistoryRows(unclearedRows, targetFilter, deepById);
     return {
       matched: res.matched.length,
       total: res.total,
@@ -685,7 +777,7 @@ function History({
       error: res.error,
       runtimeErrors: res.runtimeErrors,
     };
-  }, [filterModalOpen, modalDraftFilter, trafficHistoryFilter, deepTrafficData?.loaded, rows, deepById]);
+  }, [filterModalOpen, modalDraftFilter, trafficHistoryFilter, deepTrafficData?.loaded, unclearedRows, deepById]);
   const contents = searchFor(filter) != null;
   const note = contents ? (isCurrent(found, filter) ? searchNote(found, lastId.current) : "Searching…") : "";
 
@@ -805,55 +897,77 @@ function History({
       app.setTab("target");
       setTimeout(() => dispatchFocusSiteMap({ url, historyId }), 0);
     };
-    open(
-      ev,
-      buildMessageContextMenu({
-        isResponse: false,
-        onSendToReplay: () =>
-          handoff(r.id, (h) =>
-            app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } }),
-          ),
-        onSendToOrganiser: sendOrg,
-        organiserCollections: app.organiser.collections,
-        onSendToFuzzer: () => handoff(r.id, app.sendToFuzzer),
-        onSendToAuthAnalyzer: () => app.sendToAuthAnalyzer(r.id),
-        onSendToCodec: () => handoff(r.id, (h) => app.sendToDecoder(h.raw)),
-        onSendRequestToDiff: () => handoff(r.id, (h) => app.sendToComparer(h.raw)),
-        onSendResponseToDiff: () => handoff(r.id, (h) => app.sendToComparer(rawResponse(h.entry))),
-        onAnalyzeJs: () => {
-          app.setTab("target");
-          setTimeout(() => dispatchShowJsRecon({ historyId: r.id }), 0);
-        },
-        onScan: () => scan(pick),
-        scanDisabled: !!noScan,
-        scanHint: noScan ?? undefined,
-        onPassiveScan: () => void runPassiveScan(app.toast),
-        onSendToAccess: () => withMutation(pick).then((p) => app.sendToAccess([p])),
-        accessDisabled: refused,
-        accessHint: refused ? REFUSED_HINT : undefined,
-        onCreateFinding: () => app.newFinding({ url: r.url, method: r.method, history: [r.id] }),
-        onCsrfPoc: () => setPoc({ kind: "csrf", source: { historyId: r.id } }),
-        onClickjackingPoc: () => setPoc({ kind: "clickjacking", source: { historyId: r.id } }),
-        onRequestInBrowser: () => void openUrlInBrowser(r.url, app.toast),
-        onAddHostToScope: () => void updateHostScope(r.url, "include", app.toast),
-        onExcludeHostFromScope: () => void updateHostScope(r.url, "exclude", app.toast),
-        onRevealInSiteMap: () => revealSiteMap(r.url, r.id),
-        onCopyUrl: () => navigator.clipboard.writeText(r.url).then(() => app.toast("URL copied")),
-        onCopyAsCurl: () => handoff(r.id, (h) => copyAsCurl(h.raw, h.target, h.binary, app.toast)),
-        onSaveItem: () =>
-          handoff(r.id, (h) => {
-            const fname = defaultItemFilename(r.url, `traffic-${r.id}.http`);
-            downloadTextFile(fname, buildSaveItemContent(h.raw, rawResponse(h.entry)));
-            app.toast(`Saved ${fname}`);
-          }),
-        highlight: {
-          current: currentColor,
-          colors: ORGANISER_COLORS,
-          onSelect: (id) => highlightColor(r, id as TrafficHighlightColor),
-        },
-        onAddNote: () => promptNote(r),
-      }),
-    );
+    const targetIds = selectedIds.includes(r.id) && selectedIds.length > 1 ? selectedIds : [r.id];
+    const baseItems = buildMessageContextMenu({
+      isResponse: false,
+      onSendToReplay: () =>
+        handoff(r.id, (h) =>
+          app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } }),
+        ),
+      onSendToOrganiser: sendOrg,
+      organiserCollections: app.organiser.collections,
+      onSendToFuzzer: () => handoff(r.id, app.sendToFuzzer),
+      onSendToAuthAnalyzer: () => app.sendToAuthAnalyzer(r.id),
+      onSendToCodec: () => handoff(r.id, (h) => app.sendToDecoder(h.raw)),
+      onSendRequestToDiff: () => handoff(r.id, (h) => app.sendToComparer(h.raw)),
+      onSendResponseToDiff: () => handoff(r.id, (h) => app.sendToComparer(rawResponse(h.entry))),
+      onAnalyzeJs: () => {
+        app.setTab("target");
+        setTimeout(() => dispatchShowJsRecon({ historyId: r.id }), 0);
+      },
+      onScan: () => scan(pick),
+      scanDisabled: !!noScan,
+      scanHint: noScan ?? undefined,
+      onPassiveScan: () => void runPassiveScan(app.toast),
+      onSendToAccess: () => withMutation(pick).then((p) => app.sendToAccess([p])),
+      accessDisabled: refused,
+      accessHint: refused ? REFUSED_HINT : undefined,
+      onCreateFinding: () => app.newFinding({ url: r.url, method: r.method, history: [r.id] }),
+      onCsrfPoc: () => setPoc({ kind: "csrf", source: { historyId: r.id } }),
+      onClickjackingPoc: () => setPoc({ kind: "clickjacking", source: { historyId: r.id } }),
+      onRequestInBrowser: () => void openUrlInBrowser(r.url, app.toast),
+      onAddHostToScope: () => void updateHostScope(r.url, "include", app.toast),
+      onExcludeHostFromScope: () => void updateHostScope(r.url, "exclude", app.toast),
+      onRevealInSiteMap: () => revealSiteMap(r.url, r.id),
+      onCopyUrl: () => navigator.clipboard.writeText(r.url).then(() => app.toast("URL copied")),
+      onCopyAsCurl: () => handoff(r.id, (h) => copyAsCurl(h.raw, h.target, h.binary, app.toast)),
+      onSaveItem: () =>
+        handoff(r.id, (h) => {
+          const fname = defaultItemFilename(r.url, `traffic-${r.id}.http`);
+          downloadTextFile(fname, buildSaveItemContent(h.raw, rawResponse(h.entry)));
+          app.toast(`Saved ${fname}`);
+        }),
+      highlight: {
+        current: currentColor,
+        colors: ORGANISER_COLORS,
+        onSelect: (id) => highlightColor(r, id as TrafficHighlightColor),
+      },
+      onAddNote: () => promptNote(r),
+    });
+    const trafficItems: MenuEntry[] = [
+      ...baseItems,
+      "-",
+      {
+        label: targetIds.length > 1 ? `Delete selected requests (${targetIds.length})` : "Delete request",
+        action: () => handleDeleteRequests(targetIds),
+      },
+      {
+        label: "Clear traffic",
+        action: handleClearTraffic,
+      },
+      ...(clearedBefore > 0 || clearedIds.size > 0
+        ? [
+            {
+              label: "Restore cleared traffic",
+              action: () => {
+                persistClearedState(0, new Set<number>());
+                app.toast("Restored cleared traffic", "info");
+              },
+            },
+          ]
+        : []),
+    ];
+    open(ev, trafficItems);
   };
 
   // Saved filters are kept in the project (`history filters`), so they travel with it.
@@ -894,10 +1008,10 @@ function History({
     persistTrafficHistoryFilter(DEFAULT_TRAFFIC_HISTORY_FILTER);
   };
   const countText = contents
-    ? `${shown.length} match${shown.length === 1 ? "" : "es"} of ${rows.length} items`
-    : shown.length === rows.length
-      ? `${rows.length} items`
-      : `${shown.length} of ${rows.length} items`;
+    ? `${shown.length} match${shown.length === 1 ? "" : "es"} of ${unclearedRows.length} items`
+    : shown.length === unclearedRows.length
+      ? `${unclearedRows.length} items`
+      : `${shown.length} of ${unclearedRows.length} items`;
 
   const promptNote = (item: HistoryItem) => {
     const text = window.prompt("Note for #" + item.id, item.note ?? "");
@@ -912,13 +1026,13 @@ function History({
   const activePwnfox = activeRow ? pwnfoxColorFromTags(activeRow.tags) : null;
   const activeHighlight = activeRow ? highlightColorFromTags(activeRow.tags) : "none";
   const reqColor = activePwnfox || (activeHighlight !== "none" ? activeHighlight : null);
-  const msgContext = (isResponse: boolean) => {
+  const msgContext = (isResponse: boolean): MenuEntry[] => {
     if (!activeRow) return [];
     const pick = { id: activeRow.id, method: activeRow.method, url: activeRow.url };
     const refused = isRefused(activeRow);
     const noScan = scanBlocker(activeRow);
     const currentColor = highlightColorFromTags(activeRow.tags);
-    return buildMessageContextMenu({
+    const baseItems = buildMessageContextMenu({
       isResponse,
       onSendToReplay: () =>
         handoff(activeRow.id, (h) =>
@@ -979,6 +1093,30 @@ function History({
         onSelect: (id) => highlightColor(activeRow, id as TrafficHighlightColor),
       },
     });
+    const msgItems: MenuEntry[] = [
+      ...baseItems,
+      "-",
+      {
+        label: "Delete request",
+        action: () => handleDeleteRequests([activeRow.id]),
+      },
+      {
+        label: "Clear traffic",
+        action: handleClearTraffic,
+      },
+      ...(clearedBefore > 0 || clearedIds.size > 0
+        ? [
+            {
+              label: "Restore cleared traffic",
+              action: () => {
+                persistClearedState(0, new Set<number>());
+                app.toast("Restored cleared traffic", "info");
+              },
+            },
+          ]
+        : []),
+    ];
+    return msgItems;
   };
 
   return (
@@ -1195,6 +1333,22 @@ function History({
           <button className="btn small" onClick={() => setExporting(true)} title="Save what the filter shows as a HAR file, secrets masked">
             Export…
           </button>
+          <button type="button" className="btn small" onClick={handleClearTraffic} title="Clear HTTP traffic history (Site Map data is preserved)">
+            Clear…
+          </button>
+          {clearedBefore > 0 || clearedIds.size > 0 ? (
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => {
+                persistClearedState(0, new Set<number>());
+                app.toast("Restored cleared traffic", "info");
+              }}
+              title="Restore cleared requests in HTTP traffic history"
+            >
+              Restore
+            </button>
+          ) : null}
           {activeFilterCount > 0 && (
             <button type="button" className="btn small" onClick={resetAllTrafficFilters} title="Reset all active Traffic filters">
               Reset
@@ -1209,7 +1363,36 @@ function History({
           columns={COLUMNS}
           rowKey={(r) => r.id}
           selected={selected}
-          onSelect={(r) => setSelected(r.id)}
+          selectedIds={selectedIds}
+          onSelect={(r) => {
+            setSelected(r.id);
+            setSelectedIds((prev) => (prev.includes(r.id) && prev.length > 1 ? prev : [r.id]));
+          }}
+          onSelectRows={(pickedRows, meta) => {
+            if (meta.isToggle) {
+              const toggleId = pickedRows[0]?.id;
+              if (toggleId != null) {
+                setSelectedIds((prev) =>
+                  prev.includes(toggleId) ? prev.filter((id) => id !== toggleId) : [...prev, toggleId],
+                );
+              }
+            } else if (meta.isRange) {
+              setSelectedIds(pickedRows.map((r) => r.id));
+            } else {
+              setSelectedIds(pickedRows.map((r) => r.id));
+            }
+          }}
+          onSelectAll={(allRows) => {
+            const ids = allRows.map((r) => r.id);
+            setSelectedIds(ids);
+            if (ids.length > 0 && (selected == null || !ids.includes(selected))) {
+              setSelected(ids[0]);
+            }
+          }}
+          onDeleteSelected={() => {
+            const targets = selectedIds.length > 0 ? selectedIds : selected != null ? [selected] : [];
+            if (targets.length > 0) handleDeleteRequests(targets);
+          }}
           onActivate={(r) => handoff(r.id, (h) => app.sendToRepeater({ ...h, title: pathOf(r.url).slice(0, 24), origin: { view: "proxy", label: `Traffic #${r.id}` } }))}
           onContextMenu={rowMenu}
           rowClass={(r) => {
@@ -1221,7 +1404,7 @@ function History({
           empty={
             contents
               ? note || "Nothing matches."
-              : rows.length
+              : unclearedRows.length
                 ? "Nothing matches the filter."
                 : "No traffic yet. Start the proxy and point a browser at it, or use Replay."
           }

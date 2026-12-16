@@ -381,8 +381,33 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
   // Poll proxy history when analyzer is listening OR any Live Proxy Sync rules are configured
   const shouldPollHistory =
     analyzerState === "running-all" || analyzerState === "running-manual" || hasAnySyncRules;
+  const lastPollHistoryIdRef = useRef<number>(0);
   const [historyData] = usePoll<{ items: HistoryItem[] }>(
-    () => run(["history", "list", "--limit", "100"]),
+    async () => {
+      if (lastPollHistoryIdRef.current === 0) {
+        const maxRow = await run<{ rows?: Array<{ max_id: number | null }> }>([
+          "query",
+          "SELECT max(id) AS max_id FROM history",
+          "--shape",
+          "objects",
+        ]).catch(() => ({ rows: [] }));
+        const currentMax = maxRow.rows?.[0]?.max_id ?? 0;
+        lastPollHistoryIdRef.current = Math.max(0, currentMax - 100);
+      }
+      const d = await run<{ items: HistoryItem[] }>([
+        "history",
+        "list",
+        "--after",
+        String(lastPollHistoryIdRef.current),
+        "--limit",
+        "300",
+      ]);
+      if (d.items && d.items.length > 0) {
+        const maxId = Math.max(...d.items.map((i) => i.id));
+        if (maxId > lastPollHistoryIdRef.current) lastPollHistoryIdRef.current = maxId;
+      }
+      return d;
+    },
     2000,
     shouldPollHistory,
   );
@@ -405,79 +430,76 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
       syncInFlightRef.current = true;
       if (!opts?.silent) setSyncingNow(true);
       try {
-        const items =
-          opts?.itemsOverride ??
-          ((await run<{ items: HistoryItem[] }>(["history", "list", "--limit", "100"])).items ?? []);
+        const sql =
+          "SELECT id, source, url, tags, CAST(request AS TEXT) AS raw_req FROM history WHERE source = 'proxy' ORDER BY id DESC LIMIT 250";
+        const qRes = await run<{
+          rows?: Array<{
+            id: number;
+            source: string;
+            url: string;
+            tags: string | string[];
+            raw_req: string;
+          }>;
+        }>(["query", sql, "--shape", "objects"]).catch(() => ({ rows: [] }));
 
-        if (opts?.onlyUnseen) {
-          const unseen = items
-            .filter((h) => !syncedHistoryIdsRef.current.has(h.id))
-            .sort((a, b) => a.id - b.id);
-          for (const h of items) syncedHistoryIdsRef.current.add(h.id);
-          if (unseen.length === 0) return;
+        const queryRows = qRes.rows ?? [];
+        const nowStr = new Date().toLocaleTimeString();
 
+        if (queryRows.length > 0) {
           let working = targetSessions;
-          const collectedUpdates = new Map<string, ReturnType<typeof extractLiveProxySyncFromRequest>["updates"][number]>();
-          for (const item of unseen) {
-            if (!canCandidateMatchAnySyncRule(item, working)) continue;
-            try {
-              const det = await run<HistoryEntry>(["history", "show", String(item.id), "0"]);
-              const rawReq = bodyText(det.request);
-              if (!rawReq) continue;
-              const res = extractLiveProxySyncFromRequest(
-                rawReq,
-                item.url,
-                working,
-                new Date().toLocaleTimeString(),
-                item.tags,
-              );
-              if (res.updates.length > 0) {
-                working = res.sessions;
-                for (const u of res.updates) collectedUpdates.set(`${u.sessionId}:${u.ruleId}`, u);
-              }
-            } catch {
-              /* ignore transient fetch failure */
-            }
-          }
-          if (collectedUpdates.size > 0) {
-            const list = Array.from(collectedUpdates.values());
-            setSessions((prev) => applyLiveSyncUpdates(prev, list));
-          }
-        } else {
-          // Manual Sync Now or rule-save backfill: scan newest-to-oldest and stop each rule at its newest match
-          const ordered = [...items].sort((a, b) => b.id - a.id);
-          for (const h of items) syncedHistoryIdsRef.current.add(h.id);
           const resolved = new Set<string>();
           const updates: ReturnType<typeof extractLiveProxySyncFromRequest>["updates"] = [];
-          const nowStr = new Date().toLocaleTimeString();
 
-          for (const item of ordered) {
-            const pendingSessions = targetSessions
-              .map((s) => ({
-                ...s,
-                autoSyncList: s.autoSyncList.filter((r) => !resolved.has(`${s.id}:${r.id}`)),
-              }))
-              .filter((s) => s.autoSyncList.length > 0);
-            if (pendingSessions.length === 0) break;
-            if (!canCandidateMatchAnySyncRule(item, pendingSessions)) continue;
+          for (const item of queryRows) {
+            const rawReq = item.raw_req;
+            if (!rawReq) continue;
+            let parsedTags: string[] = [];
             try {
-              const det = await run<HistoryEntry>(["history", "show", String(item.id), "0"]);
-              const rawReq = bodyText(det.request);
-              if (!rawReq) continue;
-              const res = extractLiveProxySyncFromRequest(rawReq, item.url, pendingSessions, nowStr, item.tags);
+              parsedTags = Array.isArray(item.tags)
+                ? item.tags
+                : typeof item.tags === "string"
+                  ? JSON.parse(item.tags || "[]")
+                  : [];
+            } catch {
+              parsedTags = [];
+            }
+
+            if (opts?.onlyUnseen) {
+              if (syncedHistoryIdsRef.current.has(item.id)) continue;
+              syncedHistoryIdsRef.current.add(item.id);
+              if (!canCandidateMatchAnySyncRule({ source: item.source, url: item.url, tags: parsedTags }, working)) {
+                continue;
+              }
+              const res = extractLiveProxySyncFromRequest(rawReq, item.url, working, nowStr, parsedTags);
+              if (res.updates.length > 0) {
+                working = res.sessions;
+                for (const u of res.updates) updates.push(u);
+              }
+            } else {
+              syncedHistoryIdsRef.current.add(item.id);
+              const pendingSessions = working
+                .map((s) => ({
+                  ...s,
+                  autoSyncList: s.autoSyncList.filter((r) => !resolved.has(`${s.id}:${r.id}`)),
+                }))
+                .filter((s) => s.autoSyncList.length > 0);
+              if (pendingSessions.length === 0) break;
+              if (!canCandidateMatchAnySyncRule({ source: item.source, url: item.url, tags: parsedTags }, pendingSessions)) {
+                continue;
+              }
+              const res = extractLiveProxySyncFromRequest(rawReq, item.url, pendingSessions, nowStr, parsedTags);
               for (const m of res.matchedRules) resolved.add(`${m.sessionId}:${m.ruleId}`);
               for (const u of res.updates) updates.push(u);
-            } catch {
-              /* ignore transient fetch failure */
+              if (res.updates.length > 0) {
+                working = res.sessions;
+              }
             }
           }
 
           if (updates.length > 0) {
             setSessions((prev) => applyLiveSyncUpdates(prev, updates));
             if (!opts?.silent) {
-              app.toast(
-                `Synced ${updates.length} token${updates.length === 1 ? "" : "s"} from Proxy Traffic`,
-              );
+              app.toast(`Synced ${updates.length} token${updates.length === 1 ? "" : "s"} from Proxy Traffic`);
             }
           } else if (!opts?.silent) {
             app.toast(
@@ -486,6 +508,8 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                 : "Live Proxy Sync: no matching requests found in recent Proxy Traffic.",
             );
           }
+        } else if (!opts?.silent) {
+          app.toast("No Proxy Traffic recorded yet.");
         }
       } catch (e: any) {
         if (!opts?.silent) app.toast(`Live Proxy Sync failed: ${e?.message ?? "error"}`, "error");
@@ -885,7 +909,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
     const input = app.authAnalyzerInput;
     if (!input || input.key === lastAuthInputKeyRef.current) return;
     lastAuthInputKeyRef.current = input.key;
-    run<HistoryEntry>(["history", "show", String(input.historyId), "0"])
+    run<HistoryEntry>(["history", "show", String(input.historyId), MAX_BODY])
       .then((entry) => {
         if (entry?.entry) {
           enqueueAnalysis(entry.entry, true);
@@ -2011,6 +2035,52 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                         </div>
                       );
                     })}
+                  </div>
+                )}
+                {activeSession.autoSyncList.length > 0 && (
+                  <div className="aa-live-sync-summary">
+                    <div className="label" style={{ marginBottom: 4 }}>
+                      Live Proxy Synced Values
+                    </div>
+                    {activeSession.autoSyncList.map((sync) => (
+                      <div key={sync.id} className="aa-live-token-row">
+                        <div className="grow ellipsis small">
+                          <strong>{sync.targetTokenName}</strong>{" "}
+                          <span className="muted">
+                            (Live Sync: {sync.triggerHeaderName || "(any)"}={sync.triggerHeaderValue || "*"}
+                            {sync.lastSyncedAt ? ` @ ${sync.lastSyncedAt}` : ""})
+                          </span>{" "}
+                          = <code className={sync.currentValue ? "s2" : "s4"}>{sync.currentValue || "not synced yet"}</code>
+                        </div>
+                        <div className="row" style={{ gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn tiny"
+                            disabled={syncingNow}
+                            title="Pull latest matching value for this rule from Proxy Traffic"
+                            onClick={() => void syncFromTrafficHistory({ silent: false, onlyUnseen: false })}
+                          >
+                            ↻
+                          </button>
+                          <button
+                            type="button"
+                            className="btn tiny"
+                            disabled={!sync.currentValue}
+                            title="Erase Live Sync value"
+                            onClick={() =>
+                              updateActiveSession((s) => ({
+                                ...s,
+                                autoSyncList: s.autoSyncList.map((x) =>
+                                  x.id === sync.id ? { ...x, currentValue: "", lastSyncedAt: null } : x,
+                                ),
+                              }))
+                            }
+                          >
+                            ⌫
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
 
