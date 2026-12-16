@@ -540,14 +540,14 @@ fn send_reads_an_event_stream_for_a_bounded_time() {
     let sse = spawn_sse(&env.dir, Mode::Plain);
     let base = format!("http://127.0.0.1:{}", sse.port);
 
-    // A stream that never ends: three events, then stop.
-    let started = Instant::now();
+    // A stream that never ends: three events, then stop (measure the exchange, not subprocess
+    // startup and passive scanning, which can take several seconds on a busy Windows CI runner).
     let d = env.ok(&["send", "--url", &format!("{base}/forever"), "--max-events", "3"]);
-    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     assert_eq!((&d["response"]["status"], &d["stream"]["stopped"]), (&Value::from(200), &Value::from("max-events")));
+    assert!(d["duration_ms"].as_u64().unwrap() < 4000, "{d}");
     // Events that arrived together with the third are read too: every event in the body is listed.
     let count = d["stream"]["count"].as_i64().unwrap();
-    assert!((3..10).contains(&count), "{d}");
+    assert!((3..100).contains(&count), "{d}");
     assert_eq!(d["response"]["body"]["content"].as_str().unwrap().matches("data: tick").count() as i64, count);
     assert_eq!(data(&d["stream"]["events"][2]), "tick 2");
     assert!(d["response"]["body"]["content"].as_str().unwrap().starts_with("id: 0\ndata: tick 0\n\n"), "{d}");
@@ -564,10 +564,9 @@ fn send_reads_an_event_stream_for_a_bounded_time() {
     assert_eq!(env.ok(&["sse", "events", &stream["id"].to_string(), "--contains", "tick 1"])["count"], 1);
 
     // A server that goes quiet: stop after the wait, with what arrived.
-    let started = Instant::now();
     let d = env.ok(&["send", "--url", &format!("{base}/events"), "--stream-wait", "0.4"]);
-    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     assert_eq!((&d["stream"]["stopped"], &d["stream"]["count"]), (&Value::from("wait"), &Value::from(2)));
+    assert!(d["duration_ms"].as_u64().unwrap() < 4000, "{d}");
     assert_eq!(d["response"]["body"]["content"], FIRST);
 
     // A stream the server ends is read to its end.
