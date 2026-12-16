@@ -207,7 +207,10 @@ impl Changes {
 
 /// Whether nothing is out of scope.
 fn everything_in_scope(s: &Scope) -> bool {
-    s.include.is_empty() && s.exclude.is_empty()
+    s.include.is_empty()
+        && s.exclude.is_empty()
+        && s.include_rules.iter().all(|r| !r.enabled)
+        && s.exclude_rules.iter().all(|r| !r.enabled)
 }
 
 /// How two patterns of a list compare: the scope's regexes exactly (`\d` isn't `\D`), the
@@ -242,11 +245,33 @@ fn list_diff(same: Same, before: &[String], after: &[String]) -> Option<String> 
 /// recording doesn't make a smaller scope harmless: HTTPS to a host outside it is tunnelled,
 /// never decrypted, so only the connection is recorded.
 pub fn scope_change(before: &Scope, after: &Scope) -> Option<(bool, String)> {
-    let include = list_diff(EXACT, &before.include, &after.include);
-    let exclude = list_diff(EXACT, &before.exclude, &after.exclude);
-    let include_narrowed = !after.include.is_empty()
-        && (before.include.is_empty() || before.include.iter().any(|p| !has(EXACT, &after.include, p)));
-    let exclude_grew = after.exclude.iter().any(|p| !has(EXACT, &before.exclude, p));
+    let rule_sig = |r: &crate::proxy::config::ScopeRule| {
+        format!(
+            "{}:{}:{}:{}",
+            if r.protocol.is_empty() { "any" } else { r.protocol.as_str() },
+            r.host,
+            r.port,
+            r.file
+        )
+    };
+    let eff_inc = |s: &Scope| -> Vec<String> {
+        let mut v = s.include.clone();
+        v.extend(s.include_rules.iter().filter(|r| r.enabled).map(rule_sig));
+        v
+    };
+    let eff_exc = |s: &Scope| -> Vec<String> {
+        let mut v = s.exclude.clone();
+        v.extend(s.exclude_rules.iter().filter(|r| r.enabled).map(rule_sig));
+        v
+    };
+    let b_inc = eff_inc(before);
+    let a_inc = eff_inc(after);
+    let b_exc = eff_exc(before);
+    let a_exc = eff_exc(after);
+    let include = list_diff(EXACT, &b_inc, &a_inc);
+    let exclude = list_diff(EXACT, &b_exc, &a_exc);
+    let include_narrowed = !a_inc.is_empty() && (b_inc.is_empty() || b_inc.iter().any(|p| !has(EXACT, &a_inc, p)));
+    let exclude_grew = a_exc.iter().any(|p| !has(EXACT, &b_exc, p));
     let smaller = everything_in_scope(before) || include_narrowed || exclude_grew;
     let recording_off = before.record_out_of_scope && !after.record_out_of_scope;
     let narrowed = !everything_in_scope(after) && (smaller || recording_off);
@@ -524,7 +549,7 @@ mod tests {
 
     fn scope(include: &[&str], exclude: &[&str], record: bool) -> Scope {
         let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
-        Scope { include: v(include), exclude: v(exclude), record_out_of_scope: record }
+        Scope { include: v(include), exclude: v(exclude), record_out_of_scope: record, ..Default::default() }
     }
 
     #[test]

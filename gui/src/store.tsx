@@ -36,6 +36,15 @@ import {
   type OrganiserState,
 } from "./views/organiser.ts";
 import { appendFeedEvent, inferEventSource, type FeedEvent } from "./views/feedEvents.ts";
+import { EMPTY_UI_PREFS, normalizeUiPrefs, type TablePref, type UiPrefs } from "./ui/tablePrefs";
+import {
+  EMPTY_TARGET_SCOPE,
+  SCOPE_CHANGED,
+  hasActiveScopeRules,
+  isUrlInTargetScope,
+  normalizeTargetScope,
+  type TargetScopeData,
+} from "./views/scopeMatcher";
 
 export interface BackupConfig {
   enabled: boolean;
@@ -221,6 +230,19 @@ interface State {
   runBackupNow: (opts?: { showDialog?: boolean; silent?: boolean }) => Promise<void>;
   /** The proxy the app started in this project (stopped when it closes); pass it to proxyPort.ts's helpers. */
   proxy: ProxyControl;
+  /** Per-project persisted UI preferences (table column order/widths/visibility/sort & view filters). */
+  uiPrefs: UiPrefs;
+  uiPrefsLoaded: boolean;
+  getTablePref: (id: string) => TablePref | undefined;
+  setTablePref: (id: string, patch: Partial<TablePref> | ((cur: TablePref) => TablePref)) => void;
+  resetTablePref: (id: string) => void;
+  getViewPref: <T extends Record<string, unknown>>(id: string) => Partial<T> | undefined;
+  setViewPref: (id: string, patch: Record<string, unknown>) => void;
+  /** Unified Burp-style Target Scope shared across all views. */
+  targetScope: TargetScopeData;
+  hasScopeRules: boolean;
+  refreshTargetScope: () => Promise<void>;
+  isUrlInScope: (urlOrHost: string) => boolean;
 }
 
 const Ctx = createContext<State | null>(null);
@@ -237,6 +259,10 @@ export function useApp(): State {
   const s = useContext(Ctx);
   if (!s) throw new Error("useApp outside AppProvider");
   return s;
+}
+
+export function useOptionalApp(): State | null {
+  return useContext(Ctx);
 }
 
 export function AppProvider({
@@ -324,6 +350,14 @@ export function AppProvider({
   const [backupRunning, setBackupRunning] = useState<boolean>(false);
   const [backupProgressVisible, setBackupProgressVisible] = useState<boolean>(false);
   const backupRunningRef = useRef(false);
+  const [uiPrefs, setUiPrefsState] = useState<UiPrefs>(() => ({ ...EMPTY_UI_PREFS }));
+  const [uiPrefsLoaded, setUiPrefsLoaded] = useState<boolean>(false);
+  const uiPrefsRef = useRef<UiPrefs>({ ...EMPTY_UI_PREFS });
+  const uiPrefsLoadedRef = useRef(false);
+  const uiPrefsSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [targetScope, setTargetScope] = useState<TargetScopeData>(() => ({ ...EMPTY_TARGET_SCOPE }));
+  const targetScopeRef = useRef<TargetScopeData>(targetScope);
+  targetScopeRef.current = targetScope;
   // Mutated in place: the views read it when they act, nothing renders from it.
   const proxy = useRef(proxyControl()).current;
   // Keys of tabs and toasts, from 1 in each project. Replay keeps sends in flight and results
@@ -483,6 +517,160 @@ export function AppProvider({
       }
     };
   }, [project, persistComparerNow]);
+
+  // Persist per-project table layouts & view preferences in `.bpdb` via `project state ui_prefs`.
+  const uiPrefsStorageKey = `brainproxy.ui_prefs.v1:${project || "_default"}`;
+  const persistUiPrefsNow = useCallback(
+    (snapshot: UiPrefs) => {
+      try {
+        localStorage.setItem(uiPrefsStorageKey, JSON.stringify(snapshot));
+      } catch {}
+      return run(["project", "state", "ui_prefs", "--set"], { project, stdin: JSON.stringify(snapshot) }).catch(() => {});
+    },
+    [project, uiPrefsStorageKey],
+  );
+
+  const scheduleUiPrefsSave = useCallback(
+    (snapshot: UiPrefs) => {
+      try {
+        localStorage.setItem(uiPrefsStorageKey, JSON.stringify(snapshot));
+      } catch {}
+      if (!uiPrefsLoadedRef.current) return;
+      if (uiPrefsSaveTimer.current) clearTimeout(uiPrefsSaveTimer.current);
+      uiPrefsSaveTimer.current = setTimeout(() => {
+        uiPrefsSaveTimer.current = null;
+        void persistUiPrefsNow(uiPrefsRef.current);
+      }, 400);
+    },
+    [persistUiPrefsNow, uiPrefsStorageKey],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    uiPrefsLoadedRef.current = false;
+    setUiPrefsLoaded(false);
+    run<{ present?: boolean; data?: unknown }>(["project", "state", "ui_prefs"], { project })
+      .then((res) => {
+        if (cancelled) return;
+        let restored: UiPrefs | null = null;
+        if (res?.present && res.data) {
+          restored = normalizeUiPrefs(res.data);
+        } else {
+          try {
+            const raw = localStorage.getItem(uiPrefsStorageKey);
+            if (raw) restored = normalizeUiPrefs(JSON.parse(raw));
+          } catch {}
+        }
+        if (restored) {
+          const merged: UiPrefs = {
+            tables: { ...restored.tables, ...uiPrefsRef.current.tables },
+            views: { ...restored.views, ...uiPrefsRef.current.views },
+          };
+          uiPrefsRef.current = merged;
+          setUiPrefsState(merged);
+        }
+        uiPrefsLoadedRef.current = true;
+        setUiPrefsLoaded(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        try {
+          const raw = localStorage.getItem(uiPrefsStorageKey);
+          if (raw) {
+            const restored = normalizeUiPrefs(JSON.parse(raw));
+            uiPrefsRef.current = restored;
+            setUiPrefsState(restored);
+          }
+        } catch {}
+        uiPrefsLoadedRef.current = true;
+        setUiPrefsLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+      if (uiPrefsSaveTimer.current) {
+        clearTimeout(uiPrefsSaveTimer.current);
+        uiPrefsSaveTimer.current = null;
+      }
+      if (uiPrefsLoadedRef.current && !tempRef.current) {
+        void persistUiPrefsNow(uiPrefsRef.current);
+      }
+    };
+  }, [project, uiPrefsStorageKey, persistUiPrefsNow]);
+
+  const getTablePref = useCallback((id: string): TablePref | undefined => uiPrefsRef.current.tables[id], []);
+
+  const setTablePref = useCallback(
+    (id: string, patch: Partial<TablePref> | ((cur: TablePref) => TablePref)) => {
+      const cur = uiPrefsRef.current.tables[id] ?? {};
+      const nextEntry = typeof patch === "function" ? patch(cur) : { ...cur, ...patch };
+      const next: UiPrefs = {
+        ...uiPrefsRef.current,
+        tables: { ...uiPrefsRef.current.tables, [id]: nextEntry },
+      };
+      uiPrefsRef.current = next;
+      setUiPrefsState(next);
+      scheduleUiPrefsSave(next);
+    },
+    [scheduleUiPrefsSave],
+  );
+
+  const resetTablePref = useCallback(
+    (id: string) => {
+      if (!(id in uiPrefsRef.current.tables)) return;
+      const nextTables = { ...uiPrefsRef.current.tables };
+      delete nextTables[id];
+      const next: UiPrefs = { ...uiPrefsRef.current, tables: nextTables };
+      uiPrefsRef.current = next;
+      setUiPrefsState(next);
+      scheduleUiPrefsSave(next);
+    },
+    [scheduleUiPrefsSave],
+  );
+
+  const getViewPref = useCallback(
+    <T extends Record<string, unknown>>(id: string): Partial<T> | undefined =>
+      uiPrefsRef.current.views[id] as Partial<T> | undefined,
+    [],
+  );
+
+  const setViewPref = useCallback(
+    (id: string, patch: Record<string, unknown>) => {
+      const cur = uiPrefsRef.current.views[id] ?? {};
+      const next: UiPrefs = {
+        ...uiPrefsRef.current,
+        views: { ...uiPrefsRef.current.views, [id]: { ...cur, ...patch } },
+      };
+      uiPrefsRef.current = next;
+      setUiPrefsState(next);
+      scheduleUiPrefsSave(next);
+    },
+    [scheduleUiPrefsSave],
+  );
+
+  // Unified Burp-style Target Scope loaded from the project and refreshed on SCOPE_CHANGED.
+  const refreshTargetScope = useCallback(async () => {
+    try {
+      const raw = await run<unknown>(["scope", "show"], { project });
+      const norm = normalizeTargetScope(raw);
+      targetScopeRef.current = norm;
+      setTargetScope(norm);
+    } catch {}
+  }, [project]);
+
+  useEffect(() => {
+    void refreshTargetScope();
+    const onChanged = () => void refreshTargetScope();
+    window.addEventListener(SCOPE_CHANGED, onChanged);
+    return () => window.removeEventListener(SCOPE_CHANGED, onChanged);
+  }, [refreshTargetScope]);
+
+  const hasScopeRules = useMemo(() => hasActiveScopeRules(targetScope), [targetScope]);
+
+  const isUrlInScope = useCallback(
+    (urlOrHost: string) => isUrlInTargetScope(urlOrHost, targetScopeRef.current),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [targetScope],
+  );
 
   const openFeed = useCallback((target?: "issues" | "events") => {
     if (target) setFeedTab(target);
@@ -772,9 +960,10 @@ export function AppProvider({
       organiserLoadedRef.current ? persistOrganiserNow(organiserRef.current) : Promise.resolve(),
       feedLoadedRef.current ? persistFeedNow(feedEventsRef.current) : Promise.resolve(),
       comparerLoadedRef.current ? persistComparerNow(comparerRef.current) : Promise.resolve(),
+      uiPrefsLoadedRef.current ? persistUiPrefsNow(uiPrefsRef.current) : Promise.resolve(),
       ...viewFlushes.map((p) => Promise.resolve(p).catch(() => {})),
     ]);
-  }, [project, flushReplayTabs, persistOrganiserNow, persistFeedNow, persistComparerNow]);
+  }, [project, flushReplayTabs, persistOrganiserNow, persistFeedNow, persistComparerNow, persistUiPrefsNow]);
 
   // Load Automatic Backup configuration for this project.
   useEffect(() => {
@@ -1058,9 +1247,20 @@ export function AppProvider({
       proxy,
       dashboardSub,
       setDashboardSub,
+      uiPrefs,
+      uiPrefsLoaded,
+      getTablePref,
+      setTablePref,
+      resetTablePref,
+      getViewPref,
+      setViewPref,
+      targetScope,
+      hasScopeRules,
+      refreshTargetScope,
+      isUrlInScope,
     }),
     [project, temp, saveAsWithTabs, flushReplayTabs, flushAllProjectData, cleanupBackupOnQuit, tab, setTab, glowingTabs, pulseTab, dashboardSub,
-       repeater, setRepeater, replayFolders, setReplayFolders, replayActiveFolder, setReplayActiveFolder, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, setComparer, decoderInput, sendToDecoder, authAnalyzerInput, sendToAuthAnalyzer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, focusFinding, openFinding, feedOpen, feedTab, openFeed, feedEvents, recordFeedEvent, clearFeedEvents, backupConfig, backupPath, backupExists, backupRunning, backupProgressVisible, updateBackupConfig, runBackupNow, proxy],
+       repeater, setRepeater, replayFolders, setReplayFolders, replayActiveFolder, setReplayActiveFolder, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, setComparer, decoderInput, sendToDecoder, authAnalyzerInput, sendToAuthAnalyzer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, focusFinding, openFinding, feedOpen, feedTab, openFeed, feedEvents, recordFeedEvent, clearFeedEvents, backupConfig, backupPath, backupExists, backupRunning, backupProgressVisible, updateBackupConfig, runBackupNow, proxy, uiPrefs, uiPrefsLoaded, getTablePref, setTablePref, resetTablePref, getViewPref, setViewPref, targetScope, hasScopeRules, refreshTargetScope, isUrlInScope],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

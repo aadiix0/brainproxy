@@ -73,7 +73,7 @@ const SUBS: { id: Sub; label: string }[] = [
   { id: "licenses", label: "Open source licenses" },
 ];
 
-export function SettingsView() {
+export function SettingsView({ active = true }: { active?: boolean }) {
   const [sub, setSub] = useState<Sub>("auth");
   const app = useApp();
   useActions(
@@ -101,7 +101,7 @@ export function SettingsView() {
       {sub === "auth" && <Auth />}
       {sub === "rules" && <MatchReplace />}
       {sub === "intercept" && <Intercept />}
-      {sub === "proxy" && <ProxySetup />}
+      {sub === "proxy" && <ProxySetup active={active} />}
       {sub === "connections" && <Connections />}
       {sub === "ca" && <Ca />}
       {sub === "updates" && <RulesAndUpdates />}
@@ -1706,9 +1706,9 @@ function ProxyPwnfox() {
 }
 
 /** Whether the proxy runs, and how to point a browser, curl, or a shell at it. */
-function ProxySetup() {
+function ProxySetup({ active = true }: { active?: boolean }) {
   const app = useApp();
-  const [proxy, refresh] = usePoll<ProxyStatus>(() => run(["proxy", "status"]), 3000);
+  const [proxy, refresh] = usePoll<ProxyStatus>(() => run(["proxy", "status"]), 3000, active);
   // Set while the proxy starts or moves: a status poll can catch it off, mid-restart.
   const [busy, setBusy] = useState(false);
   const [port, setPort] = useState(savedProxyPort);

@@ -16,12 +16,25 @@ import {
   type Risk,
 } from "../api";
 import { originOf, useApp } from "../store";
+import {
+  buildSaveItemContent,
+  defaultItemFilename,
+  dispatchFocusSiteMap,
+  downloadTextFile,
+  openResponseInBrowser,
+  openUrlInBrowser,
+  runPassiveScan,
+  updateHostScope,
+} from "../ui/contextTools";
 import { copyAsCurl } from "../ui/CurlDialog";
 import { DataTable, type Column } from "../ui/DataTable";
 import { HttpView } from "../ui/HttpView";
 import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
 import { Icon } from "../ui/Icons";
+import { ScopeQuickToggle } from "../ui/ScopeToggle";
 import { Split } from "../ui/Split";
+import { PocDialog } from "./PocDialog";
+import type { PocKind, PocSource } from "./poc.ts";
 import { eventText, trailLine, type Trail } from "./findingsFilter.ts";
 import {
   confidenceLabel,
@@ -135,6 +148,7 @@ export function FeedOverlay({
   const [entry, setEntry] = useState<HistoryEntry | null>(null);
   const [timeline, setTimeline] = useState<FindingEvent[]>([]);
   const [trail, setTrail] = useState<Trail | null>(null);
+  const [poc, setPoc] = useState<{ kind: PocKind; source: PocSource } | null>(null);
   const openIssueRef = useRef<number | null>(null);
 
   const filteredIssues = useMemo(
@@ -147,8 +161,9 @@ export function FeedOverlay({
         hideClosed,
         query: issueQuery,
         scopePatterns,
+        isInScope: app.isUrlInScope,
       }),
-    [findings, risks, confidences, sources, inScopeOnly, hideClosed, issueQuery, scopePatterns],
+    [findings, risks, confidences, sources, inScopeOnly, hideClosed, issueQuery, scopePatterns, app.isUrlInScope],
   );
 
   // Auto-select the first visible issue if nothing is selected or the current selection disappears.
@@ -293,13 +308,15 @@ export function FeedOverlay({
       .catch((e) => app.toast(e.message, "error"));
   };
 
-  const issueMsgContext = (isResponse: boolean) => {
+  const issueMsgContext = (isResponse: boolean, selection = "") => {
     const f = detail ?? selectedSummary;
     if (!f) return [];
     const hasHist = f.history_id != null;
     const rawReq = entry ? bodyText(entry.request) : "";
+    const rawResp = entry ? rawResponse(entry) : "";
     const binReq = isBinary(entry?.request);
     const target = entry ? originOf(entry.url) : originOf(f.url);
+    const paneText = isResponse ? rawResp : rawReq;
     return buildMessageContextMenu({
       isResponse,
       onSendToReplay: hasHist ? sendIssueToReplay : undefined,
@@ -307,17 +324,50 @@ export function FeedOverlay({
       organiserCollections: app.organiser.collections,
       onSendToAuthAnalyzer: hasHist ? () => app.sendToAuthAnalyzer(f.history_id!) : undefined,
       onSendToFuzzer:
-        hasHist && entry
+        !isResponse && hasHist && entry
           ? () => app.sendToFuzzer({ raw: rawReq, binary: binReq, target })
           : undefined,
       onSendToAccess: hasHist
         ? () => app.sendToAccess([{ id: f.history_id!, method: f.method || "GET", url: f.url }])
         : undefined,
+      onSendToCodec: paneText
+        ? () => app.sendToDecoder(selection || paneText)
+        : undefined,
+      onSendRequestToDiff: rawReq ? () => app.sendToComparer(rawReq) : undefined,
+      onSendResponseToDiff: rawResp ? () => app.sendToComparer(rawResp) : undefined,
+      onPassiveScan: () => void runPassiveScan(app.toast),
+      onCreateFinding: () =>
+        app.newFinding({
+          url: f.url,
+          method: f.method || "GET",
+          history: hasHist ? [f.history_id!] : [],
+        }),
+      onCsrfPoc: !isResponse && hasHist ? () => setPoc({ kind: "csrf", source: { historyId: f.history_id! } }) : undefined,
+      onClickjackingPoc:
+        !isResponse && hasHist ? () => setPoc({ kind: "clickjacking", source: { historyId: f.history_id! } }) : undefined,
+      onRequestInBrowser: () => void openUrlInBrowser(f.url, app.toast),
+      onOpenResponseInBrowser: rawResp
+        ? () => void openResponseInBrowser(rawResp, f.url, app.toast)
+        : undefined,
+      onAddHostToScope: () => void updateHostScope(f.url, "include", app.toast),
+      onExcludeHostFromScope: () => void updateHostScope(f.url, "exclude", app.toast),
+      onRevealInSiteMap: () => {
+        onClose();
+        app.setTab("target");
+        setTimeout(() => dispatchFocusSiteMap({ url: f.url }), 0);
+      },
       onCopyUrl: () => navigator.clipboard?.writeText(f.url).then(() => app.toast("URL copied")),
       onCopyAsCurl:
-        hasHist && entry
+        !isResponse && hasHist && entry
           ? () => copyAsCurl(rawReq, target, binReq, app.toast)
           : undefined,
+      onSaveItem: paneText
+        ? () => {
+            const content = buildSaveItemContent(rawReq, rawResp);
+            downloadTextFile(defaultItemFilename(f.url, isResponse ? "response" : "request"), content);
+            app.toast("Saved item to file");
+          }
+        : undefined,
     });
   };
 
@@ -506,16 +556,10 @@ export function FeedOverlay({
                 ))}
               </div>
               <span className="feed-filter-sep" />
-              <button
-                type="button"
-                className={`feed-toggle-btn${inScopeOnly ? " on" : ""}`}
-                aria-pressed={inScopeOnly}
-                disabled={scopePatterns.length === 0}
-                title={scopePatterns.length ? "Show only hosts in engagement scope" : "No engagement scope configured"}
-                onClick={() => setInScopeOnly((v) => !v)}
-              >
-                In scope
-              </button>
+              <ScopeQuickToggle
+                active={inScopeOnly}
+                onToggle={() => setInScopeOnly((v) => !v)}
+              />
               <button
                 type="button"
                 className={`feed-toggle-btn${hideClosed ? " on" : ""}`}
@@ -559,6 +603,7 @@ export function FeedOverlay({
               <Split id="feed-issues-split" dir="row" initial={0.42}>
                 <div className="col fill feed-table-pane">
                   <DataTable
+                    id="feed-issues"
                     rows={filteredIssues}
                     columns={issueColumns}
                     rowKey={(r) => r.id}
@@ -727,9 +772,10 @@ export function FeedOverlay({
                       target={entry ? originOf(entry.url) : originOf(selectedSummary.url)}
                       highlight={detail?.attack || selectedSummary.param || undefined}
                       placeholder={selectedSummary.history_id == null ? "No recorded request for this finding." : "Loading request…"}
+                      allowRequestTools
                       onSendToDecoder={app.sendToDecoder}
                       onSendToComparer={app.sendToComparer}
-                      contextMenu={() => issueMsgContext(false)}
+                      contextMenu={({ selection }) => issueMsgContext(false, selection)}
                       onToast={app.toast}
                     />
                   ) : detailTab === "response" ? (
@@ -742,7 +788,7 @@ export function FeedOverlay({
                       placeholder={selectedSummary.history_id == null ? "No recorded response for this finding." : "Loading response…"}
                       onSendToDecoder={app.sendToDecoder}
                       onSendToComparer={app.sendToComparer}
-                      contextMenu={() => issueMsgContext(true)}
+                      contextMenu={({ selection }) => issueMsgContext(true, selection)}
                       onToast={app.toast}
                     />
                   ) : (
@@ -842,6 +888,7 @@ export function FeedOverlay({
               <Split id="feed-events-split" dir="row" initial={0.5}>
                 <div className="col fill feed-table-pane">
                   <DataTable
+                    id="feed-events"
                     rows={filteredEvents}
                     columns={eventColumns}
                     rowKey={(r) => r.id}
@@ -939,6 +986,7 @@ export function FeedOverlay({
           </>
         )}
       </div>
+      {poc && <PocDialog kind={poc.kind} source={poc.source} close={() => setPoc(null)} />}
     </div>
   );
 }

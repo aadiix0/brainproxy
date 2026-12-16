@@ -416,7 +416,8 @@ pub enum ScopeCmd {
     /// Show the current scope and the latest changes to what the proxy records (scope and
     /// TLS pass-through: who made each, when, and whether it narrowed recording).
     Show,
-    /// Replace the scope. Patterns are case-insensitive regexes matched against host names.
+    /// Replace the scope. Patterns are case-insensitive regexes matched against host names,
+    /// or pass --rules-json ('-' for stdin) for Burp-style protocol/host/port/file rules.
     Set {
         #[arg(long)]
         include: Vec<String>,
@@ -426,6 +427,9 @@ pub enum ScopeCmd {
         /// it, each out-of-scope request keeps only its request line, and an HTTPS tunnel a row.
         #[arg(long)]
         record_out_of_scope: bool,
+        /// Replace the full scope JSON object (advanced, include_rules, exclude_rules, record_out_of_scope) from a file or '-' for stdin.
+        #[arg(long)]
+        rules_json: Option<String>,
     },
     /// Add patterns to the current scope.
     Add {
@@ -436,7 +440,7 @@ pub enum ScopeCmd {
     },
     /// Remove all scope patterns (everything in scope).
     Clear,
-    /// Check whether a host is in scope.
+    /// Check whether a host or full URL is in scope.
     Check { host: String },
 }
 
@@ -772,7 +776,7 @@ pub enum InterceptCmd {
         #[command(flatten)]
         opts: InterceptOpts,
     },
-    /// Stop holding new messages. Messages already held still wait for a decision.
+    /// Stop holding new messages and automatically forward all currently pending messages.
     Disable,
     /// Show intercept settings and the number of pending messages.
     Status,
@@ -809,8 +813,12 @@ pub enum InterceptCmd {
         #[arg(long)]
         host_header_test: bool,
     },
+    /// Release every currently pending held message immediately.
+    ForwardAll,
     /// Drop a held message; the client receives a 502 (a dropped WebSocket message is just not delivered).
     Drop { id: i64 },
+    /// Drop every currently pending held message immediately.
+    DropAll,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -2496,7 +2504,7 @@ pub fn scope(project: &Path, cmd: ScopeCmd, out: &Out) -> Result<(), Error> {
             return Ok(());
         }
         ScopeCmd::Check { host } => {
-            let allowed = scope.compile()?.allows(host);
+            let allowed = scope.compile()?.allows_url_str(host);
             out.ok(json!({"host": host, "in_scope": allowed}), || {
                 format!("{host}: {}", if allowed { "in scope" } else { "out of scope" })
             });
@@ -2508,8 +2516,21 @@ pub fn scope(project: &Path, cmd: ScopeCmd, out: &Out) -> Result<(), Error> {
     // isn't overwritten, and logged with who changed it (see `update_scope`).
     let scope = store.update_scope(|scope| {
         match cmd {
-            ScopeCmd::Set { include, exclude, record_out_of_scope } => {
-                *scope = Scope { include, exclude, record_out_of_scope };
+            ScopeCmd::Set { include, exclude, record_out_of_scope, rules_json } => {
+                if let Some(src) = rules_json {
+                    let src =
+                        crate::mcp::local_file_arg(project, "--rules-json", &src, "pass the JSON on stdin (-)")?;
+                    let bytes = if src == "-" {
+                        crate::read_input(None)?
+                    } else {
+                        std::fs::read(&src).map_err(|e| Error::InvalidInput(format!("cannot read {src:?}: {e}")))?
+                    };
+                    let parsed: Scope = serde_json::from_slice(&bytes)
+                        .map_err(|e| Error::InvalidInput(format!("scope rules JSON: {e}")))?;
+                    *scope = parsed;
+                } else {
+                    *scope = Scope { include, exclude, record_out_of_scope, ..Default::default() };
+                }
             }
             ScopeCmd::Add { include, exclude } => {
                 scope.include.extend(include);
@@ -3464,7 +3485,15 @@ pub fn intercept(project: &Path, cmd: InterceptCmd, out: &Out) -> Result<(), Err
             let mut settings: InterceptSettings = store.setting(INTERCEPT_KEY)?;
             settings.enabled = false;
             store.set_setting(INTERCEPT_KEY, &settings)?;
-            out.ok(json!({"settings": settings}), || "intercept disabled".into());
+            let by = brainproxy_core::provenance::origin();
+            let auto_forwarded = store.intercept_resolve_all("forwarded", Some(by))?;
+            out.ok(json!({"settings": settings, "auto_forwarded": auto_forwarded}), || {
+                if auto_forwarded > 0 {
+                    format!("intercept disabled (forwarded {auto_forwarded} pending)")
+                } else {
+                    "intercept disabled".into()
+                }
+            });
         }
         InterceptCmd::Status => {
             let settings: InterceptSettings = store.setting(INTERCEPT_KEY)?;
@@ -3558,10 +3587,24 @@ pub fn intercept(project: &Path, cmd: InterceptCmd, out: &Out) -> Result<(), Err
             }
             out.ok(data, || format!("forwarded #{id}"));
         }
+        InterceptCmd::ForwardAll => {
+            let by = brainproxy_core::provenance::origin();
+            let count = store.intercept_resolve_all("forwarded", Some(by))?;
+            out.ok(json!({"count": count, "state": "forwarded", "resolved_by": by}), || {
+                format!("forwarded {count} pending message(s)")
+            });
+        }
         InterceptCmd::Drop { id } => {
             let by = brainproxy_core::provenance::origin();
             store.intercept_resolve(id, "dropped", None, Some(by))?;
             out.ok(json!({"id": id, "state": "dropped", "resolved_by": by}), || format!("dropped #{id}"));
+        }
+        InterceptCmd::DropAll => {
+            let by = brainproxy_core::provenance::origin();
+            let count = store.intercept_resolve_all("dropped", Some(by))?;
+            out.ok(json!({"count": count, "state": "dropped", "resolved_by": by}), || {
+                format!("dropped {count} pending message(s)")
+            });
         }
     }
     Ok(())

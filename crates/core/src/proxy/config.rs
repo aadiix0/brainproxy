@@ -151,9 +151,35 @@ impl Default for LiveAuthz {
     }
 }
 
-/// Host-based scope. Patterns are regexes matched against the host name.
-/// An empty include list means every host is in scope.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+/// One Burp-style scope rule matching protocol, host/IP regex, port regex, and file/path regex.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScopeRule {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// "any", "http", or "https" (case-insensitive; empty means "any").
+    #[serde(default)]
+    pub protocol: String,
+    /// Case-insensitive regex matched against host or IP. Empty matches any host.
+    #[serde(default)]
+    pub host: String,
+    /// Regex matched against numeric port (e.g. "^443$"). Empty matches any port.
+    #[serde(default)]
+    pub port: String,
+    /// Regex matched against path+query (e.g. "^/api/.*"). Empty matches any path.
+    #[serde(default)]
+    pub file: String,
+}
+
+impl Default for ScopeRule {
+    fn default() -> Self {
+        Self { enabled: true, protocol: "any".into(), host: String::new(), port: String::new(), file: String::new() }
+    }
+}
+
+/// Host and Burp-style URL target scope.
+/// Legacy `include`/`exclude` host regex lists stay supported alongside structured `include_rules`
+/// and `exclude_rules`. An empty effective include set means every host/URL is in scope.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Scope {
     #[serde(default)]
     pub include: Vec<String>,
@@ -164,13 +190,92 @@ pub struct Scope {
     /// tunnel either way).
     #[serde(default)]
     pub record_out_of_scope: bool,
+    /// Whether the UI uses Burp-style advanced scope control (protocol/host/port/file regexes).
+    #[serde(default = "default_true")]
+    pub advanced: bool,
+    /// Structured include rules (Burp-style Target scope).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_rules: Vec<ScopeRule>,
+    /// Structured exclude rules (Burp-style Target scope).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_rules: Vec<ScopeRule>,
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self {
+            include: Vec::new(),
+            exclude: Vec::new(),
+            record_out_of_scope: false,
+            advanced: true,
+            include_rules: Vec::new(),
+            exclude_rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledScopeRule {
+    protocol: Option<String>,
+    host: Option<Regex>,
+    port: Option<Regex>,
+    file: Option<Regex>,
+}
+
+impl CompiledScopeRule {
+    fn matches_host(&self, host: &str) -> bool {
+        self.host.as_ref().is_none_or(|r| r.is_match(host))
+    }
+
+    fn matches_url(&self, scheme: &str, host: &str, port: u16, path: &str) -> bool {
+        self.protocol.as_deref().is_none_or(|p| scheme.eq_ignore_ascii_case(p))
+            && self.host.as_ref().is_none_or(|r| r.is_match(host))
+            && self.port.as_ref().is_none_or(|r| r.is_match(&port.to_string()))
+            && self.file.as_ref().is_none_or(|r| r.is_match(path))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CompiledScope {
     include: Vec<Regex>,
     exclude: Vec<Regex>,
+    include_rules: Vec<CompiledScopeRule>,
+    exclude_rules: Vec<CompiledScopeRule>,
     pub record_out_of_scope: bool,
+}
+
+fn compile_opt_regex(pattern: &str, label: &str) -> Result<Option<Regex>> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Regex::new(&format!("(?i){trimmed}"))
+        .map(Some)
+        .map_err(|e| Error::InvalidInput(format!("scope {label} pattern {trimmed:?}: {e}")))
+}
+
+fn compile_rules_list(rules: &[ScopeRule]) -> Result<Vec<CompiledScopeRule>> {
+    let mut out = Vec::new();
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+        let p = rule.protocol.trim().to_ascii_lowercase();
+        let protocol = match p.as_str() {
+            "" | "any" => None,
+            "http" | "https" => Some(p),
+            other => {
+                return Err(Error::InvalidInput(format!("scope protocol {other:?}: expected any, http or https")));
+            }
+        };
+        out.push(CompiledScopeRule {
+            protocol,
+            host: compile_opt_regex(&rule.host, "host")?,
+            port: compile_opt_regex(&rule.port, "port")?,
+            file: compile_opt_regex(&rule.file, "file")?,
+        });
+    }
+    Ok(out)
 }
 
 impl Scope {
@@ -178,16 +283,60 @@ impl Scope {
         Ok(CompiledScope {
             include: compile_all(&self.include)?,
             exclude: compile_all(&self.exclude)?,
+            include_rules: compile_rules_list(&self.include_rules)?,
+            exclude_rules: compile_rules_list(&self.exclude_rules)?,
             record_out_of_scope: self.record_out_of_scope,
         })
     }
 }
 
 impl CompiledScope {
+    /// Host-only scope check (used for HTTPS CONNECT tunneling and legacy callers).
+    /// An exclude rule scoped to a specific `file` path doesn't block the whole host tunnel.
     pub fn allows(&self, host: &str) -> bool {
         let host = host.to_ascii_lowercase();
-        (self.include.is_empty() || self.include.iter().any(|r| r.is_match(&host)))
-            && !self.exclude.iter().any(|r| r.is_match(&host))
+        let has_includes = !self.include.is_empty() || !self.include_rules.is_empty();
+        let included = !has_includes
+            || self.include.iter().any(|r| r.is_match(&host))
+            || self.include_rules.iter().any(|r| r.matches_host(&host));
+        let excluded = self.exclude.iter().any(|r| r.is_match(&host))
+            || self
+                .exclude_rules
+                .iter()
+                .any(|r| r.file.is_none() && r.port.is_none() && r.protocol.is_none() && r.matches_host(&host));
+        included && !excluded
+    }
+
+    /// Full URL scope check matching protocol, host, port, and file/path rules.
+    pub fn allows_url(&self, scheme: &str, host: &str, port: u16, path: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        let path = if path.is_empty() { "/" } else { path };
+        let has_includes = !self.include.is_empty() || !self.include_rules.is_empty();
+        let included = !has_includes
+            || self.include.iter().any(|r| r.is_match(&host))
+            || self.include_rules.iter().any(|r| r.matches_url(scheme, &host, port, path));
+        let excluded = self.exclude.iter().any(|r| r.is_match(&host))
+            || self.exclude_rules.iter().any(|r| r.matches_url(scheme, &host, port, path));
+        included && !excluded
+    }
+
+    /// Checks a full URL string (`https://host:443/path`) or falls back to a host-only check.
+    pub fn allows_url_str(&self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        let parsed = trimmed.contains("://").then(|| url::Url::parse(trimmed).ok()).flatten();
+        if let Some((scheme, host, port, path)) = parsed.and_then(|u| {
+            let host = u.host_str()?.to_string();
+            let port = u.port_or_known_default().unwrap_or(if u.scheme() == "https" { 443 } else { 80 });
+            let mut path = u.path().to_string();
+            if let Some(q) = u.query() {
+                path.push('?');
+                path.push_str(q);
+            }
+            Some((u.scheme().to_string(), host, port, path))
+        }) {
+            return self.allows_url(&scheme, &host, port, &path);
+        }
+        self.allows(trimmed)
     }
 }
 
@@ -368,6 +517,45 @@ mod tests {
         assert!(s.allows("target.test") && s.allows("API.target.test"));
         assert!(!s.allows("cdn.target.test") && !s.allows("other.test"));
         assert!(Scope::default().compile().unwrap().allows("anything"));
+    }
+
+    #[test]
+    fn scope_rules_url_matching() {
+        let s = Scope {
+            advanced: true,
+            include_rules: vec![
+                ScopeRule {
+                    enabled: true,
+                    protocol: "any".into(),
+                    host: "lovable".into(),
+                    port: "".into(),
+                    file: "".into(),
+                },
+                ScopeRule {
+                    enabled: false,
+                    protocol: "https".into(),
+                    host: r"disabled\.test".into(),
+                    port: "".into(),
+                    file: "".into(),
+                },
+            ],
+            exclude_rules: vec![ScopeRule {
+                enabled: true,
+                protocol: "https".into(),
+                host: r"^lovable\.dev$".into(),
+                port: "^443$".into(),
+                file: r"^/app-data/e/.*".into(),
+            }],
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+        assert!(s.allows_url_str("https://api.lovable.dev/projects/123"));
+        assert!(!s.allows_url_str("https://lovable.dev/app-data/e/track"));
+        assert!(s.allows_url_str("http://lovable.dev/app-data/e/track"));
+        assert!(!s.allows_url_str("https://disabled.test/"));
+        // File-scoped exclude does not prevent HTTPS CONNECT tunneling to lovable.dev.
+        assert!(s.allows("lovable.dev"));
     }
 
     #[test]

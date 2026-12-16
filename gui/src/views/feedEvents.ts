@@ -39,6 +39,7 @@ export interface FeedIssueFilter {
   hideClosed: boolean;
   query: string;
   scopePatterns?: readonly string[];
+  isInScope?: (url: string) => boolean;
 }
 
 export interface FeedEventFilter {
@@ -165,8 +166,12 @@ export function filterFeedIssues(items: readonly FindingItem[], filter: FeedIssu
     if (filter.risks.size > 0 && !filter.risks.has(f.risk)) return false;
     if (filter.confidences.size > 0 && !filter.confidences.has(normalizeConfidence(f.confidence))) return false;
     if (filter.sources.size > 0 && !filter.sources.has(f.source)) return false;
-    if (filter.inScopeOnly && filter.scopePatterns && filter.scopePatterns.length > 0) {
-      if (!hostMatchesScope(f.host, filter.scopePatterns)) return false;
+    if (filter.inScopeOnly) {
+      if (filter.isInScope) {
+        if (!filter.isInScope(f.url || `https://${f.host}`)) return false;
+      } else if (filter.scopePatterns && filter.scopePatterns.length > 0) {
+        if (!hostMatchesScope(f.host, filter.scopePatterns)) return false;
+      }
     }
     if (words.length > 0) {
       const hay = [f.name, f.host, f.url, f.param, f.evidence, f.source, f.state, `#${f.id}`].join(" ").toLowerCase();

@@ -2,15 +2,36 @@
 // (jules-17079425136524005820-c873f443), built natively for brainproxy with a collapsible top config
 // panel and a top-table / bottom-viewer vertical split.
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { bodyText, hostOf, MAX_BODY, pathOf, rawResponse, run, type Body, type HistoryEntry, type HistoryItem } from "../api";
 import { originOf, organiserMenuItems, useApp } from "../store";
+import {
+  buildSaveItemContent,
+  defaultItemFilename,
+  dispatchFocusSiteMap,
+  downloadTextFile,
+  openResponseInBrowser,
+  openUrlInBrowser,
+  runPassiveScan,
+  updateHostScope,
+} from "../ui/contextTools";
+import { copyAsCurl } from "../ui/CurlDialog";
 import { HttpView } from "../ui/HttpView";
 import { buildMessageContextMenu } from "../ui/httpContextMenu";
-import { Menu, useMenu, type MenuItem } from "../ui/Menu";
+import { Menu, useMenu, type MenuEntry, type MenuItem } from "../ui/Menu";
+import { ScopeQuickToggle } from "../ui/ScopeToggle";
 import { Split } from "../ui/Split";
+import {
+  estimateAutoFitWidth,
+  reorderColumnKeys,
+  resolveOrderedColumns,
+  toggleHiddenKey,
+  type TablePref,
+} from "../ui/tablePrefs";
 import { usePoll } from "../ui/usePoll";
 import { diff } from "./Comparer";
+import { PocDialog } from "./PocDialog";
+import type { PocKind, PocSource } from "./poc.ts";
 import {
   applyLiveSyncUpdates,
   autoDetectParametersFromRequest,
@@ -145,7 +166,11 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
   vaultSettingsRef.current = vaultSettings;
   const pendingVaultUpdatesRef = useRef<Set<number>>(new Set());
 
-  // Message Viewer state (Bottom Pane)
+  // Message Viewer state (Bottom Pane) — viewerBarOpen defaults to false (collapsed) and persists in .bpdb
+  const [viewerBarOpen, setViewerBarOpen] = useState<boolean>(() => {
+    const saved = app.getViewPref("auth-analyzer")?.viewerBarOpen;
+    return typeof saved === "boolean" ? saved : false;
+  });
   const [compareView, setCompareView] = useState(false);
   const [syncTabs, setSyncTabs] = useState(true);
   const [showDiff, setShowDiff] = useState(false);
@@ -154,6 +179,50 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
   const [pane1Sub, setPane1Sub] = useState<"request" | "response">("request");
   const [pane2Session, setPane2Session] = useState<string>(() => sessions[0]?.id ?? "original");
   const [pane2Sub, setPane2Sub] = useState<"request" | "response">("response");
+  const [poc, setPoc] = useState<{ kind: PocKind; source: PocSource } | null>(null);
+
+  // Sync viewerBarOpen from persisted .bpdb view prefs when project loads/changes
+  useEffect(() => {
+    const saved = app.getViewPref("auth-analyzer")?.viewerBarOpen;
+    if (typeof saved === "boolean") setViewerBarOpen(saved);
+  }, [app.uiPrefsLoaded, project]);
+
+  const toggleViewerBar = useCallback(() => {
+    setViewerBarOpen((prev) => {
+      const next = !prev;
+      app.setViewPref("auth-analyzer", { viewerBarOpen: next });
+      return next;
+    });
+  }, [app]);
+
+  // Top table reorder / resize / sort / visibility state persisted in .bpdb via ui_prefs
+  const AA_TABLE_ID = "auth-analyzer";
+  const savedAaTablePref = app.getTablePref(AA_TABLE_ID);
+  const [aaColOrder, setAaColOrder] = useState<string[]>(() => savedAaTablePref?.order ?? []);
+  const [aaColWidths, setAaColWidths] = useState<Record<string, number>>(() => savedAaTablePref?.widths ?? {});
+  const [aaHiddenCols, setAaHiddenCols] = useState<string[]>(() => savedAaTablePref?.hidden ?? []);
+  const [aaSort, setAaSort] = useState<{ key: string; desc: boolean }>(
+    () => savedAaTablePref?.sort ?? { key: "id", desc: true },
+  );
+  const [aaDragKey, setAaDragKey] = useState<string | null>(null);
+  const [aaDropTarget, setAaDropTarget] = useState<{ key: string; side: "before" | "after" } | null>(null);
+  const aaWidthsRef = useRef(aaColWidths);
+  aaWidthsRef.current = aaColWidths;
+
+  useEffect(() => {
+    const pref = app.getTablePref(AA_TABLE_ID);
+    setAaColOrder(pref?.order ?? []);
+    setAaColWidths(pref?.widths ?? {});
+    setAaHiddenCols(pref?.hidden ?? []);
+    setAaSort(pref?.sort ?? { key: "id", desc: true });
+  }, [app.uiPrefsLoaded, project]);
+
+  const saveAaTablePref = useCallback(
+    (patch: Partial<TablePref>) => {
+      app.setTablePref(AA_TABLE_ID, patch);
+    },
+    [app],
+  );
 
   // Modals & Popups
   const [showSettings, setShowSettings] = useState(false);
@@ -190,6 +259,8 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
   scopeHostsRef.current = scopeHosts;
   const scopeExcludesRef = useRef(scopeExcludes);
   scopeExcludesRef.current = scopeExcludes;
+  const isUrlInScopeRef = useRef(app.isUrlInScope);
+  isUrlInScopeRef.current = app.isUrlInScope;
   const nextRowIdRef = useRef(1);
   const processedHistoryIds = useRef(new Set<number>()).current;
   const syncedHistoryIdsRef = useRef(new Set<number>());
@@ -381,10 +452,18 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
   // Poll proxy history when analyzer is listening OR any Live Proxy Sync rules are configured
   const shouldPollHistory =
     analyzerState === "running-all" || analyzerState === "running-manual" || hasAnySyncRules;
+  const isActivelyRunning = analyzerState === "running-all" || analyzerState === "running-manual";
   const lastPollHistoryIdRef = useRef<number>(0);
+  const pollInitializedRef = useRef<boolean>(false);
+  useEffect(() => {
+    lastPollHistoryIdRef.current = 0;
+    pollInitializedRef.current = false;
+    syncedHistoryIdsRef.current.clear();
+  }, [project]);
+
   const [historyData] = usePoll<{ items: HistoryItem[] }>(
     async () => {
-      if (lastPollHistoryIdRef.current === 0) {
+      if (!pollInitializedRef.current) {
         const maxRow = await run<{ rows?: Array<{ max_id: number | null }> }>([
           "query",
           "SELECT max(id) AS max_id FROM history",
@@ -393,6 +472,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         ]).catch(() => ({ rows: [] }));
         const currentMax = maxRow.rows?.[0]?.max_id ?? 0;
         lastPollHistoryIdRef.current = Math.max(0, currentMax - 100);
+        pollInitializedRef.current = true;
       }
       const d = await run<{ items: HistoryItem[] }>([
         "history",
@@ -408,7 +488,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
       }
       return d;
     },
-    2000,
+    isActivelyRunning ? 2000 : 3500,
     shouldPollHistory,
   );
 
@@ -427,18 +507,37 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
         return;
       }
 
+      // Fast path for incremental live ticks: if we already have the newly arrived metadata rows,
+      // pre-filter to unseen proxy IDs that can match a sync rule before touching SQLite.
+      let specificIds: number[] | null = null;
+      if (opts?.onlyUnseen && opts?.itemsOverride) {
+        const candidateIds: number[] = [];
+        for (const item of opts.itemsOverride) {
+          if (syncedHistoryIdsRef.current.has(item.id)) continue;
+          if (!canCandidateMatchAnySyncRule({ source: item.source, url: item.url, tags: item.tags }, targetSessions)) {
+            syncedHistoryIdsRef.current.add(item.id);
+            continue;
+          }
+          candidateIds.push(item.id);
+        }
+        if (candidateIds.length === 0) return;
+        specificIds = candidateIds.slice(-250);
+      }
+
       syncInFlightRef.current = true;
       if (!opts?.silent) setSyncingNow(true);
       try {
-        const sql =
-          "SELECT id, source, url, tags, CAST(request AS TEXT) AS raw_req FROM history WHERE source = 'proxy' ORDER BY id DESC LIMIT 250";
+        // Only read req_headers (small JSON [[name, value], ...]) — never giant request BLOB bodies.
+        const sql = specificIds
+          ? `SELECT id, source, url, tags, req_headers FROM history WHERE id IN (${specificIds.join(",")}) ORDER BY id DESC`
+          : "SELECT id, source, url, tags, req_headers FROM history WHERE source = 'proxy' ORDER BY id DESC LIMIT 250";
         const qRes = await run<{
           rows?: Array<{
             id: number;
             source: string;
             url: string;
             tags: string | string[];
-            raw_req: string;
+            req_headers: string | Array<[string, string]>;
           }>;
         }>(["query", sql, "--shape", "objects"]).catch(() => ({ rows: [] }));
 
@@ -451,8 +550,22 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
           const updates: ReturnType<typeof extractLiveProxySyncFromRequest>["updates"] = [];
 
           for (const item of queryRows) {
-            const rawReq = item.raw_req;
-            if (!rawReq) continue;
+            let headerPairs: Array<[string, string]> = [];
+            try {
+              const parsed =
+                typeof item.req_headers === "string"
+                  ? JSON.parse(item.req_headers || "[]")
+                  : item.req_headers;
+              if (Array.isArray(parsed)) headerPairs = parsed;
+            } catch {
+              headerPairs = [];
+            }
+            if (headerPairs.length === 0) continue;
+            const rawReq =
+              "GET / HTTP/1.1\r\n" +
+              headerPairs.map(([k, v]) => `${k}: ${v}`).join("\r\n") +
+              "\r\n\r\n";
+
             let parsedTags: string[] = [];
             try {
               parsedTags = Array.isArray(item.tags)
@@ -491,7 +604,8 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
               for (const m of res.matchedRules) resolved.add(`${m.sessionId}:${m.ruleId}`);
               for (const u of res.updates) updates.push(u);
               if (res.updates.length > 0) {
-                working = res.sessions;
+                // Merge updates back into full `working` list so Session 2+ rules are never dropped.
+                working = applyLiveSyncUpdates(working, res.updates);
               }
             }
           }
@@ -620,6 +734,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
           curFilters,
           scopeHostsRef.current,
           scopeExcludesRef.current,
+          isUrlInScopeRef.current,
         );
         if (failedFilter) {
           setFilterCounts((c) => ({ ...c, [failedFilter]: c[failedFilter] + 1 }));
@@ -870,6 +985,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
           curFilters,
           scopeHostsRef.current,
           scopeExcludesRef.current,
+          isUrlInScopeRef.current,
         );
         if (failedFilter) {
           setFilterCounts((c) => ({ ...c, [failedFilter]: c[failedFilter] + 1 }));
@@ -959,7 +1075,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
 
   // Continuously run Live Proxy Sync on newly arrived Proxy Traffic (even when stopped/paused or filtered)
   useEffect(() => {
-    if (!dbLoaded || !hasAnySyncRules || !historyData?.items) return;
+    if (!dbLoaded || !hasAnySyncRules || !historyData?.items?.length) return;
     void syncFromTrafficHistory({
       silent: true,
       onlyUnseen: true,
@@ -1362,106 +1478,420 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
           ? "Paused (⏸) — click for Manual Only"
           : "Play / Manual Only (▶) — click for All Traffic";
 
+  interface AaColDef {
+    key: string;
+    label: string;
+    defaultWidth: number;
+    align?: "right" | "center";
+    hdrClass?: string;
+    hdrStyle?: CSSProperties;
+    hdrTitle?: string;
+    expandBtn?: ReactNode;
+    sortValue: (row: AuthRequestRow) => string | number | null | undefined;
+    render: (row: AuthRequestRow) => ReactNode;
+    cellClass?: (row: AuthRequestRow) => string | undefined;
+    cellStyle?: CSSProperties;
+    cellTitle?: (row: AuthRequestRow) => string | undefined;
+  }
+
+  const allAaCols = useMemo<AaColDef[]>(() => {
+    const list: AaColDef[] = [];
+    if (columns.id) {
+      list.push({
+        key: "id",
+        label: "ID",
+        defaultWidth: 58,
+        sortValue: (r) => r.id,
+        cellClass: () => "mono",
+        render: (r) => (
+          <>
+            {r.marked ? "★ " : ""}
+            {r.id}
+          </>
+        ),
+      });
+    }
+    if (columns.method) {
+      list.push({
+        key: "method",
+        label: "Method",
+        defaultWidth: 72,
+        sortValue: (r) => r.method,
+        render: (r) => <span className="method">{r.method}</span>,
+      });
+    }
+    if (columns.host) {
+      list.push({
+        key: "host",
+        label: "Host",
+        defaultWidth: 160,
+        sortValue: (r) => r.host,
+        cellClass: () => "ellipsis",
+        cellTitle: (r) => r.host,
+        render: (r) => r.host,
+      });
+    }
+    if (columns.path) {
+      list.push({
+        key: "path",
+        label: "Path",
+        defaultWidth: 320,
+        sortValue: (r) => r.path,
+        cellClass: () => "ellipsis mono",
+        cellTitle: (r) => r.url,
+        render: (r) => r.path,
+      });
+    }
+    if (columns.origCode) {
+      list.push({
+        key: "origCode",
+        label: "Code",
+        defaultWidth: 74,
+        align: "right",
+        hdrClass: "aa-expandable-hdr",
+        expandBtn:
+          columns.sessionCode && sessions.length > 0 ? (
+            <button
+              type="button"
+              className={`aa-col-expand-btn ${sessionCodeExpanded ? "active" : ""}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSessionCodeExpanded((v) => !v);
+              }}
+              title={sessionCodeExpanded ? "Collapse session code columns" : "Expand all session code columns"}
+              aria-label={sessionCodeExpanded ? "Collapse session code columns" : "Expand all session code columns"}
+            >
+              {sessionCodeExpanded ? "▾" : "▸"}
+            </button>
+          ) : undefined,
+        sortValue: (r) => r.originalStatus ?? -1,
+        cellClass: (r) => `right ${statusClass(r.originalStatus)}`,
+        render: (r) => r.originalStatus ?? "—",
+      });
+    }
+    if (columns.sessionCode && (sessionCodeExpanded || !columns.origCode)) {
+      for (const s of sessions) {
+        list.push({
+          key: `sc:${s.id}`,
+          label: `${s.name} Code`,
+          defaultWidth: 92,
+          align: "right",
+          hdrClass: "aa-session-col-hdr",
+          hdrStyle: {
+            color: s.color,
+            borderTop: `2px solid ${s.color}`,
+            backgroundColor: `color-mix(in srgb, ${s.color} 12%, var(--panel-2))`,
+          },
+          hdrTitle: `Session ${s.name} HTTP Status Code`,
+          sortValue: (r) => r.responses[s.id]?.status ?? -1,
+          cellClass: (r) => `right ${statusClass(r.responses[s.id]?.status ?? null)} aa-session-col-cell`,
+          cellStyle: { backgroundColor: `color-mix(in srgb, ${s.color} 4%, transparent)` },
+          render: (r) => r.responses[s.id]?.status ?? "—",
+        });
+      }
+    }
+    if (columns.origLength) {
+      list.push({
+        key: "origLength",
+        label: "Length",
+        defaultWidth: 82,
+        align: "right",
+        hdrClass: "aa-expandable-hdr",
+        expandBtn:
+          columns.sessionLength && sessions.length > 0 ? (
+            <button
+              type="button"
+              className={`aa-col-expand-btn ${sessionLengthExpanded ? "active" : ""}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSessionLengthExpanded((v) => !v);
+              }}
+              title={sessionLengthExpanded ? "Collapse session length columns" : "Expand all session length columns"}
+              aria-label={sessionLengthExpanded ? "Collapse session length columns" : "Expand all session length columns"}
+            >
+              {sessionLengthExpanded ? "▾" : "▸"}
+            </button>
+          ) : undefined,
+        sortValue: (r) => r.originalLength ?? -1,
+        cellClass: () => "right muted",
+        render: (r) => r.originalLength ?? "—",
+      });
+    }
+    if (columns.sessionLength && (sessionLengthExpanded || !columns.origLength)) {
+      for (const s of sessions) {
+        list.push({
+          key: `sl:${s.id}`,
+          label: `${s.name} Length`,
+          defaultWidth: 96,
+          align: "right",
+          hdrClass: "aa-session-col-hdr",
+          hdrStyle: {
+            color: s.color,
+            borderTop: `2px solid ${s.color}`,
+            backgroundColor: `color-mix(in srgb, ${s.color} 12%, var(--panel-2))`,
+          },
+          hdrTitle: `Session ${s.name} Response Body Length`,
+          sortValue: (r) => r.responses[s.id]?.length ?? -1,
+          cellClass: () => "right muted aa-session-col-cell",
+          cellStyle: { backgroundColor: `color-mix(in srgb, ${s.color} 4%, transparent)` },
+          render: (r) => r.responses[s.id]?.length ?? "—",
+        });
+      }
+    }
+    if (columns.sessionDiff) {
+      for (const s of sessions) {
+        list.push({
+          key: `sd:${s.id}`,
+          label: `${s.name} Diff`,
+          defaultWidth: 86,
+          align: "right",
+          hdrStyle: { color: s.color },
+          sortValue: (r) => {
+            const resp = r.responses[s.id];
+            return r.originalLength != null && resp?.length != null ? r.originalLength - resp.length : Number.MIN_SAFE_INTEGER;
+          },
+          cellClass: () => "right muted",
+          render: (r) => {
+            const resp = r.responses[s.id];
+            const d = r.originalLength != null && resp?.length != null ? r.originalLength - resp.length : null;
+            return d ?? "—";
+          },
+        });
+      }
+    }
+    if (columns.sessionStatus) {
+      for (const s of sessions) {
+        list.push({
+          key: `ss:${s.id}`,
+          label: `${s.name} Status`,
+          defaultWidth: 108,
+          align: "center",
+          hdrStyle: { color: s.color },
+          sortValue: (r) => {
+            const st = r.responses[s.id]?.bypassStatus ?? "NA";
+            return st === "SAME" ? 3 : st === "SIMILAR" ? 2 : st === "DIFFERENT" ? 1 : 0;
+          },
+          cellClass: () => "center",
+          cellTitle: (r) => r.responses[s.id]?.infoText || r.responses[s.id]?.error,
+          render: (r) => {
+            const st = r.responses[s.id]?.bypassStatus ?? "NA";
+            return <span className={bypassBadgeClass(st)}>{st === "NA" ? "N/A" : st}</span>;
+          },
+        });
+      }
+    }
+    if (columns.comment) {
+      list.push({
+        key: "comment",
+        label: "Comment",
+        defaultWidth: 160,
+        sortValue: (r) => r.comment,
+        cellClass: () => "ellipsis note",
+        cellTitle: (r) => r.comment,
+        render: (r) => r.comment,
+      });
+    }
+    return list;
+  }, [columns, sessions, sessionCodeExpanded, sessionLengthExpanded]);
+
+  const orderedAaCols = useMemo(
+    () => resolveOrderedColumns(allAaCols, { order: aaColOrder, hidden: aaHiddenCols }).visible,
+    [allAaCols, aaColOrder, aaHiddenCols],
+  );
+
+  const sortedFilteredRows = useMemo(() => {
+    const col = allAaCols.find((c) => c.key === aaSort.key);
+    if (!col) return filteredRows;
+    const dir = aaSort.desc ? -1 : 1;
+    return [...filteredRows].sort((a, b) => {
+      const av = col.sortValue(a);
+      const bv = col.sortValue(b);
+      if (av == null && bv == null) return 0;
+      if (av == null) return 1;
+      if (bv == null) return -1;
+      if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+      return String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: "base" }) * dir;
+    });
+  }, [filteredRows, allAaCols, aaSort]);
+
+  const toggleAaSort = (key: string) => {
+    setAaSort((prev) => {
+      const next = prev.key === key ? { key, desc: !prev.desc } : { key, desc: false };
+      saveAaTablePref({ sort: next });
+      return next;
+    });
+  };
+
+  const startAaResize = (key: string, defaultWidth: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = aaWidthsRef.current[key] ?? defaultWidth;
+    let latestW = startW;
+    const move = (ev: MouseEvent) => {
+      latestW = Math.max(40, Math.round(startW + ev.clientX - startX));
+      setAaColWidths((prev) => ({ ...prev, [key]: latestW }));
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      saveAaTablePref({ widths: { ...aaWidthsRef.current, [key]: latestW } });
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+
+  const autoFitAaColumn = (col: AaColDef) => {
+    const samples = sortedFilteredRows.slice(0, 80).map((r) => col.sortValue(r));
+    const fitted = estimateAutoFitWidth(col.label, samples, 48, 520);
+    const nextWidths = { ...aaWidthsRef.current, [col.key]: fitted };
+    setAaColWidths(nextWidths);
+    saveAaTablePref({ widths: nextWidths });
+  };
+
+  const openAaHeaderMenu = (col: AaColDef, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const hiddenSet = new Set(aaHiddenCols);
+    const visibleCount = orderedAaCols.length;
+    const items: MenuEntry[] = [
+      {
+        label: "Sort ascending",
+        action: () => {
+          const next = { key: col.key, desc: false };
+          setAaSort(next);
+          saveAaTablePref({ sort: next });
+        },
+      },
+      {
+        label: "Sort descending",
+        action: () => {
+          const next = { key: col.key, desc: true };
+          setAaSort(next);
+          saveAaTablePref({ sort: next });
+        },
+      },
+      {
+        label: "Auto-fit column width",
+        action: () => autoFitAaColumn(col),
+      },
+      "-",
+      ...allAaCols.map((c) => {
+        const isShown = !hiddenSet.has(c.key);
+        return {
+          label: `${isShown ? "✓ " : "   "}${c.label}`,
+          disabled: isShown && visibleCount <= 1,
+          action: () => {
+            const nextHidden = toggleHiddenKey(
+              allAaCols.map((x) => x.key),
+              aaHiddenCols,
+              c.key,
+            );
+            setAaHiddenCols(nextHidden);
+            saveAaTablePref({ hidden: nextHidden });
+          },
+        };
+      }),
+      "-",
+      {
+        label: "Reset columns (order, widths & visibility)",
+        action: () => {
+          setAaColOrder([]);
+          setAaColWidths({});
+          setAaHiddenCols([]);
+          setAaSort({ key: "id", desc: true });
+          app.resetTablePref(AA_TABLE_ID);
+        },
+      },
+    ];
+    openMenu(e, items);
+  };
+
   const renderRequestTable = () => (
     <div className="aa-table-wrap">
-      <table className="aa-table">
+      <table className="aa-table aa-table-fixed">
+        <colgroup>
+          {orderedAaCols.map((c) => (
+            <col key={c.key} style={{ width: aaColWidths[c.key] ?? c.defaultWidth }} />
+          ))}
+        </colgroup>
         <thead>
           <tr>
-            {columns.id && <th>ID</th>}
-            {columns.method && <th>Method</th>}
-            {columns.host && <th>Host</th>}
-            {columns.path && <th>Path</th>}
-            {columns.origCode && (
-              <th className="right aa-expandable-hdr">
-                <span className="aa-hdr-content">
-                  <span>Code</span>
-                  {columns.sessionCode && sessions.length > 0 && (
-                    <button
-                      type="button"
-                      className={`aa-col-expand-btn ${sessionCodeExpanded ? "active" : ""}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSessionCodeExpanded((v) => !v);
-                      }}
-                      title={sessionCodeExpanded ? "Collapse session code columns" : "Expand all session code columns"}
-                      aria-label={sessionCodeExpanded ? "Collapse session code columns" : "Expand all session code columns"}
-                    >
-                      {sessionCodeExpanded ? "▾" : "▸"}
-                    </button>
-                  )}
-                </span>
-              </th>
-            )}
-            {columns.sessionCode &&
-              (sessionCodeExpanded || !columns.origCode) &&
-              sessions.map((s) => (
+            {orderedAaCols.map((col) => {
+              const isSorted = aaSort.key === col.key;
+              const isDragging = aaDragKey === col.key;
+              const dropSide = aaDropTarget && aaDropTarget.key === col.key ? aaDropTarget.side : null;
+              return (
                 <th
-                  key={`hc-${s.id}`}
-                  className="right aa-session-col-hdr"
-                  style={{
-                    color: s.color,
-                    borderTop: `2px solid ${s.color}`,
-                    backgroundColor: `color-mix(in srgb, ${s.color} 12%, var(--panel-2))`,
+                  key={col.key}
+                  draggable
+                  className={[
+                    col.align ?? "",
+                    col.hdrClass ?? "",
+                    "aa-th-interactive",
+                    isDragging ? "dragging" : "",
+                    dropSide === "before" ? "drop-before" : "",
+                    dropSide === "after" ? "drop-after" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  style={{ width: aaColWidths[col.key] ?? col.defaultWidth, ...col.hdrStyle }}
+                  title={col.hdrTitle ? `${col.hdrTitle} — click to sort, drag to reorder, right-click for options` : `${col.label} — click to sort, drag to reorder, right-click for options`}
+                  onClick={() => toggleAaSort(col.key)}
+                  onContextMenu={(e) => openAaHeaderMenu(col, e)}
+                  onDragStart={(e) => {
+                    setAaDragKey(col.key);
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", col.key);
                   }}
-                  title={`Session ${s.name} HTTP Status Code`}
-                >
-                  {s.name} Code
-                </th>
-              ))}
-            {columns.origLength && (
-              <th className="right aa-expandable-hdr">
-                <span className="aa-hdr-content">
-                  <span>Length</span>
-                  {columns.sessionLength && sessions.length > 0 && (
-                    <button
-                      type="button"
-                      className={`aa-col-expand-btn ${sessionLengthExpanded ? "active" : ""}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSessionLengthExpanded((v) => !v);
-                      }}
-                      title={sessionLengthExpanded ? "Collapse session length columns" : "Expand all session length columns"}
-                      aria-label={sessionLengthExpanded ? "Collapse session length columns" : "Expand all session length columns"}
-                    >
-                      {sessionLengthExpanded ? "▾" : "▸"}
-                    </button>
-                  )}
-                </span>
-              </th>
-            )}
-            {columns.sessionLength &&
-              (sessionLengthExpanded || !columns.origLength) &&
-              sessions.map((s) => (
-                <th
-                  key={`hl-${s.id}`}
-                  className="right aa-session-col-hdr"
-                  style={{
-                    color: s.color,
-                    borderTop: `2px solid ${s.color}`,
-                    backgroundColor: `color-mix(in srgb, ${s.color} 12%, var(--panel-2))`,
+                  onDragOver={(e) => {
+                    if (!aaDragKey || aaDragKey === col.key) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const side = e.clientX - rect.left < rect.width / 2 ? "before" : "after";
+                    setAaDropTarget((cur) => (cur && cur.key === col.key && cur.side === side ? cur : { key: col.key, side }));
                   }}
-                  title={`Session ${s.name} Response Body Length`}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (aaDragKey && aaDragKey !== col.key) {
+                      const currentKeys = allAaCols.map((c) => c.key);
+                      const baseOrder = aaColOrder.length > 0 ? aaColOrder : currentKeys;
+                      const merged = [...baseOrder.filter((k) => currentKeys.includes(k)), ...currentKeys.filter((k) => !baseOrder.includes(k))];
+                      const nextOrder = reorderColumnKeys(merged, aaDragKey, col.key, aaDropTarget?.side ?? "before");
+                      setAaColOrder(nextOrder);
+                      saveAaTablePref({ order: nextOrder });
+                    }
+                    setAaDragKey(null);
+                    setAaDropTarget(null);
+                  }}
+                  onDragEnd={() => {
+                    setAaDragKey(null);
+                    setAaDropTarget(null);
+                  }}
                 >
-                  {s.name} Length
+                  <span className="aa-hdr-content">
+                    <span className="ellipsis">{col.label}</span>
+                    {isSorted && <span className="sort">{aaSort.desc ? "↓" : "↑"}</span>}
+                    {col.expandBtn}
+                  </span>
+                  <span
+                    className="resize"
+                    onMouseDown={(e) => startAaResize(col.key, col.defaultWidth, e)}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      autoFitAaColumn(col);
+                    }}
+                    title="Drag to resize · Double-click to auto-fit"
+                  />
                 </th>
-              ))}
-            {columns.sessionDiff &&
-              sessions.map((s) => (
-                <th key={`hd-${s.id}`} className="right" style={{ color: s.color }}>
-                  {s.name} Diff
-                </th>
-              ))}
-            {columns.sessionStatus &&
-              sessions.map((s) => (
-                <th key={`hs-${s.id}`} className="center" style={{ color: s.color }}>
-                  {s.name} Status
-                </th>
-              ))}
-            {columns.comment && <th>Comment</th>}
+              );
+            })}
           </tr>
         </thead>
         <tbody>
-          {filteredRows.map((row, rowIdx) => {
+          {sortedFilteredRows.map((row, rowIdx) => {
             const sel = row.id === selectedRowId || selectedRowIds.includes(row.id);
             return (
               <tr
@@ -1469,10 +1899,10 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                 className={`${sel ? "selected" : ""} ${row.marked ? "aa-marked" : ""}`}
                 onClick={(e) => {
                   if (e.shiftKey && selectedRowId != null) {
-                    const anchorIdx = filteredRows.findIndex((r) => r.id === selectedRowId);
+                    const anchorIdx = sortedFilteredRows.findIndex((r) => r.id === selectedRowId);
                     if (anchorIdx >= 0) {
                       const [lo, hi] = anchorIdx < rowIdx ? [anchorIdx, rowIdx] : [rowIdx, anchorIdx];
-                      setSelectedRowIds(filteredRows.slice(lo, hi + 1).map((r) => r.id));
+                      setSelectedRowIds(sortedFilteredRows.slice(lo, hi + 1).map((r) => r.id));
                       return;
                     }
                   }
@@ -1488,101 +1918,22 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                 }}
                 onContextMenu={(e) => openRowMenu(e, row)}
               >
-                {columns.id && (
-                  <td className="mono">
-                    {row.marked ? "★ " : ""}
-                    {row.id}
+                {orderedAaCols.map((col) => (
+                  <td
+                    key={col.key}
+                    className={col.cellClass?.(row)}
+                    style={col.cellStyle}
+                    title={col.cellTitle?.(row)}
+                  >
+                    {col.render(row)}
                   </td>
-                )}
-                {columns.method && (
-                  <td>
-                    <span className="method">{row.method}</span>
-                  </td>
-                )}
-                {columns.host && (
-                  <td className="ellipsis" style={{ maxWidth: 160 }} title={row.host}>
-                    {row.host}
-                  </td>
-                )}
-                {columns.path && (
-                  <td className="ellipsis mono" style={{ maxWidth: 340 }} title={row.url}>
-                    {row.path}
-                  </td>
-                )}
-                {columns.origCode && (
-                  <td className={`right ${statusClass(row.originalStatus)}`}>
-                    {row.originalStatus ?? "—"}
-                  </td>
-                )}
-                {columns.sessionCode &&
-                  (sessionCodeExpanded || !columns.origCode) &&
-                  sessions.map((s) => {
-                    const r = row.responses[s.id];
-                    return (
-                      <td
-                        key={`rc-${s.id}`}
-                        className={`right ${statusClass(r?.status ?? null)} aa-session-col-cell`}
-                        style={{
-                          backgroundColor: `color-mix(in srgb, ${s.color} 4%, transparent)`,
-                        }}
-                      >
-                        {r?.status ?? "—"}
-                      </td>
-                    );
-                  })}
-                {columns.origLength && (
-                  <td className="right muted">{row.originalLength ?? "—"}</td>
-                )}
-                {columns.sessionLength &&
-                  (sessionLengthExpanded || !columns.origLength) &&
-                  sessions.map((s) => {
-                    const r = row.responses[s.id];
-                    return (
-                      <td
-                        key={`rl-${s.id}`}
-                        className="right muted aa-session-col-cell"
-                        style={{
-                          backgroundColor: `color-mix(in srgb, ${s.color} 4%, transparent)`,
-                        }}
-                      >
-                        {r?.length ?? "—"}
-                      </td>
-                    );
-                  })}
-                {columns.sessionDiff &&
-                  sessions.map((s) => {
-                    const r = row.responses[s.id];
-                    const d =
-                      row.originalLength != null && r?.length != null
-                        ? row.originalLength - r.length
-                        : null;
-                    return (
-                      <td key={`rd-${s.id}`} className="right muted">
-                        {d ?? "—"}
-                      </td>
-                    );
-                  })}
-                {columns.sessionStatus &&
-                  sessions.map((s) => {
-                    const r = row.responses[s.id];
-                    const st = r?.bypassStatus ?? "NA";
-                    return (
-                      <td key={`rs-${s.id}`} className="center" title={r?.infoText || r?.error}>
-                        <span className={bypassBadgeClass(st)}>{st === "NA" ? "N/A" : st}</span>
-                      </td>
-                    );
-                  })}
-                {columns.comment && (
-                  <td className="ellipsis note" style={{ maxWidth: 160 }} title={row.comment}>
-                    {row.comment}
-                  </td>
-                )}
+                ))}
               </tr>
             );
           })}
-          {filteredRows.length === 0 && (
+          {sortedFilteredRows.length === 0 && (
             <tr>
-              <td colSpan={32} className="muted center" style={{ padding: 36 }}>
+              <td colSpan={Math.max(1, orderedAaCols.length)} className="muted center" style={{ padding: 36 }}>
                 {isStopped
                   ? 'Click "Analyzer Stopped" to start analyzing requests across your configured sessions.'
                   : "Analyzer listening. Browse through the proxy (or Replay requests if Only Proxy Traffic is unchecked)."}
@@ -1638,6 +1989,10 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
           >
             {configOpen ? "▾" : "▸"}
           </button>
+          <ScopeQuickToggle
+            active={filters.onlyInScope}
+            onToggle={() => setFilters((f) => ({ ...f, onlyInScope: !f.onlyInScope }))}
+          />
         </div>
 
         <div className="aa-topbar-summary">
@@ -1794,6 +2149,13 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                   >
                     <span className="aa-sess-dot" style={{ background: s.color }} />
                     <span>{s.name}</span>
+                    {s.autoSyncList.some((r) => Boolean(r.currentValue)) && (
+                      <span
+                        className="aa-sync-ok-dot"
+                        title={`Live Proxy Sync active (${s.autoSyncList.filter((r) => Boolean(r.currentValue)).length}/${s.autoSyncList.length} synced)`}
+                        aria-label="Live Proxy Synced"
+                      />
+                    )}
                     {isStopped && sessions.length > 1 && (
                       <button
                         type="button"
@@ -2237,27 +2599,38 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                     <div className="grow ellipsis small">
                       <strong>{sync.targetTokenName}</strong>{" "}
                       <span className="muted">
-                        (Live Sync: {sync.triggerHeaderName}={sync.triggerHeaderValue || "*"}
+                        (Live Sync: {sync.triggerHeaderName || "(any)"}={sync.triggerHeaderValue || "*"}
                         {sync.lastSyncedAt ? ` @ ${sync.lastSyncedAt}` : ""})
                       </span>{" "}
-                      = <code className="s2">{sync.currentValue || "null"}</code>
+                      = <code className={sync.currentValue ? "s2" : "s4"}>{sync.currentValue || "not synced yet"}</code>
                     </div>
-                    <button
-                      type="button"
-                      className="btn tiny"
-                      disabled={!sync.currentValue}
-                      title="Erase Live Sync value"
-                      onClick={() =>
-                        updateActiveSession((s) => ({
-                          ...s,
-                          autoSyncList: s.autoSyncList.map((x) =>
-                            x.id === sync.id ? { ...x, currentValue: "", lastSyncedAt: null } : x,
-                          ),
-                        }))
-                      }
-                    >
-                      ⌫
-                    </button>
+                    <div className="row" style={{ gap: 4 }}>
+                      <button
+                        type="button"
+                        className="btn tiny"
+                        disabled={syncingNow}
+                        title="Pull latest matching value for this rule from Proxy Traffic"
+                        onClick={() => void syncFromTrafficHistory({ silent: false, onlyUnseen: false })}
+                      >
+                        ↻
+                      </button>
+                      <button
+                        type="button"
+                        className="btn tiny"
+                        disabled={!sync.currentValue}
+                        title="Erase Live Sync value"
+                        onClick={() =>
+                          updateActiveSession((s) => ({
+                            ...s,
+                            autoSyncList: s.autoSyncList.map((x) =>
+                              x.id === sync.id ? { ...x, currentValue: "", lastSyncedAt: null } : x,
+                            ),
+                          }))
+                        }
+                      >
+                        ⌫
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -2428,6 +2801,180 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
 
             {/* Bottom Pane: Viewer */}
             <div className="col fill aa-viewer-pane">
+              {viewerBarOpen && (
+                <div className="aa-viewer-bar">
+                  <button
+                    type="button"
+                    className={`btn small ${compareView ? "primary" : ""}`}
+                    onClick={() => {
+                      const next = !compareView;
+                      setCompareView(next);
+                      if (!next) setExpandDiff(false);
+                    }}
+                  >
+                    {compareView ? "Single View ▢" : "Compare View ⧉"}
+                  </button>
+                  <label className="check small">
+                    <input
+                      type="checkbox"
+                      disabled={!compareView}
+                      checked={syncTabs}
+                      onChange={(e) => setSyncTabs(e.target.checked)}
+                    />
+                    Sync Tabs
+                  </label>
+                  <label className="check small">
+                    <input
+                      type="checkbox"
+                      disabled={!compareView}
+                      checked={showDiff}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setShowDiff(checked);
+                        if (!checked) setExpandDiff(false);
+                      }}
+                    />
+                    Show Diff
+                  </label>
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={!compareView || !showDiff}
+                    onClick={() => setExpandDiff((v) => !v)}
+                  >
+                    {expandDiff ? "Collapse Diff View ▽" : "Expand Diff View ▷"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small aa-collapse-btn"
+                    onClick={() => setViewerOpen(false)}
+                    title="Collapse bottom viewer to see more of table and settings"
+                    aria-expanded={true}
+                  >
+                    ▾
+                  </button>
+
+                  {selectedRow && (
+                    <div className="toolbar-end">
+                      <span className="muted small mono ellipsis" style={{ maxWidth: 360 }}>
+                        #{selectedRow.id} {selectedRow.method} {selectedRow.path}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {selectedRow ? (
+                <div className="col fill" style={{ minHeight: 0 }}>
+                  {!(compareView && showDiff && expandDiff) && (
+                    <div className="col fill" style={{ minHeight: 0, flex: compareView && showDiff ? 1.3 : 1 }}>
+                      {compareView ? (
+                        <Split id="auth-analyzer-compare" dir="row" initial={0.5}>
+                          <MessageTabsPane
+                            row={selectedRow}
+                            sessions={sessions}
+                            activeSessionTab={pane1Session}
+                            activeSubTab={pane1Sub}
+                            onSelectSessionTab={setPane1Session}
+                            onSelectSubTab={(sub) => {
+                              setPane1Sub(sub);
+                              if (syncTabs) setPane2Sub(sub);
+                            }}
+                            onToast={app.toast}
+                            onSendToDecoder={app.sendToDecoder}
+                            onSendToComparer={app.sendToComparer}
+                            onOpenPoc={(kind, source) => setPoc({ kind, source })}
+                            viewerBarOpen={viewerBarOpen}
+                            onToggleViewerBar={toggleViewerBar}
+                          />
+                          <MessageTabsPane
+                            row={selectedRow}
+                            sessions={sessions}
+                            activeSessionTab={pane2Session}
+                            activeSubTab={pane2Sub}
+                            onSelectSessionTab={setPane2Session}
+                            onSelectSubTab={(sub) => {
+                              setPane2Sub(sub);
+                              if (syncTabs) setPane1Sub(sub);
+                            }}
+                            onToast={app.toast}
+                            onSendToDecoder={app.sendToDecoder}
+                            onSendToComparer={app.sendToComparer}
+                            onOpenPoc={(kind, source) => setPoc({ kind, source })}
+                          />
+                        </Split>
+                      ) : (
+                        <MessageTabsPane
+                          row={selectedRow}
+                          sessions={sessions}
+                          activeSessionTab={pane1Session}
+                          activeSubTab={pane1Sub}
+                          onSelectSessionTab={setPane1Session}
+                          onSelectSubTab={setPane1Sub}
+                          onToast={app.toast}
+                          onSendToDecoder={app.sendToDecoder}
+                          onSendToComparer={app.sendToComparer}
+                          onOpenPoc={(kind, source) => setPoc({ kind, source })}
+                          viewerBarOpen={viewerBarOpen}
+                          onToggleViewerBar={toggleViewerBar}
+                        />
+                      )}
+                    </div>
+                  )}
+
+                  {compareView && showDiff && (
+                    <div className="aa-diff-panel">
+                      <div className="aa-diff-head">
+                        <strong>
+                          Diff: {pane1Label} ({pane1Sub === "request" ? "Request" : "Response"}) &rarr; {pane2Label} ({pane2Sub === "request" ? "Request" : "Response"})
+                        </strong>
+                        <span className="muted small">
+                          <span className="cmp-ins" style={{ padding: "0 4px" }}>+Inserts</span>{" "}
+                          <span className="cmp-del" style={{ padding: "0 4px" }}>-Deletes</span>
+                        </span>
+                      </div>
+                      <div className="aa-diff-body mono">
+                        {diffLines.map(([op, line], i) => (
+                          <div key={i} className={op === 1 ? "cmp-ins" : op === -1 ? "cmp-del" : undefined}>
+                            <span className="cmp-sign">{op === 1 ? "+" : op === -1 ? "-" : " "}</span>
+                            {line || " "}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="empty">
+                  <div className="col center" style={{ gap: 8 }}>
+                    <span>Select any row above to inspect Original &amp; Session Requests/Responses or compare responses side-by-side.</span>
+                    {!viewerBarOpen && (
+                      <button type="button" className="btn small" onClick={toggleViewerBar}>
+                        Show Viewer Controls
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </Split>
+        </div>
+      ) : (
+        <div className={tableOpen || viewerOpen || !configOpen ? "col fill" : "col"} style={{ overflow: "hidden", flexShrink: 0 }}>
+          {tableOpen && (
+            <div className="col fill" style={{ overflow: "hidden" }}>
+              {renderRequestTable()}
+            </div>
+          )}
+
+          {!tableOpen && !viewerOpen && !configOpen && (
+            <div className="empty">
+              All panels collapsed — click ▸ in the top bar or bottom viewer bar to expand.
+            </div>
+          )}
+
+          <div className={viewerOpen ? "col fill aa-viewer-pane" : "aa-viewer-collapsed"} style={viewerOpen ? { height: "100%" } : undefined}>
+            {(!viewerOpen || viewerBarOpen) && (
               <div className="aa-viewer-bar">
                 <button
                   type="button"
@@ -2472,249 +3019,23 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                 </button>
                 <button
                   type="button"
-                  className="btn small aa-collapse-btn"
-                  onClick={() => setViewerOpen(false)}
-                  title="Collapse bottom viewer to see more of table and settings"
-                  aria-expanded={true}
+                  className={`btn small aa-collapse-btn ${!viewerOpen ? "on" : ""}`}
+                  onClick={() => setViewerOpen((v) => !v)}
+                  title={viewerOpen ? "Collapse bottom viewer to see more of table and settings" : "Expand bottom viewer"}
+                  aria-expanded={viewerOpen}
                 >
-                  ▾
+                  {viewerOpen ? "▾" : "▸"}
                 </button>
 
                 {selectedRow && (
                   <div className="toolbar-end">
-                    <span className="muted small mono ellipsis" style={{ maxWidth: 320 }}>
+                    <span className="muted small mono ellipsis" style={{ maxWidth: 360 }}>
                       #{selectedRow.id} {selectedRow.method} {selectedRow.path}
                     </span>
-                    <button
-                      type="button"
-                      className="btn small primary"
-                      onClick={() => {
-                        const sessReq =
-                          pane1Session !== "original" ? selectedRow.responses[pane1Session]?.rawRequest : "";
-                        app.sendToRepeater({
-                          raw: sessReq || selectedRow.rawRequest,
-                          target: originOf(selectedRow.url),
-                          title: sessReq ? `Auth #${selectedRow.id} (${pane1Label})` : `Auth #${selectedRow.id}`,
-                        });
-                      }}
-                    >
-                      {pane1Session !== "original" && selectedRow.responses[pane1Session]?.rawRequest
-                        ? `Send ${pane1Label} to Replay`
-                        : "Send to Replay"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() => {
-                        const sessRes = pane1Session !== "original" ? selectedRow.responses[pane1Session] : undefined;
-                        app.sendToOrganiser({
-                          rawRequest: sessRes?.rawRequest || selectedRow.rawRequest,
-                          rawResponse: sessRes ? (sessRes.rawResponse ?? "") : selectedRow.rawResponse,
-                          target: originOf(selectedRow.url),
-                          url: selectedRow.url,
-                          tool: sessRes ? `Auth Analyzer (${pane1Label})` : "Auth Analyzer",
-                          statusCode: sessRes ? (sessRes.statusCode ?? null) : (selectedRow.originalStatus ?? null),
-                          length: sessRes ? (sessRes.length ?? null) : (selectedRow.originalLength ?? null),
-                        });
-                      }}
-                    >
-                      Send to Organiser
-                    </button>
                   </div>
                 )}
               </div>
-
-              {selectedRow ? (
-                <div className="col fill" style={{ minHeight: 0 }}>
-                  {!(compareView && showDiff && expandDiff) && (
-                    <div className="col fill" style={{ minHeight: 0, flex: compareView && showDiff ? 1.3 : 1 }}>
-                      {compareView ? (
-                        <Split id="auth-analyzer-compare" dir="row" initial={0.5}>
-                          <MessageTabsPane
-                            row={selectedRow}
-                            sessions={sessions}
-                            activeSessionTab={pane1Session}
-                            activeSubTab={pane1Sub}
-                            onSelectSessionTab={setPane1Session}
-                            onSelectSubTab={(sub) => {
-                              setPane1Sub(sub);
-                              if (syncTabs) setPane2Sub(sub);
-                            }}
-                            onToast={app.toast}
-                            onSendToDecoder={app.sendToDecoder}
-                            onSendToComparer={app.sendToComparer}
-                          />
-                          <MessageTabsPane
-                            row={selectedRow}
-                            sessions={sessions}
-                            activeSessionTab={pane2Session}
-                            activeSubTab={pane2Sub}
-                            onSelectSessionTab={setPane2Session}
-                            onSelectSubTab={(sub) => {
-                              setPane2Sub(sub);
-                              if (syncTabs) setPane1Sub(sub);
-                            }}
-                            onToast={app.toast}
-                            onSendToDecoder={app.sendToDecoder}
-                            onSendToComparer={app.sendToComparer}
-                          />
-                        </Split>
-                      ) : (
-                        <MessageTabsPane
-                          row={selectedRow}
-                          sessions={sessions}
-                          activeSessionTab={pane1Session}
-                          activeSubTab={pane1Sub}
-                          onSelectSessionTab={setPane1Session}
-                          onSelectSubTab={setPane1Sub}
-                          onToast={app.toast}
-                          onSendToDecoder={app.sendToDecoder}
-                          onSendToComparer={app.sendToComparer}
-                        />
-                      )}
-                    </div>
-                  )}
-
-                  {compareView && showDiff && (
-                    <div className="aa-diff-panel">
-                      <div className="aa-diff-head">
-                        <strong>
-                          Diff: {pane1Label} ({pane1Sub === "request" ? "Request" : "Response"}) &rarr; {pane2Label} ({pane2Sub === "request" ? "Request" : "Response"})
-                        </strong>
-                        <span className="muted small">
-                          <span className="cmp-ins" style={{ padding: "0 4px" }}>+Inserts</span>{" "}
-                          <span className="cmp-del" style={{ padding: "0 4px" }}>-Deletes</span>
-                        </span>
-                      </div>
-                      <div className="aa-diff-body mono">
-                        {diffLines.map(([op, line], i) => (
-                          <div key={i} className={op === 1 ? "cmp-ins" : op === -1 ? "cmp-del" : undefined}>
-                            <span className="cmp-sign">{op === 1 ? "+" : op === -1 ? "-" : " "}</span>
-                            {line || " "}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="empty">
-                  Select any row above to inspect Original &amp; Session Requests/Responses or compare responses side-by-side.
-                </div>
-              )}
-            </div>
-          </Split>
-        </div>
-      ) : (
-        <div className={tableOpen || viewerOpen || !configOpen ? "col fill" : "col"} style={{ overflow: "hidden", flexShrink: 0 }}>
-          {tableOpen && (
-            <div className="col fill" style={{ overflow: "hidden" }}>
-              {renderRequestTable()}
-            </div>
-          )}
-
-          {!tableOpen && !viewerOpen && !configOpen && (
-            <div className="empty">
-              All panels collapsed — click ▸ in the top bar or bottom viewer bar to expand.
-            </div>
-          )}
-
-          <div className={viewerOpen ? "col fill aa-viewer-pane" : "aa-viewer-collapsed"} style={viewerOpen ? { height: "100%" } : undefined}>
-            <div className="aa-viewer-bar">
-              <button
-                type="button"
-                className={`btn small ${compareView ? "primary" : ""}`}
-                onClick={() => {
-                  const next = !compareView;
-                  setCompareView(next);
-                  if (!next) setExpandDiff(false);
-                }}
-              >
-                {compareView ? "Single View ▢" : "Compare View ⧉"}
-              </button>
-              <label className="check small">
-                <input
-                  type="checkbox"
-                  disabled={!compareView}
-                  checked={syncTabs}
-                  onChange={(e) => setSyncTabs(e.target.checked)}
-                />
-                Sync Tabs
-              </label>
-              <label className="check small">
-                <input
-                  type="checkbox"
-                  disabled={!compareView}
-                  checked={showDiff}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setShowDiff(checked);
-                    if (!checked) setExpandDiff(false);
-                  }}
-                />
-                Show Diff
-              </label>
-              <button
-                type="button"
-                className="btn small"
-                disabled={!compareView || !showDiff}
-                onClick={() => setExpandDiff((v) => !v)}
-              >
-                {expandDiff ? "Collapse Diff View ▽" : "Expand Diff View ▷"}
-              </button>
-              <button
-                type="button"
-                className={`btn small aa-collapse-btn ${!viewerOpen ? "on" : ""}`}
-                onClick={() => setViewerOpen((v) => !v)}
-                title={viewerOpen ? "Collapse bottom viewer to see more of table and settings" : "Expand bottom viewer"}
-                aria-expanded={viewerOpen}
-              >
-                {viewerOpen ? "▾" : "▸"}
-              </button>
-
-              {selectedRow && (
-                <div className="toolbar-end">
-                  <span className="muted small mono ellipsis" style={{ maxWidth: 320 }}>
-                    #{selectedRow.id} {selectedRow.method} {selectedRow.path}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn small primary"
-                    onClick={() => {
-                      const sessReq =
-                        pane1Session !== "original" ? selectedRow.responses[pane1Session]?.rawRequest : "";
-                      app.sendToRepeater({
-                        raw: sessReq || selectedRow.rawRequest,
-                        target: originOf(selectedRow.url),
-                        title: sessReq ? `Auth #${selectedRow.id} (${pane1Label})` : `Auth #${selectedRow.id}`,
-                      });
-                    }}
-                  >
-                    {pane1Session !== "original" && selectedRow.responses[pane1Session]?.rawRequest
-                      ? `Send ${pane1Label} to Replay`
-                      : "Send to Replay"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn small"
-                    onClick={() => {
-                      const sessRes = pane1Session !== "original" ? selectedRow.responses[pane1Session] : undefined;
-                      app.sendToOrganiser({
-                        rawRequest: sessRes?.rawRequest || selectedRow.rawRequest,
-                        rawResponse: sessRes ? (sessRes.rawResponse ?? "") : selectedRow.rawResponse,
-                        target: originOf(selectedRow.url),
-                        url: selectedRow.url,
-                        tool: sessRes ? `Auth Analyzer (${pane1Label})` : "Auth Analyzer",
-                        statusCode: sessRes ? (sessRes.statusCode ?? null) : (selectedRow.originalStatus ?? null),
-                        length: sessRes ? (sessRes.length ?? null) : (selectedRow.originalLength ?? null),
-                      });
-                    }}
-                  >
-                    Send to Organiser
-                  </button>
-                </div>
-              )}
-            </div>
+            )}
 
             {viewerOpen && (
               selectedRow ? (
@@ -2736,6 +3057,9 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                             onToast={app.toast}
                             onSendToDecoder={app.sendToDecoder}
                             onSendToComparer={app.sendToComparer}
+                            onOpenPoc={(kind, source) => setPoc({ kind, source })}
+                            viewerBarOpen={viewerBarOpen}
+                            onToggleViewerBar={toggleViewerBar}
                           />
                           <MessageTabsPane
                             row={selectedRow}
@@ -2750,6 +3074,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                             onToast={app.toast}
                             onSendToDecoder={app.sendToDecoder}
                             onSendToComparer={app.sendToComparer}
+                            onOpenPoc={(kind, source) => setPoc({ kind, source })}
                           />
                         </Split>
                       ) : (
@@ -2763,6 +3088,9 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
                           onToast={app.toast}
                           onSendToDecoder={app.sendToDecoder}
                           onSendToComparer={app.sendToComparer}
+                          onOpenPoc={(kind, source) => setPoc({ kind, source })}
+                          viewerBarOpen={viewerBarOpen}
+                          onToggleViewerBar={toggleViewerBar}
                         />
                       )}
                     </div>
@@ -2957,6 +3285,7 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
           onClose={() => settleTokenPrompt(tokenPromptQueue[0], null)}
         />
       )}
+      {poc && <PocDialog kind={poc.kind} source={poc.source} close={() => setPoc(null)} />}
     </div>
   );
 }
@@ -2971,6 +3300,9 @@ function MessageTabsPane({
   onToast,
   onSendToDecoder,
   onSendToComparer,
+  onOpenPoc,
+  viewerBarOpen,
+  onToggleViewerBar,
 }: {
   row: AuthRequestRow;
   sessions: AuthSession[];
@@ -2981,6 +3313,9 @@ function MessageTabsPane({
   onToast: (msg: string, kind?: "info" | "error") => void;
   onSendToDecoder: (text: string) => void;
   onSendToComparer: (text: string) => void;
+  onOpenPoc?: (kind: PocKind, source: PocSource) => void;
+  viewerBarOpen?: boolean;
+  onToggleViewerBar?: () => void;
 }) {
   const app = useApp();
   const validTab =
@@ -3003,6 +3338,17 @@ function MessageTabsPane({
   return (
     <div className="col fill" style={{ minHeight: 0 }}>
       <div className="subtabs">
+        {onToggleViewerBar && (
+          <button
+            type="button"
+            className={`aa-viewer-bar-toggle${viewerBarOpen ? " open" : ""}`}
+            onClick={onToggleViewerBar}
+            aria-expanded={Boolean(viewerBarOpen)}
+            title={viewerBarOpen ? "Collapse Compare & Diff toolbar" : "Expand Compare View, Sync Tabs & Diff toolbar"}
+          >
+            {viewerBarOpen ? "▾" : "▸"}
+          </button>
+        )}
         <button
           type="button"
           className={validTab === "original" ? "on" : ""}
@@ -3051,6 +3397,7 @@ function MessageTabsPane({
         <HttpView
           value={rawText}
           isResponse={activeSubTab === "response"}
+          allowRequestTools={activeSubTab === "request"}
           title={
             validTab === "original"
               ? `Original ${activeSubTab === "request" ? "Request" : "Response"}`
@@ -3060,7 +3407,7 @@ function MessageTabsPane({
           onToast={onToast}
           onSendToDecoder={onSendToDecoder}
           onSendToComparer={onSendToComparer}
-          contextMenu={({ isResponse }) =>
+          contextMenu={({ isResponse, selection }) =>
             buildMessageContextMenu({
               isResponse,
               onSendToReplay: reqRaw
@@ -3078,27 +3425,74 @@ function MessageTabsPane({
                       rawResponse: respRaw,
                       target: originOf(row.url),
                       url: row.url,
-                      tool: "Auth Analyzer",
+                      tool: sessObj ? `Auth Analyzer (${sessObj.name})` : "Auth Analyzer",
                       statusCode: validTab === "original" ? row.originalStatus : sessResult?.status ?? null,
+                      length: validTab === "original" ? row.originalLength : sessResult?.length ?? null,
                       historyId: row.historyId ?? undefined,
                       collectionId,
                     })
                 : undefined,
               organiserCollections: app.organiser.collections,
-              onSendToFuzzer: reqRaw
-                ? () => app.sendToFuzzer({ target: originOf(row.url), raw: reqRaw })
-                : undefined,
+              onSendToFuzzer:
+                !isResponse && reqRaw
+                  ? () => app.sendToFuzzer({ target: originOf(row.url), raw: reqRaw })
+                  : undefined,
               onSendToAccess:
                 row.historyId != null
                   ? () => app.sendToAccess([{ id: row.historyId!, method: row.method, url: row.url }])
                   : undefined,
+              onSendToCodec: rawText ? () => onSendToDecoder(selection || rawText) : undefined,
+              onSendRequestToDiff: reqRaw ? () => onSendToComparer(reqRaw) : undefined,
+              onSendResponseToDiff: respRaw ? () => onSendToComparer(respRaw) : undefined,
+              onPassiveScan: () => void runPassiveScan(onToast),
               onCreateFinding: () =>
                 app.newFinding({
                   method: row.method,
                   url: row.url,
                   history: row.historyId != null ? [row.historyId] : [],
                 }),
-              onCopyUrl: () => navigator.clipboard.writeText(row.url),
+              onCsrfPoc:
+                !isResponse && onOpenPoc && reqRaw
+                  ? () =>
+                      onOpenPoc(
+                        "csrf",
+                        validTab === "original" && row.historyId != null
+                          ? { historyId: row.historyId }
+                          : { raw: reqRaw, target: originOf(row.url) },
+                      )
+                  : undefined,
+              onClickjackingPoc:
+                !isResponse && onOpenPoc && reqRaw
+                  ? () =>
+                      onOpenPoc(
+                        "clickjacking",
+                        validTab === "original" && row.historyId != null
+                          ? { historyId: row.historyId }
+                          : { raw: reqRaw, target: originOf(row.url) },
+                      )
+                  : undefined,
+              onRequestInBrowser: () => void openUrlInBrowser(row.url, onToast),
+              onOpenResponseInBrowser: respRaw
+                ? () => void openResponseInBrowser(respRaw, row.url, onToast)
+                : undefined,
+              onAddHostToScope: () => void updateHostScope(row.url, "include", onToast),
+              onExcludeHostFromScope: () => void updateHostScope(row.url, "exclude", onToast),
+              onRevealInSiteMap: () => {
+                app.setTab("target");
+                setTimeout(() => dispatchFocusSiteMap({ url: row.url }), 0);
+              },
+              onCopyUrl: () => navigator.clipboard.writeText(row.url).then(() => onToast("URL copied")),
+              onCopyAsCurl:
+                !isResponse && reqRaw
+                  ? () => copyAsCurl(reqRaw, originOf(row.url), false, onToast)
+                  : undefined,
+              onSaveItem: rawText
+                ? () => {
+                    const content = buildSaveItemContent(reqRaw, respRaw);
+                    downloadTextFile(defaultItemFilename(row.url, isResponse ? "response" : "request"), content);
+                    onToast("Saved item to file");
+                  }
+                : undefined,
             })
           }
         />

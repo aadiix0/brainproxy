@@ -445,13 +445,15 @@ export function evaluateSettingsRow(
   row: SiteMapCandidateRow,
   settings: SiteMapFilterSettings,
   searchMatcher?: SearchMatcherResult,
+  isInScope?: (url: string) => boolean,
 ): boolean {
   // 1. Request type
   if (!settings.includeScannerFuzzer && (row.source === "scan" || row.source === "fuzz")) {
     return false;
   }
-  if (settings.onlyInScope && row.error && row.error.startsWith("out of scope")) {
-    return false;
+  if (settings.onlyInScope) {
+    if (row.error && row.error.startsWith("out of scope")) return false;
+    if (isInScope && !isInScope(row.url)) return false;
   }
   if (settings.onlyRequested && (row.status == null || row.status === 0)) {
     return false;
@@ -873,7 +875,7 @@ export function javaStr(value: string): string {
   return s as unknown as string;
 }
 
-export function createSiteMapNode(row: SiteMapCandidateRow) {
+export function createSiteMapNode(row: SiteMapCandidateRow, isInScope?: (url: string) => boolean) {
   const reqHeaders = parseHeadersPairs(row.req_headers);
   const respHeaders = parseHeadersPairs(row.resp_headers);
   const reqBody = row.req_body_text ?? "";
@@ -886,7 +888,7 @@ export function createSiteMapNode(row: SiteMapCandidateRow) {
   const tags = parseTagsArray(row.tags);
   const hlColor = highlightColorFromTags(tags);
   const hlUpper = hlColor === "none" ? HighlightColor.NONE : hlColor.toUpperCase();
-  const inScope = !(row.error && row.error.startsWith("out of scope"));
+  const inScope = !(row.error && row.error.startsWith("out of scope")) && (isInScope ? isInScope(row.url) : true);
   const hasResp = row.status != null && row.status > 0;
   const mimeStr = bucketToMimeType(classifyMimeBucket(row.resp_content_type, row.path));
   const ext = extractPathExtension(row.path);
@@ -1150,7 +1152,7 @@ export interface CompiledSiteMapScript {
   transpiled: string;
 }
 
-export function compileSiteMapScript(code: string): CompiledSiteMapScript {
+export function compileSiteMapScript(code: string, isInScope?: (url: string) => boolean): CompiledSiteMapScript {
   const trimmed = code.trim();
   if (!trimmed) {
     return { fn: () => true, error: null, transpiled: "return true;" };
@@ -1179,7 +1181,7 @@ export function compileSiteMapScript(code: string): CompiledSiteMapScript {
 
     const eq = (a: unknown, b: unknown) => String(a ?? "") === String(b ?? "");
     const fn = (row: SiteMapCandidateRow): boolean => {
-      const node = createSiteMapNode(row);
+      const node = createSiteMapNode(row, isInScope);
       return Boolean(runner(node, BAMBDA_UTILITIES, StatusCodeClass, MimeType, HighlightColor, BambdaPattern, eq));
     };
     return { fn, error: null, transpiled };
@@ -1203,9 +1205,10 @@ export interface SiteMapFilterEvalResult {
 export function evaluateSiteMapFilterRows(
   rows: readonly SiteMapCandidateRow[],
   filter: SiteMapFilter,
+  isInScope?: (url: string) => boolean,
 ): SiteMapFilterEvalResult {
   if (filter.mode === "script") {
-    const compiled = compileSiteMapScript(filter.script);
+    const compiled = compileSiteMapScript(filter.script, isInScope);
     if (compiled.error || !compiled.fn) {
       return {
         matched: [],
@@ -1260,7 +1263,7 @@ export function evaluateSiteMapFilterRows(
   const matched: SiteMapCandidateRow[] = [];
   const matchedIds = new Set<number>();
   for (const row of rows) {
-    if (evaluateSettingsRow(row, filter.settings, matcher)) {
+    if (evaluateSettingsRow(row, filter.settings, matcher, isInScope)) {
       matched.push(row);
       matchedIds.add(row.id);
     }

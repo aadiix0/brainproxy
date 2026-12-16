@@ -109,7 +109,7 @@ export function DashboardView({ active }: { active: boolean }) {
           {showWizard &&
             (apiWizard ? <ApiWizard {...hosted} onBack={() => setApiWizard(false)} onImport={app.openApiImport} /> : <ScanWizard {...hosted} onApi={() => setApiWizard(true)} />)}
           <AppUpdateCard />
-          <UpdatesCard />
+          <UpdatesCard active={active && sub === "dash"} />
           <section className="dash-card">
             <header>
               <span className="label">Issues</span>

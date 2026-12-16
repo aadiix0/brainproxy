@@ -24,10 +24,10 @@ const DAY = 24 * 3600;
 
 const date = (unix: number) => new Date(unix * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 
-export function UpdatesCard() {
+export function UpdatesCard({ active = true }: { active?: boolean }) {
   const app = useApp();
-  const [data, refreshData] = usePoll<DataStatus>(() => run(["scan", "data", "status"]), 60000);
-  const [checks, refreshChecks] = usePoll<ChecksStatus>(() => run(["checks", "status"]), 60000);
+  const [data, refreshData] = usePoll<DataStatus>(() => run(["scan", "data", "status"]), 60000, active);
+  const [checks, refreshChecks] = usePoll<ChecksStatus>(() => run(["checks", "status"]), 60000, active);
   const [busy, setBusy] = useState<"" | "data" | "nuclei" | "feed">("");
   const [nucleiJob, setNucleiJob] = useState<number | null>(null);
 

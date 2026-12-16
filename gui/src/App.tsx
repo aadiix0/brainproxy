@@ -153,24 +153,26 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
   const app = useApp();
   const [scope, setScope] = useState<string[] | null>(null);
   const [engName, setEngName] = useState("");
-  const [status, refreshStatus] = usePoll<ProxyStatus>(() => run(["proxy", "status"]), 2000);
+  const [status, refreshStatus] = usePoll<ProxyStatus>(() => run(["proxy", "status"]), 3000);
 
   // Live Feed data: open findings, timestamps, errored traffic rows, and failed jobs.
+  // Keep background polling light while the Feed drawer is closed; timestamps are only needed when open.
   const [feedFindings] = usePoll<{ items?: FindingItem[] }>(
     () => run<{ items?: FindingItem[] }>(["findings", "list", "--all", "--limit", "250"]),
-    app.feedOpen ? 3000 : 5000,
+    app.feedOpen ? 4000 : 15000,
   );
   const [feedTimesRaw] = usePoll<{ rows?: { id: number; time: string }[] }>(
     () => run(["query", "SELECT id, time FROM findings ORDER BY id DESC LIMIT 250", "--shape", "objects"]),
-    app.feedOpen ? 3000 : 8000,
+    4000,
+    app.feedOpen,
   );
   const [failedJobs] = usePoll<{ jobs?: { id: number; kind: string; state: string; error?: string | null; finished?: string | null; started?: string | null }[] }>(
     () => run(["job", "list", "--limit", "25"]),
-    6000,
+    app.feedOpen ? 5000 : 15000,
   );
   const [trafficErrors] = usePoll<{ rows?: { id: number; time: string; method: string; url: string; error: string }[] }>(
     () => run(["query", "SELECT id, time, method, url, error FROM history WHERE error IS NOT NULL ORDER BY id DESC LIMIT 40", "--shape", "objects"]),
-    6000,
+    app.feedOpen ? 5000 : 15000,
   );
 
   const findingsList = feedFindings?.items ?? [];
@@ -671,7 +673,7 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
           <Boundary><TargetView active={app.tab === "target"} /></Boundary>
         </div>
         <div hidden={app.tab !== "proxy"} className="view-slot">
-          <Boundary><ProxyView browsers={browsers} onOpenBrowser={openBrowser} /></Boundary>
+          <Boundary><ProxyView active={app.tab === "proxy"} browsers={browsers} onOpenBrowser={openBrowser} /></Boundary>
         </div>
         <div hidden={app.tab !== "repeater"} className="view-slot">
           <Boundary><RepeaterView /></Boundary>
@@ -707,7 +709,7 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
           <Boundary><SequencerView /></Boundary>
         </div>
         <div hidden={app.tab !== "settings"} className="view-slot">
-          <Boundary><SettingsView /></Boundary>
+          <Boundary><SettingsView active={app.tab === "settings"} /></Boundary>
         </div>
       </main>
       </div>

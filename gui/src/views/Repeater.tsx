@@ -894,150 +894,154 @@ export function RepeaterView() {
               const isActiveFolder = folder.id === activeFolderObj.id;
               const isFolderDrop = dropHint?.kind === "folder" && dropHint.folderId === folder.id;
 
+              const hasCustomFoldersAfterInbox = isInbox && folders.some((f) => f.id !== INBOX_FOLDER_ID);
+
               return (
-                <div
-                  key={folder.id}
-                  data-replay-drop="folder"
-                  data-folder-id={folder.id}
-                  className="replay-tree-folder-block"
-                  role="treeitem"
-                  aria-expanded={expanded}
-                >
+                <div key={folder.id} className="replay-tree-folder-entry">
                   <div
                     data-replay-drop="folder"
                     data-folder-id={folder.id}
-                    className={`org-col-item replay-tree-folder${isActiveFolder ? " active" : ""}${isFolderDrop ? " drag-over" : ""}`}
-                    onClick={() => {
-                      if (Date.now() < suppressClickUntilRef.current) return;
-                      selectFolder(folder.id);
-                    }}
-                    onContextMenu={(e) => openContextForFolder(e, folder)}
-                    title={`${folder.name} (${tree.totalCount} tab${tree.totalCount === 1 ? "" : "s"}) — drop a tab or group here to move`}
+                    className="replay-tree-folder-block"
+                    role="treeitem"
+                    aria-expanded={expanded}
                   >
-                    <button
-                      type="button"
-                      className="replay-tree-chevron"
-                      aria-label={expanded ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setCollapsedFolders((cur) => ({ ...cur, [folder.id]: !cur[folder.id] }));
+                    <div
+                      data-replay-drop="folder"
+                      data-folder-id={folder.id}
+                      className={`org-col-item replay-tree-folder${isActiveFolder ? " active" : ""}${isFolderDrop ? " drag-over" : ""}`}
+                      onClick={() => {
+                        if (Date.now() < suppressClickUntilRef.current) return;
+                        selectFolder(folder.id);
                       }}
+                      onContextMenu={(e) => openContextForFolder(e, folder)}
+                      title={`${folder.name} (${tree.totalCount} tab${tree.totalCount === 1 ? "" : "s"}) — drop a tab or group here to move`}
                     >
-                      {expanded ? "▾" : "▸"}
-                    </button>
-                    <span className="org-col-icon" aria-hidden="true">
-                      {isInbox ? (
-                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
-                          <path d="M2 9.5L4 3.5h8l2 6v3.5H2V9.5z" />
-                          <path d="M2 9.5h3.5l1 1.8h3l1-1.8H14" />
-                        </svg>
-                      ) : (
-                        <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
-                          <path d="M1.5 3A1.5 1.5 0 0 0 0 4.5v7A1.5 1.5 0 0 0 1.5 13h13a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5H8.207l-1.5-1.5H1.5z" />
-                        </svg>
-                      )}
-                    </span>
-                    <span className="org-col-name">{folder.name}</span>
-                    <span className="org-col-count">{tree.totalCount}</span>
-                  </div>
+                      <button
+                        type="button"
+                        className="replay-tree-chevron"
+                        aria-label={expanded ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCollapsedFolders((cur) => ({ ...cur, [folder.id]: !cur[folder.id] }));
+                        }}
+                      >
+                        {expanded ? "▾" : "▸"}
+                      </button>
+                      <span className="org-col-icon" aria-hidden="true">
+                        {isInbox ? (
+                          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                            <path d="M2 9.5L4 3.5h8l2 6v3.5H2V9.5z" />
+                            <path d="M2 9.5h3.5l1 1.8h3l1-1.8H14" />
+                          </svg>
+                        ) : (
+                          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+                            <path d="M1.5 3A1.5 1.5 0 0 0 0 4.5v7A1.5 1.5 0 0 0 1.5 13h13a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5H8.207l-1.5-1.5H1.5z" />
+                          </svg>
+                        )}
+                      </span>
+                      <span className="org-col-name">{folder.name}</span>
+                      <span className="org-col-count">{tree.totalCount}</span>
+                    </div>
 
-                  {expanded && (
-                    <div className="replay-tree-children" role="group">
-                      {visibleGroups.map((grp) => {
-                        const grpKey = `${folder.id}::${grp.name}`;
-                        const grpOpen = treeQuery ? true : !collapsedTreeGroups[grpKey];
-                        const isGrpDrop = dropHint?.kind === "group" && dropHint.folderId === folder.id && dropHint.name === grp.name;
-                        return (
-                          <div key={grpKey} className="replay-tree-group-block">
+                    {expanded && (
+                      <div className="replay-tree-children" role="group">
+                        {visibleGroups.map((grp) => {
+                          const grpKey = `${folder.id}::${grp.name}`;
+                          const grpOpen = treeQuery ? true : !collapsedTreeGroups[grpKey];
+                          const isGrpDrop = dropHint?.kind === "group" && dropHint.folderId === folder.id && dropHint.name === grp.name;
+                          return (
+                            <div key={grpKey} className="replay-tree-group-block">
+                              <div
+                                data-replay-drop="group"
+                                data-group-name={grp.name}
+                                data-folder-id={folder.id}
+                                data-drop-axis="y"
+                                className={`replay-tree-group${isGrpDrop ? " drag-over" : ""}${dragPayload?.kind === "group" && dragPayload.name === grp.name && dragPayload.folderId === folder.id ? " dragging-source" : ""}`}
+                                onPointerDown={(e) => beginPointerDrag(e, { kind: "group", name: grp.name, folderId: folder.id }, `${grp.name} (${grp.tabs.length})`)}
+                                onClick={() => {
+                                  if (Date.now() < suppressClickUntilRef.current) return;
+                                  app.setReplayActiveFolder(folder.id);
+                                  setCollapsedTreeGroups((cur) => ({ ...cur, [grpKey]: !cur[grpKey] }));
+                                }}
+                                onContextMenu={(e) => openContextForGroup(e, grp.name, grp.tabs.map((x) => x.key), folder.id)}
+                                title={`Group "${grp.name}" (${grp.tabs.length}) — drag to reorder or move across folders`}
+                              >
+                                <span className="replay-tree-chevron">{grpOpen ? "▾" : "▸"}</span>
+                                <span className="replay-tree-group-dot" style={{ background: grp.colorCss }} />
+                                <span className="replay-tree-group-name">{grp.name}</span>
+                                <span className="org-col-count">{grp.tabs.length}</span>
+                              </div>
+
+                              {grpOpen && (
+                                <div className="replay-tree-group-tabs">
+                                  {grp.tabs.map((t) => {
+                                    const dot = tabColorCss(t.color);
+                                    const isTabDrop = dropHint?.kind === "tab" && dropHint.key === t.key;
+                                    const isDraggingThis = dragPayload?.kind === "tab" && dragPayload.key === t.key;
+                                    return (
+                                      <div
+                                        key={t.key}
+                                        data-replay-drop="tab"
+                                        data-tab-key={t.key}
+                                        data-drop-axis="y"
+                                        className={`replay-tree-tab${active?.key === t.key ? " active" : ""}${isDraggingThis ? " dragging-source" : ""}${isTabDrop ? (dropHint.side === "after" ? " drag-after-y" : " drag-before-y") : ""}`}
+                                        onPointerDown={(e) => beginPointerDrag(e, { kind: "tab", key: t.key }, t.title)}
+                                        onClick={() => {
+                                          if (Date.now() < suppressClickUntilRef.current) return;
+                                          commitActiveRef.current?.();
+                                          app.setReplayActiveFolder(folder.id);
+                                          app.setRepeaterActive(t.key);
+                                        }}
+                                        onContextMenu={(e) => openContextForTab(e, t)}
+                                        title={t.target ? `${t.title} — ${t.target}` : t.title}
+                                      >
+                                        {dot && <span className="tab-color-dot" style={{ background: dot }} />}
+                                        <span className="replay-tree-tab-title">{t.title}</span>
+                                        {t.ws && <span className="replay-tree-ws">WS</span>}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+
+                        {visibleUngrouped.map((t) => {
+                          const dot = tabColorCss(t.color);
+                          const isTabDrop = dropHint?.kind === "tab" && dropHint.key === t.key;
+                          const isDraggingThis = dragPayload?.kind === "tab" && dragPayload.key === t.key;
+                          return (
                             <div
-                              data-replay-drop="group"
-                              data-group-name={grp.name}
-                              data-folder-id={folder.id}
+                              key={t.key}
+                              data-replay-drop="tab"
+                              data-tab-key={t.key}
                               data-drop-axis="y"
-                              className={`replay-tree-group${isGrpDrop ? " drag-over" : ""}${dragPayload?.kind === "group" && dragPayload.name === grp.name && dragPayload.folderId === folder.id ? " dragging-source" : ""}`}
-                              onPointerDown={(e) => beginPointerDrag(e, { kind: "group", name: grp.name, folderId: folder.id }, `${grp.name} (${grp.tabs.length})`)}
+                              className={`replay-tree-tab standalone${active?.key === t.key ? " active" : ""}${isDraggingThis ? " dragging-source" : ""}${isTabDrop ? (dropHint.side === "after" ? " drag-after-y" : " drag-before-y") : ""}`}
+                              onPointerDown={(e) => beginPointerDrag(e, { kind: "tab", key: t.key }, t.title)}
                               onClick={() => {
                                 if (Date.now() < suppressClickUntilRef.current) return;
+                                commitActiveRef.current?.();
                                 app.setReplayActiveFolder(folder.id);
-                                setCollapsedTreeGroups((cur) => ({ ...cur, [grpKey]: !cur[grpKey] }));
+                                app.setRepeaterActive(t.key);
                               }}
-                              onContextMenu={(e) => openContextForGroup(e, grp.name, grp.tabs.map((x) => x.key), folder.id)}
-                              title={`Group "${grp.name}" (${grp.tabs.length}) — drag to reorder or move across folders`}
+                              onContextMenu={(e) => openContextForTab(e, t)}
+                              title={t.target ? `${t.title} — ${t.target}` : t.title}
                             >
-                              <span className="replay-tree-chevron">{grpOpen ? "▾" : "▸"}</span>
-                              <span className="replay-tree-group-dot" style={{ background: grp.colorCss }} />
-                              <span className="replay-tree-group-name">{grp.name}</span>
-                              <span className="org-col-count">{grp.tabs.length}</span>
+                              {dot && <span className="tab-color-dot" style={{ background: dot }} />}
+                              <span className="replay-tree-tab-title">{t.title}</span>
+                              {t.ws && <span className="replay-tree-ws">WS</span>}
                             </div>
+                          );
+                        })}
 
-                            {grpOpen && (
-                              <div className="replay-tree-group-tabs">
-                                {grp.tabs.map((t) => {
-                                  const dot = tabColorCss(t.color);
-                                  const isTabDrop = dropHint?.kind === "tab" && dropHint.key === t.key;
-                                  const isDraggingThis = dragPayload?.kind === "tab" && dragPayload.key === t.key;
-                                  return (
-                                    <div
-                                      key={t.key}
-                                      data-replay-drop="tab"
-                                      data-tab-key={t.key}
-                                      data-drop-axis="y"
-                                      className={`replay-tree-tab${active?.key === t.key ? " active" : ""}${isDraggingThis ? " dragging-source" : ""}${isTabDrop ? (dropHint.side === "after" ? " drag-after-y" : " drag-before-y") : ""}`}
-                                      onPointerDown={(e) => beginPointerDrag(e, { kind: "tab", key: t.key }, t.title)}
-                                      onClick={() => {
-                                        if (Date.now() < suppressClickUntilRef.current) return;
-                                        commitActiveRef.current?.();
-                                        app.setReplayActiveFolder(folder.id);
-                                        app.setRepeaterActive(t.key);
-                                      }}
-                                      onContextMenu={(e) => openContextForTab(e, t)}
-                                      title={t.target ? `${t.title} — ${t.target}` : t.title}
-                                    >
-                                      {dot && <span className="tab-color-dot" style={{ background: dot }} />}
-                                      <span className="replay-tree-tab-title">{t.title}</span>
-                                      {t.ws && <span className="replay-tree-ws">WS</span>}
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-
-                      {visibleUngrouped.map((t) => {
-                        const dot = tabColorCss(t.color);
-                        const isTabDrop = dropHint?.kind === "tab" && dropHint.key === t.key;
-                        const isDraggingThis = dragPayload?.kind === "tab" && dragPayload.key === t.key;
-                        return (
-                          <div
-                            key={t.key}
-                            data-replay-drop="tab"
-                            data-tab-key={t.key}
-                            data-drop-axis="y"
-                            className={`replay-tree-tab standalone${active?.key === t.key ? " active" : ""}${isDraggingThis ? " dragging-source" : ""}${isTabDrop ? (dropHint.side === "after" ? " drag-after-y" : " drag-before-y") : ""}`}
-                            onPointerDown={(e) => beginPointerDrag(e, { kind: "tab", key: t.key }, t.title)}
-                            onClick={() => {
-                              if (Date.now() < suppressClickUntilRef.current) return;
-                              commitActiveRef.current?.();
-                              app.setReplayActiveFolder(folder.id);
-                              app.setRepeaterActive(t.key);
-                            }}
-                            onContextMenu={(e) => openContextForTab(e, t)}
-                            title={t.target ? `${t.title} — ${t.target}` : t.title}
-                          >
-                            {dot && <span className="tab-color-dot" style={{ background: dot }} />}
-                            <span className="replay-tree-tab-title">{t.title}</span>
-                            {t.ws && <span className="replay-tree-ws">WS</span>}
-                          </div>
-                        );
-                      })}
-
-                      {visibleGroups.length === 0 && visibleUngrouped.length === 0 && (
-                        <div className="replay-tree-empty muted small">Empty</div>
-                      )}
-                    </div>
-                  )}
+                        {visibleGroups.length === 0 && visibleUngrouped.length === 0 && (
+                          <div className="replay-tree-empty muted small">Empty</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  {hasCustomFoldersAfterInbox && <div className="sidebar-inbox-sep" role="separator" />}
                 </div>
               );
             })}

@@ -138,8 +138,53 @@ export interface OrganiserItemInput {
   createdAt?: string;
 }
 
+export type OrganiserMimeType =
+  | "html"
+  | "script"
+  | "xml"
+  | "css"
+  | "otherText"
+  | "images"
+  | "flash"
+  | "otherBinary";
+
+export type OrganiserStatusClass = "2xx" | "3xx" | "4xx" | "5xx";
+
+export const ORGANISER_MIME_TYPES: readonly { id: OrganiserMimeType; label: string }[] = [
+  { id: "html", label: "HTML" },
+  { id: "script", label: "Script" },
+  { id: "xml", label: "XML" },
+  { id: "css", label: "CSS" },
+  { id: "otherText", label: "Other text" },
+  { id: "images", label: "Images" },
+  { id: "flash", label: "Flash" },
+  { id: "otherBinary", label: "Other binary" },
+];
+
+export const ORGANISER_STATUS_CLASSES: readonly { id: OrganiserStatusClass; label: string }[] = [
+  { id: "2xx", label: "2xx [success]" },
+  { id: "3xx", label: "3xx [redirection]" },
+  { id: "4xx", label: "4xx [request error]" },
+  { id: "5xx", label: "5xx [server error]" },
+];
+
+export const ORGANISER_TOOLS: readonly { id: string; label: string }[] = [
+  { id: "Target", label: "Target" },
+  { id: "Proxy", label: "Proxy" },
+  { id: "Scanner", label: "Scanner" },
+  { id: "Fuzzer", label: "Fuzzer" },
+  { id: "Replay", label: "Replay" },
+  { id: "Auth Analyzer", label: "Auth Analyzer" },
+  { id: "Organiser", label: "Organiser" },
+  { id: "Intercept", label: "Intercept" },
+  { id: "Findings", label: "Findings" },
+  { id: "JS Recon", label: "JS Recon" },
+  { id: "Extensions", label: "Extensions" },
+];
+
 export interface OrganiserFilterState {
   statuses: OrganiserStatus[];
+  hideAllStatuses?: boolean;
   colors: OrganiserColor[];
   method: string;
   statusCode: string;
@@ -147,12 +192,32 @@ export interface OrganiserFilterState {
   onlyWithNotes: boolean;
   onlyWithResponse: boolean;
   onlyInScope: boolean;
+  onlyParameterized?: boolean;
+  onlyHighlighted?: boolean;
+  /** Undefined = all MIME types enabled; empty array = none enabled. */
+  mimeTypes?: OrganiserMimeType[];
+  /** Undefined = all 2xx-5xx enabled; empty array = none enabled. */
+  statusClasses?: OrganiserStatusClass[];
+  /** Undefined = all tools enabled; empty array = none enabled. */
+  tools?: string[];
+  searchTerm?: string;
+  searchRegex?: boolean;
+  searchCaseSensitive?: boolean;
+  searchNegative?: boolean;
+  showExtensionsEnabled?: boolean;
+  showExtensions?: string;
+  hideExtensionsEnabled?: boolean;
+  hideExtensions?: string;
 }
 
 export const INBOX_COLLECTION_ID = "inbox";
 
+export const DEFAULT_SHOW_EXTENSIONS = "asp,aspx,jsp,php";
+export const DEFAULT_HIDE_EXTENSIONS = "js,gif,jpg,png,css";
+
 export const DEFAULT_ORGANISER_FILTERS: OrganiserFilterState = {
   statuses: [],
+  hideAllStatuses: false,
   colors: [],
   method: "",
   statusCode: "",
@@ -160,7 +225,69 @@ export const DEFAULT_ORGANISER_FILTERS: OrganiserFilterState = {
   onlyWithNotes: false,
   onlyWithResponse: false,
   onlyInScope: false,
+  onlyParameterized: false,
+  onlyHighlighted: false,
+  mimeTypes: undefined,
+  statusClasses: undefined,
+  tools: undefined,
+  searchTerm: "",
+  searchRegex: false,
+  searchCaseSensitive: false,
+  searchNegative: false,
+  showExtensionsEnabled: false,
+  showExtensions: DEFAULT_SHOW_EXTENSIONS,
+  hideExtensionsEnabled: false,
+  hideExtensions: DEFAULT_HIDE_EXTENSIONS,
 };
+
+export function hideAllOrganiserFilters(): OrganiserFilterState {
+  return {
+    ...DEFAULT_ORGANISER_FILTERS,
+    statuses: [],
+    hideAllStatuses: true,
+    mimeTypes: [],
+    statusClasses: [],
+    tools: [],
+  };
+}
+
+export function normalizeOrganiserFilters(raw: unknown): OrganiserFilterState {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_ORGANISER_FILTERS };
+  const p = raw as Record<string, unknown>;
+  const validMimes = new Set<string>(ORGANISER_MIME_TYPES.map((m) => m.id));
+  const validClasses = new Set<string>(ORGANISER_STATUS_CLASSES.map((c) => c.id));
+  return {
+    ...DEFAULT_ORGANISER_FILTERS,
+    statuses: Array.isArray(p.statuses) ? p.statuses.filter(isStatus) : [],
+    hideAllStatuses: p.hideAllStatuses === true,
+    colors: Array.isArray(p.colors) ? p.colors.filter(isColor) : [],
+    method: typeof p.method === "string" ? p.method : "",
+    statusCode: typeof p.statusCode === "string" ? p.statusCode : "",
+    tool: typeof p.tool === "string" ? p.tool : "",
+    onlyWithNotes: p.onlyWithNotes === true,
+    onlyWithResponse: p.onlyWithResponse === true,
+    onlyInScope: p.onlyInScope === true,
+    onlyParameterized: p.onlyParameterized === true,
+    onlyHighlighted: p.onlyHighlighted === true,
+    mimeTypes: Array.isArray(p.mimeTypes)
+      ? (p.mimeTypes.filter((x): x is OrganiserMimeType => typeof x === "string" && validMimes.has(x)))
+      : undefined,
+    statusClasses: Array.isArray(p.statusClasses)
+      ? (p.statusClasses.filter((x): x is OrganiserStatusClass => typeof x === "string" && validClasses.has(x)))
+      : undefined,
+    tools: Array.isArray(p.tools)
+      ? p.tools.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : undefined,
+    searchTerm: typeof p.searchTerm === "string" ? p.searchTerm : "",
+    searchRegex: p.searchRegex === true,
+    searchCaseSensitive: p.searchCaseSensitive === true,
+    searchNegative: p.searchNegative === true,
+    showExtensionsEnabled: p.showExtensionsEnabled === true,
+    showExtensions: typeof p.showExtensions === "string" ? p.showExtensions : DEFAULT_SHOW_EXTENSIONS,
+    hideExtensionsEnabled: p.hideExtensionsEnabled === true,
+    hideExtensions: typeof p.hideExtensions === "string" ? p.hideExtensions : DEFAULT_HIDE_EXTENSIONS,
+  };
+}
 
 export function defaultVisibleColumns(): Record<OrganiserColumnKey, boolean> {
   const out = {} as Record<OrganiserColumnKey, boolean>;
@@ -652,54 +779,195 @@ function matchStatusCodeFilter(statusCode: number | null, expr: string): boolean
   });
 }
 
+function inferOrganiserMime(item: OrganiserItem): OrganiserMimeType {
+  const head = splitRaw(item.rawResponse).head;
+  const ctMatch = /^content-type:\s*([^;\r\n]+)/im.exec(head);
+  const ct = (ctMatch?.[1] ?? "").trim().toLowerCase();
+  const ext = extractPathExtension(item.path);
+
+  if (ct) {
+    if (ct.includes("html")) return "html";
+    if (ct.includes("javascript") || ct.includes("ecmascript") || ct === "application/x-javascript") return "script";
+    if (ct.startsWith("image/")) return "images";
+    if (ct.includes("xml")) return "xml";
+    if (ct.includes("css")) return "css";
+    if (ct.includes("shockwave-flash")) return "flash";
+    if (ct.startsWith("text/") || ct.includes("json") || ct.includes("x-www-form-urlencoded") || ct.includes("graphql")) {
+      return "otherText";
+    }
+    return "otherBinary";
+  }
+
+  if (ext === "html" || ext === "htm" || ext === "xhtml") return "html";
+  if (ext === "js" || ext === "mjs" || ext === "cjs" || ext === "jsx" || ext === "ts" || ext === "tsx") return "script";
+  if (ext === "xml" || ext === "rss" || ext === "atom" || ext === "xsd") return "xml";
+  if (ext === "css") return "css";
+  if (["png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "avif", "svg"].includes(ext)) return "images";
+  if (ext === "swf" || ext === "flv") return "flash";
+  if (item.binary) return "otherBinary";
+  return "otherText";
+}
+
+function extractPathExtension(path: string): string {
+  const clean = (path || "").split("?")[0].split("#")[0];
+  const lastSeg = clean.slice(clean.lastIndexOf("/") + 1);
+  const dot = lastSeg.lastIndexOf(".");
+  if (dot <= 0 || dot === lastSeg.length - 1) return "";
+  return lastSeg.slice(dot + 1).toLowerCase();
+}
+
+function parseExtList(raw?: string): Set<string> {
+  const out = new Set<string>();
+  for (const part of (raw ?? "").split(/[\s,;]+/)) {
+    const clean = part.trim().replace(/^\.+/, "").toLowerCase();
+    if (clean) out.add(clean);
+  }
+  return out;
+}
+
+function canonicalOrganiserTool(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "repeater" || lower === "replay") return "Replay";
+  if (lower === "intruder" || lower === "fuzzer") return "Fuzzer";
+  if (lower === "proxy" || lower === "traffic" || lower === "http history") return "Proxy";
+  if (lower === "target" || lower === "site map" || lower === "sitemap") return "Target";
+  if (lower === "scanner" || lower === "scan" || lower === "passive" || lower === "active") return "Scanner";
+  if (lower === "auth analyzer" || lower === "auth") return "Auth Analyzer";
+  if (lower === "organiser" || lower === "organizer") return "Organiser";
+  if (lower === "intercept") return "Intercept";
+  if (lower === "findings" || lower === "finding" || lower === "feed") return "Findings";
+  if (lower === "js recon" || lower === "js") return "JS Recon";
+  const exact = ORGANISER_TOOLS.find((t) => t.id.toLowerCase() === lower);
+  return exact ? exact.id : "Extensions";
+}
+
+function matchesSearchText(
+  item: OrganiserItem,
+  term: string,
+  opts: { regex?: boolean; caseSensitive?: boolean; negative?: boolean },
+): boolean {
+  const clean = term.trim();
+  if (!clean) return true;
+  const reqHead = splitRaw(item.rawRequest).head;
+  const respHead = splitRaw(item.rawResponse).head;
+  const parts = [
+    String(item.id),
+    statusLabel(item.status),
+    item.tool,
+    item.method,
+    item.host,
+    item.path,
+    item.query,
+    item.statusCode != null ? String(item.statusCode) : "",
+    item.notes,
+    reqHead,
+    item.rawRequest,
+    respHead,
+    item.rawResponse,
+  ];
+
+  let matched = false;
+  if (opts.regex) {
+    try {
+      const re = new RegExp(clean, opts.caseSensitive ? "" : "i");
+      matched = parts.some((p) => p && re.test(p));
+    } catch {
+      matched = false;
+    }
+  } else if (opts.caseSensitive) {
+    matched = parts.some((p) => p && p.includes(clean));
+  } else {
+    const needle = clean.toLowerCase();
+    matched = parts.some((p) => p && p.toLowerCase().includes(needle));
+  }
+  return opts.negative ? !matched : matched;
+}
+
 export function filterOrganiserItems(
   items: OrganiserItem[],
   collectionId: string,
   filters: OrganiserFilterState,
   search: string,
+  isInScope?: (url: string) => boolean,
 ): OrganiserItem[] {
+  if (filters.hideAllStatuses) return [];
+  if (filters.mimeTypes && filters.mimeTypes.length === 0) return [];
+  if (filters.statusClasses && filters.statusClasses.length === 0) return [];
+  if (filters.tools && filters.tools.length === 0) return [];
+
   const statusSet = filters.statuses.length > 0 ? new Set(filters.statuses) : null;
   const colorSet = filters.colors.length > 0 ? new Set(filters.colors) : null;
+  const mimeSet =
+    filters.mimeTypes && filters.mimeTypes.length < ORGANISER_MIME_TYPES.length
+      ? new Set(filters.mimeTypes)
+      : null;
+  const statusClassSet =
+    filters.statusClasses && filters.statusClasses.length < ORGANISER_STATUS_CLASSES.length
+      ? new Set(filters.statusClasses)
+      : null;
+  const toolSet =
+    filters.tools && filters.tools.length < ORGANISER_TOOLS.length
+      ? new Set(filters.tools.map((t) => canonicalOrganiserTool(t)))
+      : null;
+
   const methods = filters.method
     .split(/[,\s]+/)
     .map((m) => m.trim().toUpperCase())
     .filter(Boolean);
   const methodSet = methods.length > 0 ? new Set(methods) : null;
   const toolNeedle = filters.tool.trim().toLowerCase();
-  const q = search.trim().toLowerCase();
+
+  const showExtSet = filters.showExtensionsEnabled ? parseExtList(filters.showExtensions) : null;
+  const hideExtSet = filters.hideExtensionsEnabled ? parseExtList(filters.hideExtensions) : null;
+  const modalSearch = (filters.searchTerm ?? "").trim();
+  const quickSearch = search.trim();
 
   return items.filter((item) => {
     if (item.collectionId !== collectionId) return false;
     if (statusSet && !statusSet.has(item.status)) return false;
     if (colorSet && !colorSet.has(item.color)) return false;
+    if (filters.onlyHighlighted && item.color === "none") return false;
     if (methodSet && !methodSet.has(item.method.toUpperCase())) return false;
     if (filters.statusCode.trim() && !matchStatusCodeFilter(item.statusCode, filters.statusCode)) return false;
+    if (statusClassSet) {
+      if (item.statusCode == null) return false;
+      const cls = `${Math.floor(item.statusCode / 100)}xx` as OrganiserStatusClass;
+      if (!statusClassSet.has(cls)) return false;
+    }
     if (toolNeedle && !item.tool.toLowerCase().includes(toolNeedle)) return false;
+    if (toolSet && !toolSet.has(canonicalOrganiserTool(item.tool))) return false;
+    if (mimeSet && !mimeSet.has(inferOrganiserMime(item))) return false;
     if (filters.onlyWithNotes && !item.notes.trim()) return false;
     if (filters.onlyWithResponse && !item.rawResponse.trim()) return false;
-    if (filters.onlyInScope && item.inScope === false) return false;
+    if (filters.onlyParameterized && item.paramCount <= 0) return false;
+    if (filters.onlyInScope) {
+      const targetUrl = item.url || item.target;
+      const inScope = isInScope ? isInScope(targetUrl) : item.inScope !== false;
+      if (!inScope) return false;
+    }
 
-    if (q) {
-      const reqHead = splitRaw(item.rawRequest).head.toLowerCase();
-      const respHead = splitRaw(item.rawResponse).head.toLowerCase();
-      const hay = [
-        String(item.id),
-        statusLabel(item.status),
-        item.tool,
-        item.method,
-        item.host,
-        item.path,
-        item.query,
-        item.statusCode != null ? String(item.statusCode) : "",
-        item.notes,
-        reqHead,
-        item.rawRequest,
-        respHead,
-        item.rawResponse,
-      ];
-      if (!hay.some((part) => part && part.toLowerCase().includes(q))) {
-        return false;
-      }
+    if (showExtSet && showExtSet.size > 0) {
+      const ext = extractPathExtension(item.path);
+      if (!ext || !showExtSet.has(ext)) return false;
+    }
+    if (hideExtSet && hideExtSet.size > 0) {
+      const ext = extractPathExtension(item.path);
+      if (ext && hideExtSet.has(ext)) return false;
+    }
+
+    if (
+      modalSearch &&
+      !matchesSearchText(item, modalSearch, {
+        regex: filters.searchRegex,
+        caseSensitive: filters.searchCaseSensitive,
+        negative: filters.searchNegative,
+      })
+    ) {
+      return false;
+    }
+
+    if (quickSearch && !matchesSearchText(item, quickSearch, {})) {
+      return false;
     }
     return true;
   });
@@ -707,6 +975,7 @@ export function filterOrganiserItems(
 
 export function isFilterActive(filters: OrganiserFilterState): boolean {
   return (
+    filters.hideAllStatuses === true ||
     filters.statuses.length > 0 ||
     filters.colors.length > 0 ||
     filters.method.trim().length > 0 ||
@@ -714,11 +983,27 @@ export function isFilterActive(filters: OrganiserFilterState): boolean {
     filters.tool.trim().length > 0 ||
     filters.onlyWithNotes ||
     filters.onlyWithResponse ||
-    filters.onlyInScope
+    filters.onlyInScope ||
+    filters.onlyParameterized === true ||
+    filters.onlyHighlighted === true ||
+    (filters.mimeTypes !== undefined && filters.mimeTypes.length < ORGANISER_MIME_TYPES.length) ||
+    (filters.statusClasses !== undefined && filters.statusClasses.length < ORGANISER_STATUS_CLASSES.length) ||
+    (filters.tools !== undefined && filters.tools.length < ORGANISER_TOOLS.length) ||
+    Boolean(filters.searchTerm?.trim()) ||
+    (filters.showExtensionsEnabled === true && Boolean(filters.showExtensions?.trim())) ||
+    (filters.hideExtensionsEnabled === true && Boolean(filters.hideExtensions?.trim()))
   );
 }
 
 export function summarizeFilterSettings(filters: OrganiserFilterState): string {
+  if (
+    filters.hideAllStatuses ||
+    (filters.mimeTypes && filters.mimeTypes.length === 0) ||
+    (filters.statusClasses && filters.statusClasses.length === 0) ||
+    (filters.tools && filters.tools.length === 0)
+  ) {
+    return "Hiding all items";
+  }
   const parts: string[] = [];
   if (filters.statuses.length > 0) {
     parts.push(`Status: ${filters.statuses.map(statusLabel).join(", ")}`);
@@ -732,11 +1017,31 @@ export function summarizeFilterSettings(filters: OrganiserFilterState): string {
   if (filters.statusCode.trim()) {
     parts.push(`Code: ${filters.statusCode.trim()}`);
   }
-  if (filters.tool.trim()) {
+  if (filters.statusClasses && filters.statusClasses.length < ORGANISER_STATUS_CLASSES.length) {
+    parts.push(`Classes: ${filters.statusClasses.join(", ")}`);
+  }
+  if (filters.mimeTypes && filters.mimeTypes.length < ORGANISER_MIME_TYPES.length) {
+    parts.push(`MIME: ${filters.mimeTypes.length}/${ORGANISER_MIME_TYPES.length}`);
+  }
+  if (filters.tools && filters.tools.length < ORGANISER_TOOLS.length) {
+    parts.push(`Tool: ${filters.tools.join(", ")}`);
+  } else if (filters.tool.trim()) {
     parts.push(`Tool: ${filters.tool.trim()}`);
   }
+  if (filters.searchTerm?.trim()) {
+    const prefix = filters.searchNegative ? "!" : "";
+    parts.push(`Search: ${prefix}${filters.searchTerm.trim()}`);
+  }
+  if (filters.showExtensionsEnabled && filters.showExtensions?.trim()) {
+    parts.push(`Only .${filters.showExtensions.trim()}`);
+  }
+  if (filters.hideExtensionsEnabled && filters.hideExtensions?.trim()) {
+    parts.push(`Hide .${filters.hideExtensions.trim()}`);
+  }
   if (filters.onlyWithNotes) parts.push("Has notes");
+  if (filters.onlyHighlighted) parts.push("Highlighted");
   if (filters.onlyWithResponse) parts.push("Has response");
+  if (filters.onlyParameterized) parts.push("Parameterized");
   if (filters.onlyInScope) parts.push("In-scope only");
   return parts.length === 0 ? "Showing all items" : parts.join(" · ");
 }

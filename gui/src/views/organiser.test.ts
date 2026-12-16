@@ -271,3 +271,98 @@ test("sortOrganiserItems and nextOrganiserSelection handle sorting and Shift/Ctr
   assert.equal(s3.activeId, 1);
 });
 
+test("Burp-style Organiser filters support MIME, status classes, tools, extensions, regex/negative search, and live scope", () => {
+  let state = defaultOrganiserState("2026-01-01T00:00:00.000Z");
+  state = addOrganiserItem(state, {
+    rawRequest: "GET /app.js?v=1 HTTP/2\nHost: api.target.test\n\n",
+    rawResponse: "HTTP/2 200 OK\nContent-Type: application/javascript\n\nconsole.log('SecretToken');",
+    target: "https://api.target.test",
+    tool: "Proxy",
+    color: "red",
+  }).state;
+  state = addOrganiserItem(state, {
+    rawRequest: "POST /login.php HTTP/2\nHost: out.other.test\n\n",
+    rawResponse: "HTTP/2 403 Forbidden\nContent-Type: text/html\n\n<h1>Denied</h1>",
+    target: "https://out.other.test",
+    tool: "Replay",
+  }).state;
+
+  // Live isInScope callback
+  const inScope = filterOrganiserItems(
+    state.items,
+    INBOX_COLLECTION_ID,
+    { ...DEFAULT_ORGANISER_FILTERS, onlyInScope: true },
+    "",
+    (url) => url.includes("target.test"),
+  );
+  assert.equal(inScope.length, 1);
+  assert.equal(inScope[0].host, "api.target.test");
+
+  // Parameterized + Highlighted
+  assert.equal(
+    filterOrganiserItems(state.items, INBOX_COLLECTION_ID, { ...DEFAULT_ORGANISER_FILTERS, onlyParameterized: true }, "").length,
+    1,
+  );
+  assert.equal(
+    filterOrganiserItems(state.items, INBOX_COLLECTION_ID, { ...DEFAULT_ORGANISER_FILTERS, onlyHighlighted: true }, "").length,
+    1,
+  );
+
+  // MIME type
+  assert.equal(
+    filterOrganiserItems(state.items, INBOX_COLLECTION_ID, { ...DEFAULT_ORGANISER_FILTERS, mimeTypes: ["html"] }, "").length,
+    1,
+  );
+
+  // Status classes & Tools
+  assert.equal(
+    filterOrganiserItems(state.items, INBOX_COLLECTION_ID, { ...DEFAULT_ORGANISER_FILTERS, statusClasses: ["4xx"] }, "").length,
+    1,
+  );
+  assert.equal(
+    filterOrganiserItems(state.items, INBOX_COLLECTION_ID, { ...DEFAULT_ORGANISER_FILTERS, tools: ["Replay"] }, "").length,
+    1,
+  );
+
+  // File extension hide/show
+  assert.equal(
+    filterOrganiserItems(
+      state.items,
+      INBOX_COLLECTION_ID,
+      { ...DEFAULT_ORGANISER_FILTERS, hideExtensionsEnabled: true, hideExtensions: "js,css" },
+      "",
+    ).length,
+    1,
+  );
+  assert.equal(
+    filterOrganiserItems(
+      state.items,
+      INBOX_COLLECTION_ID,
+      { ...DEFAULT_ORGANISER_FILTERS, showExtensionsEnabled: true, showExtensions: "php" },
+      "",
+    ).length,
+    1,
+  );
+
+  // Regex + Case-sensitive + Negative search
+  assert.equal(
+    filterOrganiserItems(
+      state.items,
+      INBOX_COLLECTION_ID,
+      { ...DEFAULT_ORGANISER_FILTERS, searchTerm: "Secret[A-Z]\\w+", searchRegex: true, searchCaseSensitive: true },
+      "",
+    ).length,
+    1,
+  );
+  assert.equal(
+    filterOrganiserItems(
+      state.items,
+      INBOX_COLLECTION_ID,
+      { ...DEFAULT_ORGANISER_FILTERS, searchTerm: "Denied", searchNegative: true },
+      "",
+    ).length,
+    1,
+  );
+});
+
+

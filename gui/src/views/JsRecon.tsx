@@ -4,6 +4,7 @@ import { historyRequest, pathOf, rawResponse, run } from "../api";
 import { originOf, organiserMenuItems, useApp } from "../store";
 import { DataTable, type Column } from "../ui/DataTable";
 import { Menu, useMenu, type MenuItem } from "../ui/Menu";
+import { ScopeQuickToggle } from "../ui/ScopeToggle";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
 import {
@@ -47,6 +48,8 @@ import {
   type JsWorkspaceMode,
 } from "./jsRecon.ts";
 
+type JsViewMode = JsWorkspaceMode | "scripts";
+
 interface ContextInspect {
   fileId: number;
   byteOffset: number;
@@ -54,8 +57,10 @@ interface ContextInspect {
   subtitle: string;
   rawValue: string;
   isSecret: boolean;
+  severity?: string;
   detailNote?: string;
   endpointForReplay?: JsEndpointItem;
+  historyId?: number;
   findingId?: number | null;
   sourcemapSources?: string[];
 }
@@ -63,8 +68,6 @@ interface ContextInspect {
 export function JsRecon({
   active,
   onUnreadChange,
-  filtersExpanded = true,
-  onToggleFilters,
   headerSlot,
 }: {
   active: boolean;
@@ -74,13 +77,19 @@ export function JsRecon({
   headerSlot?: HTMLDivElement | null;
 }) {
   const app = useApp();
-  const [mode, setMode] = useState<JsWorkspaceMode>("recon");
+  const [mode, setMode] = useState<JsViewMode>("recon");
   const [reconSub, setReconSub] = useState<JsReconSubTab>("endpoints");
   const [secSub, setSecSub] = useState<JsSecuritySubTab>("all");
+  const [railTab, setRailTab] = useState<"domains" | "scripts">("domains");
 
   const [hideVendor, setHideVendor] = useState(true);
   const [includeInline, setIncludeInline] = useState(true);
+  const [onlyInScope, setOnlyInScope] = useState<boolean>(() => {
+    const saved = app.getViewPref<{ onlyInScope?: boolean }>("js-recon");
+    return saved?.onlyInScope === true;
+  });
   const [search, setSearch] = useState("");
+  const [railSearch, setRailSearch] = useState("");
   const [specialOnly, setSpecialOnly] = useState(false);
   const [tagFilter, setTagFilter] = useState<string>("");
 
@@ -115,6 +124,14 @@ export function JsRecon({
   const unreadRef = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
+
+  const toggleOnlyInScope = () => {
+    setOnlyInScope((prev) => {
+      const next = !prev;
+      app.setViewPref("js-recon", { onlyInScope: next });
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (active && unreadRef.current > 0) {
@@ -222,7 +239,7 @@ export function JsRecon({
     [emitAlerts, loadSummary, loadDetails, app.toast],
   );
 
-  // Incremental background catch-up when JS tab is active (auto-analyze on capture).
+  // Incremental background catch-up when JS tab is active.
   usePoll(
     async () => {
       const rep = await run<JsScanReport>(["js", "scan"]);
@@ -247,7 +264,6 @@ export function JsRecon({
     loadDetails();
   }, [active, loadDetails]);
 
-  // Listen for cross-view jumps ("Analyze in JS" from Site map / Proxy, or clicking a Toast).
   useEffect(() => {
     const onFocus = (ev: Event) => {
       const d = (ev as CustomEvent<JsFocusTarget>).detail;
@@ -277,7 +293,6 @@ export function JsRecon({
     return () => window.removeEventListener(SHOW_JS_RECON, onFocus);
   }, [runScan]);
 
-  // Fetch prettified code context whenever a row is selected for inspection.
   useEffect(() => {
     if (!inspect) {
       setContextData(null);
@@ -324,7 +339,7 @@ export function JsRecon({
       await run(["js", "config", "set"], JSON.stringify(next));
       setConfig(next);
       setOptionsOpen(false);
-      app.toast("Saved JS analyzer options. Re-scanning scripts...");
+      app.toast("Saved JS analyzer options. Re-scanning scripts…");
       await runScan(true);
     } catch (e: any) {
       app.toast(e.message, "error");
@@ -368,19 +383,60 @@ export function JsRecon({
     reader.readAsText(file);
   };
 
-  const totals = useMemo(() => sumDomainTotals(summary.domains), [summary.domains]);
+  // Apply unified Target Scope filter across domains, files, endpoints, params, and findings.
+  const scopedDomains = useMemo(() => {
+    if (!onlyInScope) return summary.domains;
+    return summary.domains.filter((d) => app.isUrlInScope(d.origin));
+  }, [summary.domains, onlyInScope, app.isUrlInScope]);
 
-  const visibleFiles = useMemo(() => {
-    if (!selectedHost) return summary.files;
-    return summary.files.filter((f) => f.host === selectedHost);
-  }, [summary.files, selectedHost]);
+  const scopedFiles = useMemo(() => {
+    let list = summary.files;
+    if (onlyInScope) list = list.filter((f) => app.isUrlInScope(f.url));
+    if (selectedHost) list = list.filter((f) => f.host === selectedHost);
+    return list;
+  }, [summary.files, onlyInScope, selectedHost, app.isUrlInScope]);
 
-  const aggEndpoints = useMemo(() => aggregateEndpoints(endpoints), [endpoints]);
-  const aggParams = useMemo(() => aggregateParams(params), [params]);
+  const scopedEndpoints = useMemo(() => {
+    if (!onlyInScope) return endpoints;
+    return endpoints.filter((e) => app.isUrlInScope(e.file_url));
+  }, [endpoints, onlyInScope, app.isUrlInScope]);
+
+  const scopedParams = useMemo(() => {
+    if (!onlyInScope) return params;
+    return params.filter((p) => app.isUrlInScope(p.file_url));
+  }, [params, onlyInScope, app.isUrlInScope]);
+
+  const scopedFindings = useMemo(() => {
+    if (!onlyInScope) return findings;
+    return findings.filter((f) => app.isUrlInScope(f.file_url));
+  }, [findings, onlyInScope, app.isUrlInScope]);
+
+  const totals = useMemo(() => sumDomainTotals(scopedDomains), [scopedDomains]);
+
+  const railQuery = railSearch.trim().toLowerCase();
+  const filteredRailDomains = useMemo(() => {
+    if (!railQuery) return scopedDomains;
+    return scopedDomains.filter(
+      (d) => d.host.toLowerCase().includes(railQuery) || d.origin.toLowerCase().includes(railQuery),
+    );
+  }, [scopedDomains, railQuery]);
+
+  const filteredRailScripts = useMemo(() => {
+    if (!railQuery) return scopedFiles;
+    return scopedFiles.filter(
+      (f) =>
+        fileDisplayName(f).toLowerCase().includes(railQuery) ||
+        f.url.toLowerCase().includes(railQuery) ||
+        f.host.toLowerCase().includes(railQuery),
+    );
+  }, [scopedFiles, railQuery]);
+
+  const aggEndpoints = useMemo(() => aggregateEndpoints(scopedEndpoints), [scopedEndpoints]);
+  const aggParams = useMemo(() => aggregateParams(scopedParams), [scopedParams]);
   const specialParamCount = useMemo(() => aggParams.filter((p) => p.suspected_tags.length > 0).length, [aggParams]);
-  const sourcemaps = useMemo(() => findings.filter((f) => f.category === "sourcemap"), [findings]);
-  const secFindingsAll = useMemo(() => findings.filter((f) => f.category !== "sourcemap"), [findings]);
-  const secFindings = useMemo(() => filterSecurityFindings(findings, secSub), [findings, secSub]);
+  const sourcemaps = useMemo(() => scopedFindings.filter((f) => f.category === "sourcemap"), [scopedFindings]);
+  const secFindingsAll = useMemo(() => scopedFindings.filter((f) => f.category !== "sourcemap"), [scopedFindings]);
+  const secFindings = useMemo(() => filterSecurityFindings(scopedFindings, secSub), [scopedFindings, secSub]);
 
   const secCounts = useMemo(() => {
     let secret = 0;
@@ -455,6 +511,7 @@ export function JsRecon({
           subtitle: f.file_url,
           rawValue: f.match_value,
           isSecret: false,
+          historyId: f.history_id,
           detailNote: `${res.sources.length} source file(s) recovered`,
           sourcemapSources: res.sources,
         });
@@ -477,9 +534,16 @@ export function JsRecon({
         return;
       }
       const bundle = res.files
-        .map((f) => `/* ======================================================\n * URL: ${f.url}\n * ====================================================== */\n\n${f.content}\n`)
+        .map(
+          (f) =>
+            `/* ======================================================\n * URL: ${f.url}\n * ====================================================== */\n\n${f.content}\n`,
+        )
         .join("\n");
-      triggerTextDownload(`brainproxy-js-dump-${selectedHost || "all"}.js`, bundle, "application/javascript;charset=utf-8");
+      triggerTextDownload(
+        `brainproxy-js-dump-${selectedHost || "all"}.js`,
+        bundle,
+        "application/javascript;charset=utf-8",
+      );
       app.toast(`Dumped ${res.files.length} JS file(s)`);
     } catch (e: any) {
       app.toast(e.message, "error");
@@ -508,7 +572,8 @@ export function JsRecon({
       },
       {
         label: `Export Special Parameters Only (${specialParamCount})`,
-        action: () => triggerTextDownload(`js-special-params-${selectedHost || "all"}.txt`, exportParamsWordlist(aggParams, true)),
+        action: () =>
+          triggerTextDownload(`js-special-params-${selectedHost || "all"}.txt`, exportParamsWordlist(aggParams, true)),
       },
       {
         label: `Export GAP Words Wordlist (${words.length})`,
@@ -535,8 +600,8 @@ export function JsRecon({
     () => [
       {
         key: "path",
-        label: "JS Resource",
-        width: 320,
+        label: "Script",
+        width: 300,
         value: (r) => fileDisplayName(r),
         render: (r) => (
           <span className="mono ellipsis" title={r.url}>
@@ -546,9 +611,16 @@ export function JsRecon({
         ),
       },
       {
+        key: "host",
+        label: "Host",
+        width: 160,
+        value: (r) => r.host,
+        render: (r) => <span className="muted ellipsis">{r.host}</span>,
+      },
+      {
         key: "status",
         label: "Status",
-        width: 56,
+        width: 60,
         align: "right",
         value: (r) => r.status,
         render: (r) => <span className="js-num">{r.status ?? "—"}</span>,
@@ -556,7 +628,7 @@ export function JsRecon({
       {
         key: "size",
         label: "Size",
-        width: 76,
+        width: 78,
         align: "right",
         value: (r) => r.byte_length,
         render: (r) => <span className="js-num muted">{formatBytes(r.byte_length)}</span>,
@@ -564,7 +636,7 @@ export function JsRecon({
       {
         key: "endpoints",
         label: "Endpoints",
-        width: 76,
+        width: 82,
         align: "right",
         value: (r) => r.endpoint_count,
         render: (r) => <span className="js-num">{r.endpoint_count}</span>,
@@ -572,7 +644,7 @@ export function JsRecon({
       {
         key: "params",
         label: "Params",
-        width: 84,
+        width: 88,
         align: "right",
         value: (r) => r.param_count,
         render: (r) => (
@@ -585,7 +657,7 @@ export function JsRecon({
       {
         key: "secrets",
         label: "Secrets",
-        width: 68,
+        width: 72,
         align: "right",
         value: (r) => r.secret_count,
         render: (r) => <span className={`js-num ${r.secret_count > 0 ? "js-sev-high" : "muted"}`}>{r.secret_count}</span>,
@@ -593,15 +665,15 @@ export function JsRecon({
       {
         key: "sinks",
         label: "Sinks",
-        width: 64,
+        width: 66,
         align: "right",
         value: (r) => r.sink_count,
         render: (r) => <span className={`js-num ${r.sink_count > 0 ? "js-sev-medium" : "muted"}`}>{r.sink_count}</span>,
       },
       {
         key: "referer",
-        label: "Origin / Referer",
-        width: 200,
+        label: "Referer",
+        width: 190,
         value: (r) => r.referer ?? "",
         render: (r) => (
           <span className="muted ellipsis" title={r.referer ?? "No Referer header"}>
@@ -625,14 +697,14 @@ export function JsRecon({
       {
         key: "method",
         label: "Method",
-        width: 66,
+        width: 68,
         value: (r) => r.http_method ?? "",
         render: (r) => <span className={r.http_method ? "method" : "muted"}>{r.http_method ?? "—"}</span>,
       },
       {
         key: "kind",
         label: "Kind",
-        width: 82,
+        width: 84,
         value: (r) => r.kind,
         render: (r) => <span className="muted">{r.kind}</span>,
       },
@@ -646,7 +718,7 @@ export function JsRecon({
       {
         key: "occ",
         label: "Hits",
-        width: 54,
+        width: 58,
         align: "right",
         value: (r) => r.occurrences,
         render: (r) => <span className="js-num">{r.occurrences}</span>,
@@ -654,7 +726,7 @@ export function JsRecon({
       {
         key: "file",
         label: "Source JS",
-        width: 200,
+        width: 210,
         value: (r) => r.sample.file_path,
         render: (r) => (
           <span className="muted ellipsis" title={r.sample.file_url}>
@@ -705,7 +777,7 @@ export function JsRecon({
       {
         key: "occ",
         label: "Hits",
-        width: 56,
+        width: 58,
         align: "right",
         value: (r) => r.occurrences,
         render: (r) => <span className="js-num">{r.occurrences}</span>,
@@ -713,7 +785,7 @@ export function JsRecon({
       {
         key: "file",
         label: "Source JS",
-        width: 200,
+        width: 210,
         value: (r) => r.sample.file_path,
         render: (r) => (
           <span className="muted ellipsis" title={r.sample.file_url}>
@@ -724,7 +796,7 @@ export function JsRecon({
       },
       {
         key: "referer",
-        label: "Origin / Referer",
+        label: "Referer",
         width: 160,
         value: (r) => r.sample.referer ?? "",
         render: (r) => <span className="muted ellipsis">{r.sample.referer ? pathOf(r.sample.referer) : "—"}</span>,
@@ -745,7 +817,7 @@ export function JsRecon({
   const sourcemapColumns: Column<JsFindingItem>[] = useMemo(
     () => [
       { key: "url", label: "Source Map", width: 320, value: (r) => r.match_value, render: (r) => <span className="mono ellipsis">{r.match_value}</span> },
-      { key: "detail", label: "Details", width: 260, value: (r) => r.detail_note, render: (r) => <span className="muted ellipsis">{r.detail_note}</span> },
+      { key: "detail", label: "Details", width: 250, value: (r) => r.detail_note, render: (r) => <span className="muted ellipsis">{r.detail_note}</span> },
       { key: "file", label: "Source JS", width: 180, value: (r) => r.file_path, render: (r) => <span className="muted ellipsis">{r.file_path}</span> },
       {
         key: "action",
@@ -754,6 +826,7 @@ export function JsRecon({
         value: (r) => r.rule_id,
         render: (r) => (
           <button
+            type="button"
             className="btn small"
             onClick={(ev) => {
               ev.stopPropagation();
@@ -773,14 +846,14 @@ export function JsRecon({
       {
         key: "severity",
         label: "Severity",
-        width: 78,
+        width: 82,
         value: (r) => severityRank(r.severity),
         render: (r) => <span className={`js-sev js-sev-${r.severity}`}>{severityLabel(r.severity)}</span>,
       },
       {
         key: "category",
         label: "Category",
-        width: 96,
+        width: 100,
         value: (r) => r.category,
         render: (r) => <span className="muted">{categoryLabel(r.category)}</span>,
       },
@@ -801,7 +874,7 @@ export function JsRecon({
       {
         key: "entropy",
         label: "Conf / Entropy",
-        width: 112,
+        width: 116,
         value: (r) => r.entropy ?? -1,
         render: (r) => (
           <span className="js-num muted">
@@ -813,7 +886,7 @@ export function JsRecon({
       {
         key: "detail",
         label: "Audit Hint",
-        width: 240,
+        width: 230,
         value: (r) => r.detail_note,
         render: (r) => <span className="muted ellipsis" title={r.detail_note}>{r.detail_note}</span>,
       },
@@ -828,11 +901,70 @@ export function JsRecon({
     [],
   );
 
-  const renderBottomTable = () => {
+  const selectedFileRecord = useMemo(
+    () => (selectedFileId != null ? summary.files.find((f) => f.id === selectedFileId) ?? null : null),
+    [selectedFileId, summary.files],
+  );
+
+  const renderCenterTable = () => {
+    if (mode === "scripts") {
+      return (
+        <DataTable
+          id="js-recon-files"
+          rows={scopedFiles}
+          columns={fileColumns}
+          rowKey={(r) => r.id}
+          selected={selectedFileId}
+          initialSort={{ key: "endpoints", desc: true }}
+          onSelect={(r) => {
+            setSelectedFileId(r.id);
+            setInspect({
+              fileId: r.id,
+              byteOffset: 0,
+              title: fileDisplayName(r),
+              subtitle: `${r.host} · ${formatBytes(r.byte_length)} · ${r.endpoint_count} ep · ${r.param_count} params · ${r.secret_count} secrets · ${r.sink_count} sinks`,
+              rawValue: r.url,
+              isSecret: false,
+              historyId: r.history_id,
+            });
+          }}
+          onContextMenu={(r, e) => {
+            e.preventDefault();
+            open(e, [
+              { label: "Filter Findings to This Script", action: () => { setSelectedFileId(r.id); setMode("recon"); } },
+              { label: "Send JS Request to Replay", action: () => sendJsHistoryToReplay(r.history_id) },
+              ...organiserMenuItems(app.organiser.collections, (colId) => sendJsHistoryToOrganiser(r.history_id, colId)),
+              {
+                label: "Copy JS URL",
+                action: () => {
+                  navigator.clipboard.writeText(r.url);
+                  app.toast("Copied JS URL");
+                },
+              },
+              ...(r.referer
+                ? [
+                    {
+                      label: "Copy Referer URL",
+                      action: () => {
+                        navigator.clipboard.writeText(r.referer!);
+                        app.toast("Copied Referer URL");
+                      },
+                    },
+                  ]
+                : []),
+              { label: "Re-scan This Script", action: () => runScan(false, r.history_id) },
+            ]);
+          }}
+          empty={<div className="empty">No captured JS scripts match the current scope and filter.</div>}
+        />
+      );
+    }
+
     if (mode === "recon") {
       if (reconSub === "endpoints") {
         return (
           <DataTable
+            id="js-recon-endpoints"
             rows={aggEndpoints}
             columns={endpointColumns}
             rowKey={(r) => r.key}
@@ -846,12 +978,16 @@ export function JsRecon({
                 rawValue: r.value,
                 isSecret: false,
                 endpointForReplay: r.sample,
+                historyId: r.sample.history_id,
               })
             }
             onContextMenu={(r, e) => {
               e.preventDefault();
               open(e, [
                 { label: "Send to Replay (with Referer)", action: () => sendEndpointToReplay(r.sample) },
+                ...organiserMenuItems(app.organiser.collections, (colId) =>
+                  sendJsHistoryToOrganiser(r.sample.history_id, colId),
+                ),
                 {
                   label: "Copy Endpoint",
                   action: () => {
@@ -870,6 +1006,7 @@ export function JsRecon({
                       rawValue: r.value,
                       isSecret: false,
                       endpointForReplay: r.sample,
+                      historyId: r.sample.history_id,
                     }),
                 },
               ]);
@@ -881,8 +1018,9 @@ export function JsRecon({
       if (reconSub === "params") {
         return (
           <div className="col fill">
-            <div className="js-filter-bar">
+            <div className="jsr-tag-strip">
               <button
+                type="button"
                 className={`js-filter-btn ${!specialOnly && !tagFilter ? "on" : ""}`}
                 onClick={() => {
                   setSpecialOnly(false);
@@ -892,6 +1030,7 @@ export function JsRecon({
                 All ({aggParams.length})
               </button>
               <button
+                type="button"
                 className={`js-filter-btn ${specialOnly && !tagFilter ? "on" : ""}`}
                 onClick={() => {
                   setSpecialOnly(!specialOnly);
@@ -903,6 +1042,7 @@ export function JsRecon({
               <span className="js-sep" aria-hidden="true">·</span>
               {SUSPECTED_TAG_OPTIONS.map((t) => (
                 <button
+                  type="button"
                   key={t.id}
                   className={`js-filter-btn ${tagFilter === t.id ? "on" : ""}`}
                   onClick={() => {
@@ -916,6 +1056,7 @@ export function JsRecon({
             </div>
             <div className="fill">
               <DataTable
+                id="js-recon-params"
                 rows={aggParams}
                 columns={paramColumns}
                 rowKey={(r) => r.key}
@@ -928,6 +1069,7 @@ export function JsRecon({
                     subtitle: `GAP parameter · ${r.contexts.join(" / ")}${r.suspected_tags.length ? ` · ${r.suspected_tags.map(suspectedTagLabel).join(" · ")}` : ""}`,
                     rawValue: r.name,
                     isSecret: false,
+                    historyId: r.sample.history_id,
                   })
                 }
                 onContextMenu={(r, e) => {
@@ -957,6 +1099,7 @@ export function JsRecon({
                           subtitle: `GAP parameter · ${r.contexts.join(" / ")}`,
                           rawValue: r.name,
                           isSecret: false,
+                          historyId: r.sample.history_id,
                         }),
                     },
                   ]);
@@ -970,6 +1113,7 @@ export function JsRecon({
       if (reconSub === "words") {
         return (
           <DataTable
+            id="js-recon-words"
             rows={words}
             columns={wordColumns}
             rowKey={(r) => r.word}
@@ -999,6 +1143,7 @@ export function JsRecon({
       }
       return (
         <DataTable
+          id="js-recon-sourcemaps"
           rows={sourcemaps}
           columns={sourcemapColumns}
           rowKey={(r) => r.id}
@@ -1011,6 +1156,7 @@ export function JsRecon({
               rawValue: r.match_value,
               isSecret: false,
               detailNote: r.detail_note,
+              historyId: r.history_id,
             })
           }
           empty={<div className="empty">No .js.map or inline source maps detected in captured scripts.</div>}
@@ -1020,6 +1166,7 @@ export function JsRecon({
 
     return (
       <DataTable
+        id="js-recon-security"
         rows={secFindings}
         columns={securityColumns}
         rowKey={(r) => r.id}
@@ -1032,8 +1179,10 @@ export function JsRecon({
             subtitle: `${severityLabel(r.severity)} · ${categoryLabel(r.category)}${r.entropy != null ? ` · Entropy ${r.entropy.toFixed(2)}` : ""}`,
             rawValue: r.match_value,
             isSecret: r.category === "secret",
+            severity: r.severity,
             detailNote: r.detail_note,
             findingId: r.finding_id,
+            historyId: r.history_id,
           })
         }
         onContextMenu={(r, e) => {
@@ -1049,8 +1198,10 @@ export function JsRecon({
                   subtitle: `${severityLabel(r.severity)} · ${categoryLabel(r.category)}`,
                   rawValue: r.match_value,
                   isSecret: r.category === "secret",
+                  severity: r.severity,
                   detailNote: r.detail_note,
                   findingId: r.finding_id,
+                  historyId: r.history_id,
                 }),
             },
             {
@@ -1064,6 +1215,7 @@ export function JsRecon({
               label: "Send Source Script to Replay",
               action: () => sendJsHistoryToReplay(r.history_id),
             },
+            ...organiserMenuItems(app.organiser.collections, (colId) => sendJsHistoryToOrganiser(r.history_id, colId)),
           ]);
         }}
         empty={<div className="empty">No secrets, cloud URLs, DOM sinks, or postMessage handlers match this filter.</div>}
@@ -1071,100 +1223,152 @@ export function JsRecon({
     );
   };
 
-  const activeJsFilterCount =
-    (search.trim() ? 1 : 0) + (!hideVendor ? 1 : 0) + (!includeInline ? 1 : 0);
+  const activeScopeBreadcrumb = selectedFileRecord
+    ? fileDisplayName(selectedFileRecord)
+    : selectedHost
+      ? selectedHost
+      : "All targets";
 
   return (
-    <div className="col fill">
+    <div className="col fill jsr-redesign">
       {headerSlot &&
-        onToggleFilters &&
         createPortal(
-          <>
-            <button
-              type="button"
-              className={`proxy-collapse-btn${filtersExpanded ? " open" : ""}${activeJsFilterCount > 0 ? " has-active" : ""}`}
-              onClick={onToggleFilters}
-              aria-expanded={filtersExpanded}
-              title={filtersExpanded ? "Collapse JS filters" : "Expand JS filters"}
-            >
-              <span className="proxy-collapse-arrow" aria-hidden="true">▸</span>
-              {activeJsFilterCount > 0 && (
-                <span className="proxy-filter-badge" title={`${activeJsFilterCount} active filter${activeJsFilterCount === 1 ? "" : "s"}`}>
-                  {activeJsFilterCount}
-                </span>
-              )}
-            </button>
-            {!filtersExpanded && activeJsFilterCount > 0 && (
-              <button
-                type="button"
-                className="proxy-inline-reset"
-                onClick={() => {
-                  setSearch("");
-                  setHideVendor(true);
-                  setIncludeInline(true);
-                }}
-                title="Reset JS filters"
-              >
-                Reset
-              </button>
-            )}
-          </>,
+          <ScopeQuickToggle active={onlyInScope} onToggle={toggleOnlyInScope} />,
           headerSlot,
         )}
 
-      <div className="toolbar js-mode-bar">
-        <div className="seg" role="tablist" aria-label="JS workspace section">
-          <button className={mode === "recon" ? "on" : ""} onClick={() => setMode("recon")}>
-            Endpoints &amp; Parameters
+      {/* Unified single-line command toolbar */}
+      <div className="jsr-topbar">
+        <div className="seg" role="tablist" aria-label="JS workspace mode">
+          <button type="button" className={mode === "recon" ? "on" : ""} onClick={() => setMode("recon")}>
+            Recon
           </button>
-          <button className={mode === "security" ? "on" : ""} onClick={() => setMode("security")}>
-            Secrets &amp; Sinks{secCounts.all > 0 ? ` (${secCounts.all})` : ""}
+          <button type="button" className={mode === "security" ? "on" : ""} onClick={() => setMode("security")}>
+            Security{secCounts.all > 0 ? ` (${secCounts.all})` : ""}
+          </button>
+          <button type="button" className={mode === "scripts" ? "on" : ""} onClick={() => setMode("scripts")}>
+            Scripts ({scopedFiles.length})
           </button>
         </div>
 
-        <div className="toolbar-end">
-          <button className="btn small" onClick={() => setAnalyzeOpen(true)} title="Paste or upload a JS file to analyze immediately">
+        <input
+          className="input jsr-search"
+          placeholder="Search endpoints, params, secrets, sinks…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+
+        <label className="check jsr-check" title="Hide vendor bundles (jQuery, analytics, etc.)">
+          <input type="checkbox" checked={hideVendor} onChange={(e) => setHideVendor(e.target.checked)} />
+          <span>Hide vendor</span>
+        </label>
+        <label className="check jsr-check" title="Include inline <script> blocks extracted from HTML responses">
+          <input type="checkbox" checked={includeInline} onChange={(e) => setIncludeInline(e.target.checked)} />
+          <span>Inline</span>
+        </label>
+
+        {!headerSlot && <ScopeQuickToggle active={onlyInScope} onToggle={toggleOnlyInScope} />}
+
+        <div className="jsr-topbar-actions">
+          <button type="button" className="btn small" onClick={() => setAnalyzeOpen(true)} title="Paste or upload a JS file to analyze immediately">
             Analyze JS…
           </button>
-          <button className="btn small" onClick={openOptions} title="Configure GAP / LinkFinder / JS Miner toggles, exclusions, and notifications">
+          <button type="button" className="btn small" onClick={openOptions} title="Configure extractors and exclusions">
             Options
           </button>
-          <button className="btn small" onClick={openExportMenu} title="Export endpoints, parameter wordlists, JSON findings, or dump captured JS files">
-            Export / Dump ▾
+          <button type="button" className="btn small" onClick={openExportMenu} title="Export endpoints, wordlists, JSON findings, or dump JS">
+            Export ▾
           </button>
-          <button className="btn small primary" disabled={scanning} onClick={() => runScan(true)}>
-            {scanning ? "Scanning…" : "Re-scan JS"}
+          <button type="button" className="btn small primary" disabled={scanning} onClick={() => runScan(true)}>
+            {scanning ? "Scanning…" : "Re-scan"}
           </button>
         </div>
       </div>
 
-      {filtersExpanded && (
-        <div className="toolbar proxy-collapsible-bar js-filter-bar">
-          <label className="check" title="Hide scripts matching vendor and exclusion patterns (jQuery, analytics, etc.)">
-            <input type="checkbox" checked={hideVendor} onChange={(e) => setHideVendor(e.target.checked)} /> Hide vendor libs
-          </label>
-          <label className="check" title="Include inline <script> blocks extracted from captured HTML responses">
-            <input type="checkbox" checked={includeInline} onChange={(e) => setIncludeInline(e.target.checked)} /> Inline &lt;script&gt;
-          </label>
-          <input
-            className="input js-search"
-            placeholder="Filter endpoints, params, secrets, sinks..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          {activeJsFilterCount > 0 && (
-            <button
-              type="button"
-              className="btn small"
-              onClick={() => {
-                setSearch("");
-                setHideVendor(true);
-                setIncludeInline(true);
-              }}
-            >
-              Reset
-            </button>
-          )}
+      {/* Quiet typographic KPI strip */}
+      {summary.files.length > 0 && (
+        <div className="jsr-kpi-strip" role="region" aria-label="JS recon summary metrics">
+          <button
+            type="button"
+            className={`jsr-kpi-cell${mode === "scripts" ? " active" : ""}`}
+            onClick={() => setMode("scripts")}
+          >
+            <span className="jsr-kpi-val js-num">{totals.files}</span>
+            <span className="jsr-kpi-lbl">Scripts</span>
+          </button>
+          <button
+            type="button"
+            className={`jsr-kpi-cell${mode === "recon" && reconSub === "endpoints" ? " active" : ""}`}
+            onClick={() => {
+              setMode("recon");
+              setReconSub("endpoints");
+            }}
+          >
+            <span className="jsr-kpi-val js-num">{aggEndpoints.length}</span>
+            <span className="jsr-kpi-lbl">Endpoints</span>
+          </button>
+          <button
+            type="button"
+            className={`jsr-kpi-cell${mode === "recon" && reconSub === "params" ? " active" : ""}`}
+            onClick={() => {
+              setMode("recon");
+              setReconSub("params");
+            }}
+          >
+            <span className="jsr-kpi-val js-num">
+              {aggParams.length}
+              {specialParamCount > 0 && <span className="js-special-note"> · {specialParamCount}★</span>}
+            </span>
+            <span className="jsr-kpi-lbl">Parameters</span>
+          </button>
+          <button
+            type="button"
+            className={`jsr-kpi-cell${mode === "security" && secSub === "secret" ? " active" : ""}`}
+            onClick={() => {
+              setMode("security");
+              setSecSub("secret");
+            }}
+          >
+            <span className={`jsr-kpi-val js-num${secCounts.secret > 0 ? " js-sev-high" : ""}`}>{secCounts.secret}</span>
+            <span className="jsr-kpi-lbl">Secrets</span>
+          </button>
+          <button
+            type="button"
+            className={`jsr-kpi-cell${mode === "security" && secSub === "dom_sink" ? " active" : ""}`}
+            onClick={() => {
+              setMode("security");
+              setSecSub("dom_sink");
+            }}
+          >
+            <span className={`jsr-kpi-val js-num${secCounts.domSink > 0 ? " js-sev-medium" : ""}`}>{secCounts.domSink}</span>
+            <span className="jsr-kpi-lbl">DOM Sinks</span>
+          </button>
+          <button
+            type="button"
+            className={`jsr-kpi-cell${mode === "recon" && reconSub === "sourcemaps" ? " active" : ""}`}
+            onClick={() => {
+              setMode("recon");
+              setReconSub("sourcemaps");
+            }}
+          >
+            <span className="jsr-kpi-val js-num">{sourcemaps.length}</span>
+            <span className="jsr-kpi-lbl">Source Maps</span>
+          </button>
+          <div className="jsr-kpi-scope muted small">
+            <span>Scope: <strong>{activeScopeBreadcrumb}</strong></span>
+            {(selectedHost != null || selectedFileId != null) && (
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => {
+                  setSelectedHost(null);
+                  setSelectedFileId(null);
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1172,285 +1376,391 @@ export function JsRecon({
         <div className="empty js-empty-hero">
           <div className="js-empty-title">No JavaScript analyzed yet</div>
           <p className="muted">
-            Captured JavaScript, JSON, and inline &lt;script&gt; traffic is analyzed automatically using combined LinkFinder, GAP, JS Miner, and DOM / postMessage sink rules.
+            Captured JavaScript, JSON, and inline &lt;script&gt; traffic is analyzed automatically using LinkFinder, GAP, JS Miner, and DOM / postMessage sink rules.
           </p>
           <div className="row gap">
-            <button className="btn primary" disabled={scanning} onClick={() => runScan(true)}>
+            <button type="button" className="btn primary" disabled={scanning} onClick={() => runScan(true)}>
               {scanning ? "Scanning…" : "Scan Captured History"}
             </button>
-            <button className="btn" onClick={() => setAnalyzeOpen(true)}>
+            <button type="button" className="btn" onClick={() => setAnalyzeOpen(true)}>
               Analyze Local / Pasted JS…
             </button>
           </div>
         </div>
       ) : (
-        <div className="fill">
-          <Split id="js-recon-cols" dir="row" initial={0.23}>
-            {/* Left Pane: Domains */}
-            <div className="col fill">
-              <div className="pane-head">
-                <span>Domains</span>
-                <span className="muted js-num">{summary.domains.length}</span>
-              </div>
-              <div className="tree fill">
-                <button
-                  className={`tree-group js-domain-row ${selectedHost == null ? "on" : ""}`}
-                  onClick={() => {
-                    setSelectedHost(null);
-                    setSelectedFileId(null);
-                  }}
-                >
-                  <div className="col grow">
-                    <div className="row gap">
-                      <span className="grow ellipsis">All domains</span>
-                      <span className="muted js-num">{totals.files}</span>
-                    </div>
-                    <div className="js-domain-meta js-num">
-                      <span>{totals.endpoints} ep</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{totals.params} p</span>
-                      <span aria-hidden="true">·</span>
-                      <span className={totals.secrets + totals.sinks > 0 ? "js-sev-high" : ""}>
-                        {totals.secrets + totals.sinks} sec/sink
-                      </span>
-                    </div>
-                  </div>
-                </button>
-                {summary.domains.map((d) => (
+        <div className="fill jsr-workspace">
+          <Split id="js-recon-master" dir="row" initial={0.22}>
+            {/* Left Master Rail: Clean Selectable Domain & Script Cards */}
+            <aside className="jsr-rail" aria-label="JS targets and scripts">
+              <div className="jsr-rail-head">
+                <div className="seg" role="tablist" aria-label="JS rail view">
                   <button
-                    key={d.origin}
-                    className={`tree-group js-domain-row ${selectedHost === d.host ? "on" : ""}`}
-                    onClick={() => {
-                      setSelectedHost(d.host);
-                      setSelectedFileId(null);
-                    }}
-                    title={d.origin}
+                    type="button"
+                    className={railTab === "domains" ? "on" : ""}
+                    onClick={() => setRailTab("domains")}
                   >
-                    <div className="col grow">
-                      <div className="row gap">
-                        <span className="grow ellipsis">{d.origin}</span>
-                        <span className="muted js-num">{d.file_count}</span>
-                      </div>
-                      <div className="js-domain-meta js-num">
-                        <span>{d.endpoint_count} ep</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{d.param_count} p</span>
-                        {d.secret_count > 0 ? (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="js-sev-high">{d.secret_count} sec</span>
-                          </>
-                        ) : null}
-                        {d.sink_count > 0 ? (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="js-sev-medium">{d.sink_count} sink</span>
-                          </>
-                        ) : null}
-                      </div>
-                    </div>
+                    Domains ({scopedDomains.length})
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    className={railTab === "scripts" ? "on" : ""}
+                    onClick={() => setRailTab("scripts")}
+                  >
+                    Scripts ({scopedFiles.length})
+                  </button>
+                </div>
               </div>
-            </div>
 
-            {/* Right Pane: Top JS Files + Bottom Unified Workspace */}
-            <Split id="js-recon-rows" dir="col" initial={0.38}>
-              <div className="col fill">
-                <div className="pane-head">
-                  <span>
-                    {selectedHost ? `JS Files — ${selectedHost}` : "JS Files — All domains"}
-                  </span>
-                  <div className="row gap">
+              <div className="jsr-rail-search">
+                <input
+                  className="input"
+                  placeholder={railTab === "domains" ? "Filter domains…" : "Filter scripts…"}
+                  value={railSearch}
+                  onChange={(e) => setRailSearch(e.target.value)}
+                />
+              </div>
+
+              <div className="jsr-rail-list">
+                {railTab === "domains" ? (
+                  <>
                     <button
-                      className={`js-filter-btn ${selectedFileId == null ? "on" : ""}`}
+                      type="button"
+                      className={`jsr-card${selectedHost == null && selectedFileId == null ? " selected" : ""}`}
+                      onClick={() => {
+                        setSelectedHost(null);
+                        setSelectedFileId(null);
+                      }}
+                    >
+                      <div className="jsr-card-top">
+                        <span className="jsr-card-title">All domains</span>
+                        <span className="jsr-card-count js-num">{totals.files}</span>
+                      </div>
+                      <div className="jsr-card-meta js-num">
+                        <span>{totals.endpoints} ep</span>
+                        <span>·</span>
+                        <span>{totals.params} params</span>
+                        {(totals.secrets > 0 || totals.sinks > 0) && (
+                          <>
+                            <span>·</span>
+                            <span className="js-sev-high">{totals.secrets + totals.sinks} sec/sink</span>
+                          </>
+                        )}
+                      </div>
+                    </button>
+
+                    {filteredRailDomains.map((d) => {
+                      const isSel = selectedHost === d.host && selectedFileId == null;
+                      return (
+                        <button
+                          type="button"
+                          key={d.origin}
+                          className={`jsr-card${isSel ? " selected" : ""}`}
+                          onClick={() => {
+                            setSelectedHost(d.host);
+                            setSelectedFileId(null);
+                          }}
+                          title={d.origin}
+                        >
+                          <div className="jsr-card-top">
+                            <span className="jsr-card-title mono ellipsis">{d.host}</span>
+                            <span className="jsr-card-count js-num">{d.file_count}</span>
+                          </div>
+                          <div className="jsr-card-meta js-num">
+                            <span>{d.endpoint_count} ep</span>
+                            <span>·</span>
+                            <span>{d.param_count} p</span>
+                            {d.secret_count > 0 && (
+                              <>
+                                <span>·</span>
+                                <span className="js-sev-high">{d.secret_count} sec</span>
+                              </>
+                            )}
+                            {d.sink_count > 0 && (
+                              <>
+                                <span>·</span>
+                                <span className="js-sev-medium">{d.sink_count} sink</span>
+                              </>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className={`jsr-card${selectedFileId == null ? " selected" : ""}`}
                       onClick={() => setSelectedFileId(null)}
                     >
-                      All files combined ({visibleFiles.length})
+                      <div className="jsr-card-top">
+                        <span className="jsr-card-title">All scripts{selectedHost ? ` on ${selectedHost}` : ""}</span>
+                        <span className="jsr-card-count js-num">{scopedFiles.length}</span>
+                      </div>
+                      <div className="jsr-card-meta">Combined results across scripts</div>
                     </button>
+
+                    {filteredRailScripts.map((f) => {
+                      const isSel = selectedFileId === f.id;
+                      return (
+                        <button
+                          type="button"
+                          key={f.id}
+                          className={`jsr-card${isSel ? " selected" : ""}`}
+                          onClick={() => {
+                            setSelectedFileId(isSel ? null : f.id);
+                            if (!isSel) {
+                              setInspect({
+                                fileId: f.id,
+                                byteOffset: 0,
+                                title: fileDisplayName(f),
+                                subtitle: `${f.host} · ${formatBytes(f.byte_length)}`,
+                                rawValue: f.url,
+                                isSecret: false,
+                                historyId: f.history_id,
+                              });
+                            }
+                          }}
+                          title={f.url}
+                        >
+                          <div className="jsr-card-top">
+                            <span className="jsr-card-title mono ellipsis">{fileDisplayName(f)}</span>
+                            <span className="jsr-card-count js-num">{formatBytes(f.byte_length)}</span>
+                          </div>
+                          <div className="jsr-card-meta js-num">
+                            <span>{f.endpoint_count} ep</span>
+                            <span>·</span>
+                            <span>{f.param_count} p</span>
+                            {f.secret_count > 0 && (
+                              <>
+                                <span>·</span>
+                                <span className="js-sev-high">{f.secret_count} sec</span>
+                              </>
+                            )}
+                            {f.sink_count > 0 && (
+                              <>
+                                <span>·</span>
+                                <span className="js-sev-medium">{f.sink_count} sink</span>
+                              </>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
+              </div>
+            </aside>
+
+            {/* Center Findings Table + Right Source Inspector */}
+            <Split id="js-recon-detail" dir="row" initial={0.64} solo={!inspect}>
+              <div className="col fill jsr-center">
+                {mode !== "scripts" && (
+                  <div className="jsr-subtab-bar">
+                    {mode === "recon" ? (
+                      <div className="row gap-sm">
+                        <button
+                          type="button"
+                          className={`js-subtab ${reconSub === "endpoints" ? "on" : ""}`}
+                          onClick={() => setReconSub("endpoints")}
+                        >
+                          Endpoints <span className="js-num muted">({aggEndpoints.length})</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`js-subtab ${reconSub === "params" ? "on" : ""}`}
+                          onClick={() => setReconSub("params")}
+                        >
+                          Parameters{" "}
+                          <span className="js-num muted">
+                            ({aggParams.length}
+                            {specialParamCount > 0 ? ` · ${specialParamCount}★` : ""})
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`js-subtab ${reconSub === "words" ? "on" : ""}`}
+                          onClick={() => setReconSub("words")}
+                        >
+                          Words <span className="js-num muted">({words.length})</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`js-subtab ${reconSub === "sourcemaps" ? "on" : ""}`}
+                          onClick={() => setReconSub("sourcemaps")}
+                        >
+                          Source Maps <span className="js-num muted">({sourcemaps.length})</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="row gap-sm">
+                        <button
+                          type="button"
+                          className={`js-subtab ${secSub === "all" ? "on" : ""}`}
+                          onClick={() => setSecSub("all")}
+                        >
+                          All <span className="js-num muted">({secCounts.all})</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`js-subtab ${secSub === "secret" ? "on" : ""}`}
+                          onClick={() => setSecSub("secret")}
+                        >
+                          Secrets <span className="js-num muted">({secCounts.secret})</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`js-subtab ${secSub === "cloud_sub" ? "on" : ""}`}
+                          onClick={() => setSecSub("cloud_sub")}
+                        >
+                          Cloud &amp; Subdomains <span className="js-num muted">({secCounts.cloudSub})</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`js-subtab ${secSub === "dom_sink" ? "on" : ""}`}
+                          onClick={() => setSecSub("dom_sink")}
+                        >
+                          DOM Sinks <span className="js-num muted">({secCounts.domSink})</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`js-subtab ${secSub === "postmessage" ? "on" : ""}`}
+                          onClick={() => setSecSub("postmessage")}
+                        >
+                          postMessage <span className="js-num muted">({secCounts.postMsg})</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
-                </div>
-                <div className="fill">
-                  <DataTable
-                    rows={visibleFiles}
-                    columns={fileColumns}
-                    rowKey={(r) => r.id}
-                    selected={selectedFileId}
-                    initialSort={{ key: "endpoints", desc: true }}
-                    onSelect={(r) => setSelectedFileId(selectedFileId === r.id ? null : r.id)}
-                    onContextMenu={(r, e) => {
-                      e.preventDefault();
-                      open(e, [
-                        { label: "Send JS Request to Replay", action: () => sendJsHistoryToReplay(r.history_id) },
-                        ...organiserMenuItems(app.organiser.collections, (colId) => sendJsHistoryToOrganiser(r.history_id, colId)),
-                        {
-                          label: "Copy JS URL",
-                          action: () => {
-                            navigator.clipboard.writeText(r.url);
-                            app.toast("Copied JS URL");
-                          },
-                        },
-                        ...(r.referer
-                          ? [
-                              {
-                                label: "Copy Referer URL",
-                                action: () => {
-                                  navigator.clipboard.writeText(r.referer!);
-                                  app.toast("Copied Referer URL");
-                                },
-                              },
-                            ]
-                          : []),
-                        { label: "Re-scan This Script", action: () => runScan(false, r.history_id) },
-                      ]);
-                    }}
-                    empty={<div className="empty">No JS files for this domain.</div>}
-                  />
-                </div>
+                )}
+
+                <div className="fill">{renderCenterTable()}</div>
               </div>
 
-              {/* Bottom Pane: Extracted Results + Prettified Code Drawer */}
-              <div className="col fill">
-                <div className="pane-head js-bottom-head">
-                  {mode === "recon" ? (
-                    <div className="row gap">
-                      <button className={`js-subtab ${reconSub === "endpoints" ? "on" : ""}`} onClick={() => setReconSub("endpoints")}>
-                        Endpoints <span className="js-num muted">({aggEndpoints.length})</span>
-                      </button>
-                      <button className={`js-subtab ${reconSub === "params" ? "on" : ""}`} onClick={() => setReconSub("params")}>
-                        Parameters <span className="js-num muted">({aggParams.length}{specialParamCount > 0 ? ` · ${specialParamCount} special` : ""})</span>
-                      </button>
-                      <button className={`js-subtab ${reconSub === "words" ? "on" : ""}`} onClick={() => setReconSub("words")}>
-                        Words <span className="js-num muted">({words.length})</span>
-                      </button>
-                      <button className={`js-subtab ${reconSub === "sourcemaps" ? "on" : ""}`} onClick={() => setReconSub("sourcemaps")}>
-                        Source Maps <span className="js-num muted">({sourcemaps.length})</span>
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="row gap">
-                      <button className={`js-subtab ${secSub === "all" ? "on" : ""}`} onClick={() => setSecSub("all")}>
-                        All <span className="js-num muted">({secCounts.all})</span>
-                      </button>
-                      <button className={`js-subtab ${secSub === "secret" ? "on" : ""}`} onClick={() => setSecSub("secret")}>
-                        Secrets <span className="js-num muted">({secCounts.secret})</span>
-                      </button>
-                      <button className={`js-subtab ${secSub === "cloud_sub" ? "on" : ""}`} onClick={() => setSecSub("cloud_sub")}>
-                        Cloud &amp; Subdomains <span className="js-num muted">({secCounts.cloudSub})</span>
-                      </button>
-                      <button className={`js-subtab ${secSub === "dom_sink" ? "on" : ""}`} onClick={() => setSecSub("dom_sink")}>
-                        DOM Sinks <span className="js-num muted">({secCounts.domSink})</span>
-                      </button>
-                      <button className={`js-subtab ${secSub === "postmessage" ? "on" : ""}`} onClick={() => setSecSub("postmessage")}>
-                        postMessage <span className="js-num muted">({secCounts.postMsg})</span>
+              {/* Right Detail Inspector */}
+              <aside className="col fill jsr-inspector" aria-label="JS source context inspector">
+                {inspect && (
+                  <>
+                    <div className="jsr-inspector-head">
+                      <div className="col grow" style={{ minWidth: 0 }}>
+                        <span className="jsr-inspector-title mono ellipsis" title={inspect.title}>
+                          {inspect.title}
+                        </span>
+                        <span className="small muted ellipsis">{inspect.subtitle}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-btn tiny"
+                        onClick={() => setInspect(null)}
+                        aria-label="Close inspector"
+                      >
+                        ×
                       </button>
                     </div>
-                  )}
-                  <span className="muted small">
-                    {selectedFileId != null ? "Showing selected JS file" : selectedHost ? `Aggregated across ${selectedHost}` : "Aggregated across all domains"}
-                  </span>
-                </div>
 
-                <div className="fill">
-                  <Split id="js-recon-detail" dir="row" initial={0.62} solo={!inspect}>
-                    <div className="col fill">{renderBottomTable()}</div>
+                    <div className="jsr-inspector-meta">
+                      {inspect.detailNote && <div className="small">{inspect.detailNote}</div>}
 
-                    {/* Prettified Code Context Drawer */}
-                    <div className="col fill js-drawer">
-                      {inspect && (
-                        <>
-                          <div className="pane-head">
-                            <span className="ellipsis mono" title={inspect.title}>{inspect.title}</span>
-                            <button className="btn small" onClick={() => setInspect(null)} aria-label="Close code context">
-                              ×
+                      {inspect.rawValue && (
+                        <div className="jsr-inspector-val">
+                          <code className="mono ellipsis grow">
+                            {inspect.isSecret && !revealSecret ? "••••••••••••••••••••" : inspect.rawValue}
+                          </code>
+                          {inspect.isSecret && (
+                            <button type="button" className="btn small" onClick={() => setRevealSecret((v) => !v)}>
+                              {revealSecret ? "Hide" : "Reveal"}
                             </button>
-                          </div>
-                          <div className="js-drawer-meta">
-                            <div className="small muted">{inspect.subtitle}</div>
-                            {inspect.detailNote && <div className="small">{inspect.detailNote}</div>}
-                            {inspect.rawValue && (
-                              <div className="row gap js-val-row">
-                                <code className="mono ellipsis grow">
-                                  {inspect.isSecret && !revealSecret ? "••••••••••••••••••••" : inspect.rawValue}
-                                </code>
-                                {inspect.isSecret && (
-                                  <button className="btn small" onClick={() => setRevealSecret((v) => !v)}>
-                                    {revealSecret ? "Hide" : "Reveal"}
-                                  </button>
-                                )}
-                                <button
-                                  className="btn small"
-                                  onClick={() => {
-                                    navigator.clipboard.writeText(inspect.rawValue);
-                                    app.toast("Copied value");
-                                  }}
-                                >
-                                  Copy
-                                </button>
-                              </div>
-                            )}
-                            {contextData && (
-                              <div className="small muted ellipsis" title={contextData.url}>
-                                Origin: <span className="mono">{contextData.url}</span>
-                                {contextData.referer ? (
-                                  <>
-                                    {" · "}Referer: <span className="mono">{contextData.referer}</span>
-                                  </>
-                                ) : null}
-                              </div>
-                            )}
-                            <div className="row gap">
-                              {inspect.endpointForReplay && (
-                                <button className="btn small primary" onClick={() => sendEndpointToReplay(inspect.endpointForReplay!)}>
-                                  Send to Replay
-                                </button>
-                              )}
-                              {contextData && (
-                                <button className="btn small" onClick={() => sendJsHistoryToReplay(contextData.history_id)}>
-                                  Open JS in Replay
-                                </button>
-                              )}
-                              {inspect.findingId != null && (
-                                <button className="btn small" onClick={() => app.openFinding(inspect.findingId!)}>
-                                  Open in Findings
-                                </button>
-                              )}
-                            </div>
-                          </div>
-
-                          {inspect.sourcemapSources?.length ? (
-                            <div className="js-code-box fill">
-                              <div className="small muted" style={{ padding: "6px 10px" }}>
-                                Reconstructed source files ({inspect.sourcemapSources.length}):
-                              </div>
-                              {inspect.sourcemapSources.map((s) => (
-                                <div key={s} className="js-code-line">
-                                  <span className="js-code-text mono">{s}</span>
-                                </div>
-                              ))}
-                            </div>
-                          ) : (
-                            <div className="js-code-box fill">
-                              {contextLoading ? (
-                                <div className="empty">Formatting JS context…</div>
-                              ) : contextData?.lines.length ? (
-                                contextData.lines.map((line) => (
-                                  <div key={line.num} className={`js-code-line ${line.is_match ? "match" : ""}`}>
-                                    <span className="js-code-num js-num">{line.num}</span>
-                                    <span className="js-code-text mono">{line.text}</span>
-                                  </div>
-                                ))
-                              ) : (
-                                <div className="empty">Source body unavailable for this entry.</div>
-                              )}
-                            </div>
                           )}
-                        </>
+                          <button
+                            type="button"
+                            className="btn small"
+                            onClick={() => {
+                              navigator.clipboard.writeText(inspect.rawValue);
+                              app.toast("Copied value");
+                            }}
+                          >
+                            Copy
+                          </button>
+                        </div>
                       )}
+
+                      {contextData && (
+                        <div className="small muted ellipsis" title={contextData.url}>
+                          Source: <span className="mono">{contextData.url}</span>
+                          {contextData.referer ? (
+                            <>
+                              {" · "}Referer: <span className="mono">{contextData.referer}</span>
+                            </>
+                          ) : null}
+                        </div>
+                      )}
+
+                      <div className="row gap-sm" style={{ flexWrap: "wrap" }}>
+                        {inspect.endpointForReplay && (
+                          <button
+                            type="button"
+                            className="btn small primary"
+                            onClick={() => sendEndpointToReplay(inspect.endpointForReplay!)}
+                          >
+                            Send to Replay
+                          </button>
+                        )}
+                        {(contextData?.history_id ?? inspect.historyId) != null && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn small"
+                              onClick={() => sendJsHistoryToReplay((contextData?.history_id ?? inspect.historyId)!)}
+                            >
+                              Open JS in Replay
+                            </button>
+                            <button
+                              type="button"
+                              className="btn small"
+                              onClick={() => sendJsHistoryToOrganiser((contextData?.history_id ?? inspect.historyId)!)}
+                            >
+                              Send to Organiser
+                            </button>
+                          </>
+                        )}
+                        {inspect.findingId != null && (
+                          <button type="button" className="btn small" onClick={() => app.openFinding(inspect.findingId!)}>
+                            Open in Findings
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </Split>
-                </div>
-              </div>
+
+                    {inspect.sourcemapSources?.length ? (
+                      <div className="js-code-box fill">
+                        <div className="small muted" style={{ padding: "8px 10px" }}>
+                          Reconstructed source files ({inspect.sourcemapSources.length}):
+                        </div>
+                        {inspect.sourcemapSources.map((s) => (
+                          <div key={s} className="js-code-line">
+                            <span className="js-code-text mono">{s}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="js-code-box fill">
+                        {contextLoading ? (
+                          <div className="empty">Formatting JS context…</div>
+                        ) : contextData?.lines.length ? (
+                          contextData.lines.map((line) => (
+                            <div key={line.num} className={`js-code-line ${line.is_match ? "match" : ""}`}>
+                              <span className="js-code-num js-num">{line.num}</span>
+                              <span className="js-code-text mono">{line.text}</span>
+                            </div>
+                          ))
+                        ) : (
+                          <div className="empty">Source body unavailable for this entry.</div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+              </aside>
             </Split>
           </Split>
         </div>
@@ -1459,10 +1769,18 @@ export function JsRecon({
       {/* Options Modal */}
       {optionsOpen && (
         <div className="modal-bg" onClick={() => setOptionsOpen(false)}>
-          <div className="modal js-modal" role="dialog" aria-modal="true" aria-label="JS Analyzer Options" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="modal js-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="JS Analyzer Options"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="pane-head">
               <span>JS Analyzer Options (GAP · LinkFinder · JS Miner · Sinks)</span>
-              <button className="btn small" onClick={() => setOptionsOpen(false)}>×</button>
+              <button type="button" className="btn small" onClick={() => setOptionsOpen(false)}>
+                ×
+              </button>
             </div>
             <div className="js-modal-body col gap">
               <div className="label">Active Extractors</div>
@@ -1526,8 +1844,12 @@ export function JsRecon({
               </label>
 
               <div className="row gap" style={{ justifyContent: "flex-end" }}>
-                <button className="btn" onClick={() => setOptionsOpen(false)}>Cancel</button>
-                <button className="btn primary" onClick={saveOptions}>Save &amp; Re-scan</button>
+                <button type="button" className="btn" onClick={() => setOptionsOpen(false)}>
+                  Cancel
+                </button>
+                <button type="button" className="btn primary" onClick={saveOptions}>
+                  Save &amp; Re-scan
+                </button>
               </div>
             </div>
           </div>
@@ -1537,10 +1859,18 @@ export function JsRecon({
       {/* Analyze Local / Pasted JS Modal */}
       {analyzeOpen && (
         <div className="modal-bg" onClick={() => setAnalyzeOpen(false)}>
-          <div className="modal js-modal" role="dialog" aria-modal="true" aria-label="Analyze JavaScript" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="modal js-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Analyze JavaScript"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="pane-head">
               <span>Analyze Local or Pasted JavaScript</span>
-              <button className="btn small" onClick={() => setAnalyzeOpen(false)}>×</button>
+              <button type="button" className="btn small" onClick={() => setAnalyzeOpen(false)}>
+                ×
+              </button>
             </div>
             <div className="js-modal-body col gap">
               <label className="col" style={{ gap: 4 }}>
@@ -1578,11 +1908,13 @@ export function JsRecon({
                 rows={10}
                 value={pasteBody}
                 onChange={(e) => setPasteBody(e.target.value)}
-                placeholder="Paste minified or formatted JavaScript here..."
+                placeholder="Paste minified or formatted JavaScript here…"
               />
               <div className="row gap" style={{ justifyContent: "flex-end" }}>
-                <button className="btn" onClick={() => setAnalyzeOpen(false)}>Cancel</button>
-                <button className="btn primary" disabled={analyzingPaste} onClick={submitAnalyzeScript}>
+                <button type="button" className="btn" onClick={() => setAnalyzeOpen(false)}>
+                  Cancel
+                </button>
+                <button type="button" className="btn primary" disabled={analyzingPaste} onClick={submitAnalyzeScript}>
                   {analyzingPaste ? "Analyzing…" : "Run LinkFinder + GAP + JS Miner + Sinks"}
                 </button>
               </div>

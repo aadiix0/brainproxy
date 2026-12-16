@@ -1412,6 +1412,17 @@ impl Store {
         Ok(())
     }
 
+    /// Moves every currently pending intercept to `state` in one atomic update and returns how many were resolved.
+    pub fn intercept_resolve_all(&self, state: &str, by: Option<&str>) -> Result<usize> {
+        let n = self.conn.execute(
+            "UPDATE intercepts SET state = ?1, resolved_by = ?2,
+                resolved_time = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE state = 'pending'",
+            params![state, by],
+        )?;
+        Ok(n)
+    }
+
     pub fn intercept_list(&self, state: Option<&str>, limit: u32) -> Result<Vec<InterceptEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, time, direction, state, method, url, status, length(original), resolved_time, resolved_by,

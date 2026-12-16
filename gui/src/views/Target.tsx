@@ -23,13 +23,28 @@ import { byText, changeText, narrowedNotice, reviewCommands, sameFlagged, SHOW_S
 import { JsRecon } from "./JsRecon.tsx";
 import { dispatchShowJsRecon, SHOW_JS_RECON } from "./jsRecon.ts";
 import {
+  downloadTextFile,
   hostFromUrl,
   openUrlInBrowser,
+  pickTextFile,
   runPassiveScan,
   SHOW_SITE_MAP_FOCUS,
   updateHostScope,
   type SiteMapFocusDetail,
 } from "../ui/contextTools.ts";
+import { ScopeQuickToggle } from "../ui/ScopeToggle.tsx";
+import {
+  dispatchScopeChanged,
+  effectiveRules,
+  explainUrlScope,
+  exportBurpScopeJson,
+  normalizeTargetScope,
+  parseImportedScopeFile,
+  parseUrlToScopeRule,
+  type ScopeProtocol,
+  type ScopeRule,
+  type TargetScopeData,
+} from "./scopeMatcher.ts";
 import type { JsFileRecord, JsFindingItem } from "./jsReconEngine.ts";
 import { ORGANISER_COLORS } from "./organiser.ts";
 import { pwnfoxRowClass } from "./pwnfox";
@@ -453,9 +468,45 @@ function SiteMap({
   const needsDeep =
     filterNeedsDeepColumns(siteMapFilter) || (filterModalOpen && modalDraftFilter != null && filterNeedsDeepColumns(modalDraftFilter));
 
+  const pollCacheRef = useRef<{
+    project: string;
+    fingerprint: string;
+    data: { candidates: SiteMapCandidateRow[]; findings: FindingAggRow[]; deep: boolean };
+  } | null>(null);
+
   const [pollData] = usePoll<{ candidates: SiteMapCandidateRow[]; findings: FindingAggRow[]; deep: boolean }>(
-    () =>
-      Promise.all([
+    async () => {
+      // Cheap O(1) aggregate check avoids re-serializing tens of thousands of history rows & bodies
+      // every 4 seconds when nothing in the database changed.
+      const fpRes = await run<{
+        rows?: Array<{
+          h_max: number;
+          h_cnt: number;
+          h_ans: number;
+          h_note: string;
+          h_tags: string;
+          f_max: number;
+          f_cnt: number;
+        }>;
+      }>([
+        "query",
+        "SELECT coalesce(max(id), 0) AS h_max, count(*) AS h_cnt, coalesce(sum(CASE WHEN status IS NOT NULL THEN 1 ELSE 0 END), 0) AS h_ans, coalesce(max(note_changed_at), '') AS h_note, coalesce(max(tags_changed_at), '') AS h_tags, (SELECT coalesce(max(id), 0) FROM findings) AS f_max, (SELECT count(*) FROM findings WHERE state NOT IN ('false_positive', 'removed')) AS f_cnt FROM history",
+        "--shape",
+        "objects",
+      ]).catch(() => null);
+      const r = fpRes?.rows?.[0];
+      const fp = r
+        ? `${r.h_max}:${r.h_cnt}:${r.h_ans}:${r.h_note}:${r.h_tags}:${r.f_max}:${r.f_cnt}:${needsDeep ? 1 : 0}`
+        : "";
+      if (
+        fp &&
+        pollCacheRef.current &&
+        pollCacheRef.current.project === app.project &&
+        pollCacheRef.current.fingerprint === fp
+      ) {
+        return pollCacheRef.current.data;
+      }
+      const [candidates, findings] = await Promise.all([
         run<{ rows: SiteMapCandidateRow[] }>([
           "query",
           needsDeep ? CANDIDATES_DEEP_SQL : CANDIDATES_META_SQL,
@@ -467,14 +518,20 @@ function SiteMap({
         run<{ rows: FindingAggRow[] }>(["query", TREE_FINDINGS_SQL, "--limit", "100000"])
           .then((d) => d.rows ?? [])
           .catch(() => [] as FindingAggRow[]),
-      ]).then(([candidates, findings]) => ({ candidates, findings, deep: needsDeep })),
+      ]);
+      const data = { candidates, findings, deep: needsDeep };
+      if (fp) {
+        pollCacheRef.current = { project: app.project, fingerprint: fp, data };
+      }
+      return data;
+    },
     4000,
     active,
   );
 
   const filterEval = useMemo(
-    () => evaluateSiteMapFilterRows(pollData?.candidates ?? [], siteMapFilter),
-    [pollData?.candidates, siteMapFilter],
+    () => evaluateSiteMapFilterRows(pollData?.candidates ?? [], siteMapFilter, app.isUrlInScope),
+    [pollData?.candidates, siteMapFilter, app.isUrlInScope],
   );
 
   const previewStats = useMemo(() => {
@@ -486,7 +543,7 @@ function SiteMap({
     if (draftNeedsDeep && !pollData?.deep) {
       return { matched: 0, total: pollData?.candidates.length ?? 0, loading: true, error: null, runtimeErrors: 0 };
     }
-    const res = evaluateSiteMapFilterRows(pollData?.candidates ?? [], targetFilter);
+    const res = evaluateSiteMapFilterRows(pollData?.candidates ?? [], targetFilter, app.isUrlInScope);
     return {
       matched: res.matched.length,
       total: res.total,
@@ -494,7 +551,7 @@ function SiteMap({
       error: res.error,
       runtimeErrors: res.runtimeErrors,
     };
-  }, [filterModalOpen, modalDraftFilter, siteMapFilter, pollData, filterEval]);
+  }, [filterModalOpen, modalDraftFilter, siteMapFilter, pollData, filterEval, app.isUrlInScope]);
 
   const treeRows = useMemo<TreeRow[]>(() => {
     const findingMap = new Map<string, { risk: number | null; issues: number | null }>();
@@ -1391,6 +1448,7 @@ function SiteMap({
   const contentsBody = (
     <Split id="sitemap-detail" dir="col" initial={0.42}>
         <DataTable
+          id="sitemap-contents"
           rows={rows}
           columns={columns}
           rowKey={(r) => r.id}
@@ -1876,6 +1934,19 @@ function SiteMap({
                 Reset
               </button>
             )}
+            <ScopeQuickToggle
+              active={siteMapFilter.mode === "settings" && siteMapFilter.settings.onlyInScope}
+              onToggle={() =>
+                persistSiteMapFilter({
+                  ...siteMapFilter,
+                  mode: "settings",
+                  settings: {
+                    ...siteMapFilter.settings,
+                    onlyInScope: !(siteMapFilter.mode === "settings" && siteMapFilter.settings.onlyInScope),
+                  },
+                })
+              }
+            />
           </>,
           headerSlot,
         )}
@@ -2073,10 +2144,7 @@ interface Engagement {
   rule: string;
 }
 
-interface ProxyScope {
-  include: string[];
-  exclude: string[];
-  record_out_of_scope: boolean;
+interface ProxyScope extends TargetScopeData {
   /** The latest changes to the scope and the pass-through list, newest first. */
   recording_changes?: RecordingChange[];
   narrowed_by_agent?: RecordingChange[];
@@ -2086,6 +2154,7 @@ interface ProxyScope {
 interface CheckResult {
   engagement: { port: number; allowed: boolean; reason?: string; addresses?: string[] }[] | string;
   proxy: boolean | string;
+  localReason?: string;
 }
 
 /** Fired after `engagement start` so the header chips reload. */
@@ -2093,42 +2162,98 @@ export const ENGAGEMENT_CHANGED = "engagement-changed";
 
 const lines = (s: string) => s.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
 
+interface RuleModalState {
+  list: "include" | "exclude";
+  index: number | null; // null = adding new
+  rule: ScopeRule;
+  prefixUrl: string;
+}
+
 function Scope({ active }: { active: boolean }) {
   const app = useApp();
   const [eng, refreshEng] = usePoll<Engagement>(() => run(["engagement", "show"]), 10000, active);
   const [scope, setScope] = useState<ProxyScope | null>(null);
-  const [edit, setEdit] = useState({ include: "", exclude: "", record: false });
+  const [includeRules, setIncludeRules] = useState<ScopeRule[]>([]);
+  const [excludeRules, setExcludeRules] = useState<ScopeRule[]>([]);
+  const [advanced, setAdvanced] = useState<boolean>(true);
+  const [recordOutOfScope, setRecordOutOfScope] = useState<boolean>(false);
+  const [selInc, setSelInc] = useState<number | null>(null);
+  const [selExc, setSelExc] = useState<number | null>(null);
+  const [ruleModal, setRuleModal] = useState<RuleModalState | null>(null);
+  const [pasteModal, setPasteModal] = useState<{ list: "include" | "exclude"; value: string } | null>(null);
   const [form, setForm] = useState({ name: "", targets: "", exclude: "", sure: false });
   const [host, setHost] = useState("");
   const [check, setCheck] = useState<CheckResult | null>(null);
+  const [saving, setSaving] = useState(false);
 
-  const loadScope = () =>
-    run<ProxyScope>(["scope", "show"])
-      .then((s) => {
-        setScope(s);
-        setEdit({ include: (s.include ?? []).join("\n"), exclude: (s.exclude ?? []).join("\n"), record: s.record_out_of_scope });
-      })
-      .catch((e) => app.toast(e.message, "error"));
-  // Read again each time it shows, and on the header's notice even when it is showing already:
-  // the change it names came since. Edits not saved yet stay as they are.
-  const dirty = !!scope && (edit.include !== (scope.include ?? []).join("\n") || edit.exclude !== (scope.exclude ?? []).join("\n") || edit.record !== scope.record_out_of_scope);
-  const reload = () => (dirty ? run<ProxyScope>(["scope", "show"]).then(setScope, (e) => app.toast(e.message, "error")) : loadScope());
-  useEffect(() => {
-    if (active) reload();
-  }, [active]);
-  useEffect(() => {
-    window.addEventListener(SHOW_SCOPE, reload);
-    return () => window.removeEventListener(SHOW_SCOPE, reload);
-  }, [dirty]);
+  const hydrateScope = useCallback((raw: ProxyScope) => {
+    const norm = normalizeTargetScope(raw);
+    const eff = effectiveRules(norm);
+    setScope({ ...raw, ...norm });
+    setIncludeRules(eff.includeRules);
+    setExcludeRules(eff.excludeRules);
+    setAdvanced(norm.advanced);
+    setRecordOutOfScope(norm.record_out_of_scope);
+  }, []);
 
-  // Keeps what the agent changed, as it is, and clears the notice. Read again first: if the
-  // agent narrowed something since this was shown, show that instead of approving it unseen.
+  const loadScope = useCallback(
+    () =>
+      run<ProxyScope>(["scope", "show"])
+        .then((s) => hydrateScope(s))
+        .catch((e) => app.toast(e.message, "error")),
+    [hydrateScope, app.toast],
+  );
+
+  useEffect(() => {
+    if (active) void loadScope();
+  }, [active, loadScope]);
+
+  useEffect(() => {
+    const onShow = () => void loadScope();
+    window.addEventListener(SHOW_SCOPE, onShow);
+    return () => window.removeEventListener(SHOW_SCOPE, onShow);
+  }, [loadScope]);
+
+  const persistScope = useCallback(
+    async (
+      nextInc: ScopeRule[],
+      nextExc: ScopeRule[],
+      nextAdv: boolean,
+      nextRecord: boolean,
+      toastMsg?: string,
+    ) => {
+      setIncludeRules(nextInc);
+      setExcludeRules(nextExc);
+      setAdvanced(nextAdv);
+      setRecordOutOfScope(nextRecord);
+      setSaving(true);
+      const payload = {
+        include: [] as string[],
+        exclude: [] as string[],
+        record_out_of_scope: nextRecord,
+        advanced: nextAdv,
+        include_rules: nextInc,
+        exclude_rules: nextExc,
+      };
+      try {
+        await run(["scope", "set", "--rules-json", "-"], { stdin: JSON.stringify(payload) });
+        await loadScope();
+        dispatchScopeChanged();
+        if (toastMsg) app.toast(toastMsg);
+      } catch (e: any) {
+        app.toast(e?.message ?? "Failed to save scope", "error");
+      } finally {
+        setSaving(false);
+      }
+    },
+    [loadScope, app.toast],
+  );
+
   const markReviewed = async () => {
     try {
       const fresh = await run<ProxyScope>(["scope", "show"]);
       if (!sameFlagged(scope?.narrowed_by_agent, fresh.narrowed_by_agent)) {
-        setScope(fresh);
-        if (!dirty) setEdit({ include: (fresh.include ?? []).join("\n"), exclude: (fresh.exclude ?? []).join("\n"), record: fresh.record_out_of_scope });
+        hydrateScope(fresh);
         app.toast("What the agent changed has changed since this was shown. Nothing was kept: check the notice again.", "error");
         return;
       }
@@ -2140,17 +2265,14 @@ function Scope({ active }: { active: boolean }) {
     }
   };
 
-  // Keeps the agent's routing changes as they are and clears their notice, read again first in
-  // the same way. `connection review` is the person's word; an agent can't run it.
   const markRoutingReviewed = async () => {
     try {
       const fresh = await run<ProxyScope>(["scope", "show"]);
       if (!sameFlagged(scope?.routing_changed_by_agent, fresh.routing_changed_by_agent)) {
-        setScope(fresh);
+        hydrateScope(fresh);
         app.toast("What the agent changed has changed since this was shown. Nothing was kept: check the notice again.", "error");
         return;
       }
-      // Only what was shown: one the agent made since is refused, not approved unseen.
       await run(["connection", "review", ...(fresh.routing_changed_by_agent ?? []).map((c) => `--seen=${c.time}`)]);
       await loadScope();
     } catch (e: any) {
@@ -2158,22 +2280,183 @@ function Scope({ active }: { active: boolean }) {
     }
   };
 
-  const scopeCmd = async (args: string[]) => {
+  const openAddModal = (list: "include" | "exclude") => {
+    setRuleModal({
+      list,
+      index: null,
+      rule: { enabled: true, protocol: "any", host: "", port: "", file: "" },
+      prefixUrl: "",
+    });
+  };
+
+  const openEditModal = (list: "include" | "exclude", idx: number) => {
+    const arr = list === "include" ? includeRules : excludeRules;
+    const target = arr[idx];
+    if (!target) return;
+    setRuleModal({
+      list,
+      index: idx,
+      rule: { ...target },
+      prefixUrl: "",
+    });
+  };
+
+  const commitRuleModal = () => {
+    if (!ruleModal) return;
+    let rule = ruleModal.rule;
+    if (!advanced && ruleModal.prefixUrl.trim()) {
+      const parsed = parseUrlToScopeRule(ruleModal.prefixUrl, true);
+      if (!parsed) {
+        app.toast("Enter a valid URL or hostname", "error");
+        return;
+      }
+      rule = { ...parsed, enabled: rule.enabled };
+    } else if (!rule.host.trim() && !rule.file.trim() && !rule.port.trim()) {
+      app.toast("Enter at least a Host / IP range, Port, or File pattern", "error");
+      return;
+    }
+    const isInc = ruleModal.list === "include";
+    const cur = isInc ? includeRules : excludeRules;
+    const next =
+      ruleModal.index == null
+        ? [...cur, rule]
+        : cur.map((r, i) => (i === ruleModal.index ? rule : r));
+    setRuleModal(null);
+    void persistScope(
+      isInc ? next : includeRules,
+      isInc ? excludeRules : next,
+      advanced,
+      recordOutOfScope,
+    );
+  };
+
+  const toggleRuleEnabled = (list: "include" | "exclude", idx: number) => {
+    const isInc = list === "include";
+    const cur = isInc ? includeRules : excludeRules;
+    const next = cur.map((r, i) => (i === idx ? { ...r, enabled: !r.enabled } : r));
+    void persistScope(
+      isInc ? next : includeRules,
+      isInc ? excludeRules : next,
+      advanced,
+      recordOutOfScope,
+    );
+  };
+
+  const removeRule = (list: "include" | "exclude", idx: number | null) => {
+    if (idx == null) return;
+    const isInc = list === "include";
+    const cur = isInc ? includeRules : excludeRules;
+    const next = cur.filter((_, i) => i !== idx);
+    if (isInc) setSelInc(next.length ? Math.min(idx, next.length - 1) : null);
+    else setSelExc(next.length ? Math.min(idx, next.length - 1) : null);
+    void persistScope(
+      isInc ? next : includeRules,
+      isInc ? excludeRules : next,
+      advanced,
+      recordOutOfScope,
+    );
+  };
+
+  const pasteUrlTo = async (list: "include" | "exclude") => {
     try {
-      await run(["scope", ...args]);
+      const clip = (await navigator.clipboard.readText()).trim();
+      if (clip && (clip.includes("://") || /^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?(\/|$)/i.test(clip))) {
+        const parsed = parseUrlToScopeRule(clip, true);
+        if (parsed) {
+          const isInc = list === "include";
+          void persistScope(
+            isInc ? [...includeRules, parsed] : includeRules,
+            isInc ? excludeRules : [...excludeRules, parsed],
+            advanced,
+            recordOutOfScope,
+            `Added ${clip} to ${list} scope`,
+          );
+          return;
+        }
+      }
+    } catch {
+      // Clipboard read blocked — fall back to clean modal input
+    }
+    setPasteModal({ list, value: "" });
+  };
+
+  const commitPasteModal = () => {
+    if (!pasteModal) return;
+    const rawLines = pasteModal.value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const parsedRules = rawLines
+      .map((l) => parseUrlToScopeRule(l, true))
+      .filter((r): r is ScopeRule => r !== null);
+    if (parsedRules.length === 0) {
+      app.toast("Enter a valid URL or host (e.g. https://app.example.com/api)", "error");
+      return;
+    }
+    const isInc = pasteModal.list === "include";
+    setPasteModal(null);
+    void persistScope(
+      isInc ? [...includeRules, ...parsedRules] : includeRules,
+      isInc ? excludeRules : [...excludeRules, ...parsedRules],
+      advanced,
+      recordOutOfScope,
+      `Added ${parsedRules.length} rule${parsedRules.length === 1 ? "" : "s"} to ${pasteModal.list} scope`,
+    );
+  };
+
+  const loadRulesFromFile = async (list: "include" | "exclude") => {
+    const content = await pickTextFile();
+    if (!content) return;
+    const parsed = parseImportedScopeFile(content, list, true);
+    const total = parsed.include.length + parsed.exclude.length;
+    if (total === 0) {
+      app.toast("No valid Burp scope rules or URLs found in file", "error");
+      return;
+    }
+    const nextInc = [...includeRules, ...parsed.include];
+    const nextExc = [...excludeRules, ...parsed.exclude];
+    const nextAdv = parsed.advanced ?? advanced;
+    void persistScope(
+      nextInc,
+      nextExc,
+      nextAdv,
+      recordOutOfScope,
+      `Loaded ${total} scope rule${total === 1 ? "" : "s"}`,
+    );
+  };
+
+  const exportScopeJson = () => {
+    const json = exportBurpScopeJson({
+      include: [],
+      exclude: [],
+      record_out_of_scope: recordOutOfScope,
+      advanced,
+      include_rules: includeRules,
+      exclude_rules: excludeRules,
+    });
+    downloadTextFile("brainproxy-scope.json", json);
+    app.toast("Exported Burp-compatible scope JSON");
+  };
+
+  const clearAllRules = async () => {
+    if (
+      !(await confirm(
+        "Clear all target scope rules?",
+        "This removes every Include and Exclude rule so all hosts are treated as in-scope.",
+        "Clear all",
+        "Cancel",
+      ))
+    ) {
+      return;
+    }
+    try {
+      await run(["scope", "clear"]);
+      setSelInc(null);
+      setSelExc(null);
       await loadScope();
+      dispatchScopeChanged();
+      app.toast("Cleared target scope rules");
     } catch (e: any) {
       app.toast(e.message, "error");
     }
   };
-
-  const save = () =>
-    scopeCmd([
-      "set",
-      ...lines(edit.include).map((p) => `--include=${p}`),
-      ...lines(edit.exclude).map((p) => `--exclude=${p}`),
-      ...(edit.record ? ["--record-out-of-scope"] : []),
-    ]);
 
   const start = async () => {
     const rawTargets = lines(form.targets);
@@ -2198,125 +2481,200 @@ function Scope({ active }: { active: boolean }) {
   const runCheck = async () => {
     const h = host.trim();
     if (!h) return;
+    const local = explainUrlScope(h, {
+      include: [],
+      exclude: [],
+      record_out_of_scope: recordOutOfScope,
+      advanced,
+      include_rules: includeRules,
+      exclude_rules: excludeRules,
+    });
+    const hostForEng = h.includes("://") ? hostFromUrl(h) ?? h : h;
     const [e, p] = await Promise.all([
-      run<{ results?: { port: number; allowed: boolean; reason?: string }[] }>(["engagement", "check", "--", h]).then((d) => d.results ?? [], (x) => String(x.message)),
-      run<{ in_scope: boolean }>(["scope", "check", "--", h.replace(/:\d+$/, "")]).then((d) => d.in_scope, (x) => String(x.message)),
+      run<{ results?: { port: number; allowed: boolean; reason?: string }[] }>(["engagement", "check", "--", hostForEng]).then(
+        (d) => d.results ?? [],
+        (x) => String(x.message),
+      ),
+      run<{ in_scope: boolean }>(["scope", "check", "--", h]).then(
+        (d) => d.in_scope,
+        (x) => String(x.message),
+      ),
     ]);
-    setCheck({ engagement: e, proxy: p });
+    setCheck({ engagement: e, proxy: p, localReason: local.reason });
   };
+
+  const renderRuleTable = (
+    list: "include" | "exclude",
+    title: string,
+    rules: ScopeRule[],
+    selectedIdx: number | null,
+    onSelect: (idx: number | null) => void,
+  ) => (
+    <section className="burp-scope-section">
+      <div className="burp-scope-sec-head">
+        <h4>{title}</h4>
+        <span className="muted small tabular">
+          {rules.filter((r) => r.enabled).length} / {rules.length} active
+        </span>
+      </div>
+      <div className="burp-scope-grid">
+        <div className="burp-scope-actions">
+          <button type="button" className="btn small" onClick={() => openAddModal(list)}>
+            Add
+          </button>
+          <button
+            type="button"
+            className="btn small"
+            disabled={selectedIdx == null || !rules[selectedIdx]}
+            onClick={() => selectedIdx != null && openEditModal(list, selectedIdx)}
+          >
+            Edit
+          </button>
+          <button
+            type="button"
+            className="btn small"
+            disabled={selectedIdx == null || !rules[selectedIdx]}
+            onClick={() => removeRule(list, selectedIdx)}
+          >
+            Remove
+          </button>
+          <button type="button" className="btn small" onClick={() => void pasteUrlTo(list)}>
+            Paste URL
+          </button>
+          <button type="button" className="btn small" onClick={() => void loadRulesFromFile(list)}>
+            Load …
+          </button>
+        </div>
+        <div
+          className="burp-scope-table-wrap"
+          tabIndex={0}
+          onKeyDown={(ev) => {
+            if ((ev.key === "Delete" || ev.key === "Backspace") && selectedIdx != null) {
+              ev.preventDefault();
+              removeRule(list, selectedIdx);
+            } else if (ev.key === "Enter" && selectedIdx != null) {
+              ev.preventDefault();
+              openEditModal(list, selectedIdx);
+            }
+          }}
+        >
+          <table className="burp-scope-table">
+            <thead>
+              <tr>
+                <th style={{ width: 66 }}>Enabled</th>
+                <th style={{ width: 82 }}>Protocol</th>
+                <th>Host / IP range</th>
+                <th style={{ width: 86 }}>Port</th>
+                <th>File</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rules.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="burp-scope-empty">
+                    {list === "include"
+                      ? "No include rules — all traffic is currently treated as in-scope. Click Add or Paste URL to scope your target."
+                      : "No exclude rules."}
+                  </td>
+                </tr>
+              ) : (
+                rules.map((r, idx) => (
+                  <tr
+                    key={`${list}-${idx}`}
+                    className={`${selectedIdx === idx ? "selected" : ""}${!r.enabled ? " disabled-row" : ""}`}
+                    onClick={() => onSelect(idx)}
+                    onDoubleClick={() => openEditModal(list, idx)}
+                  >
+                    <td className="center" onClick={(ev) => ev.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={r.enabled}
+                        aria-label={`Enable ${list} rule ${idx + 1}`}
+                        onChange={() => toggleRuleEnabled(list, idx)}
+                      />
+                    </td>
+                    <td>{r.protocol === "any" ? "Any" : r.protocol.toUpperCase()}</td>
+                    <td className="mono ellipsis">{r.host || <span className="muted">Any</span>}</td>
+                    <td className="mono">{r.port || ""}</td>
+                    <td className="mono ellipsis">{r.file || ""}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  );
 
   const e = eng?.engagement;
   return (
-    <div className="detail tg-scope">
-      <h3>Engagement scope</h3>
-      {eng == null ? null : e ? (
-        <>
-          <p className="muted small">Write-once: every request brainproxy sends must match it. It can never be changed for this project.</p>
-          <dl className="facts">
-            {e.name && (
-              <>
-                <dt>Name</dt>
-                <dd>{e.name}</dd>
-              </>
-            )}
-            <dt>Targets</dt>
-            <dd className="mono">{(e.include ?? []).join(", ")}</dd>
-            {(e.exclude ?? []).length > 0 && (
-              <>
-                <dt>Excluded</dt>
-                <dd className="mono">{(e.exclude ?? []).join(", ")}</dd>
-              </>
-            )}
-            {eng.system_file && (
-              <>
-                <dt>System scope</dt>
-                <dd className="mono">{eng.system_file}</dd>
-              </>
-            )}
-          </dl>
-        </>
-      ) : (
-        <div className="tg-form">
-          <p className="error">No engagement yet: nothing can be sent until the targets are set.</p>
-          <label className="label">Name (optional)</label>
-          <input className="input" value={form.name} onChange={(ev) => setForm({ ...form, name: ev.target.value })} placeholder="ACME external test" />
-          <div className="row spread" style={{ alignItems: "center", marginBottom: 6 }}>
-            <label className="label" style={{ margin: 0 }}>Targets, one per line</label>
-            <div className="row gap">
-              <button
-                type="button"
-                className="btn small"
-                onClick={() => setForm((f) => ({ ...f, targets: "0.0.0.0/0\nlocalhost" }))}
-                title="Allow all Internet and local web traffic (Burp Suite mode)"
-              >
-                Allow all (0.0.0.0/0)
-              </button>
-              <button
-                type="button"
-                className="btn small"
-                onClick={() => setForm((f) => ({ ...f, targets: "" }))}
-                title="Clear targets"
-              >
-                Clear
+    <div className="detail tg-scope burp-scope-page">
+      {eng != null && !e && (
+        <div className="burp-scope-banner">
+          <div className="tg-form">
+            <p className="error">No engagement yet: nothing can be sent until initial targets are enabled.</p>
+            <label className="label">Name (optional)</label>
+            <input className="input" value={form.name} onChange={(ev) => setForm({ ...form, name: ev.target.value })} placeholder="ACME external test" />
+            <div className="row spread" style={{ alignItems: "center", marginBottom: 6 }}>
+              <label className="label" style={{ margin: 0 }}>Targets, one per line</label>
+              <div className="row gap">
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => setForm((f) => ({ ...f, targets: "0.0.0.0/0\nlocalhost" }))}
+                  title="Allow all Internet and local web traffic (Burp Suite mode)"
+                >
+                  Allow all (0.0.0.0/0)
+                </button>
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => setForm((f) => ({ ...f, targets: "" }))}
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+            <textarea className="input code tg-area" value={form.targets} onChange={(ev) => setForm({ ...form, targets: ev.target.value })} placeholder={"0.0.0.0/0 (allows all traffic, like Burp Suite)\nlocalhost\napp.example.com\n*.example.com"} />
+            <label className="label">Never contact (optional)</label>
+            <textarea className="input code tg-area" value={form.exclude} onChange={(ev) => setForm({ ...form, exclude: ev.target.value })} placeholder="admin.example.com" />
+            <label className="check">
+              <input type="checkbox" checked={form.sure} onChange={(ev) => setForm({ ...form, sure: ev.target.checked })} /> I understand the engagement can never be changed or removed afterwards
+            </label>
+            <div>
+              <button className="btn primary" disabled={!form.sure || !lines(form.targets).length} onClick={start}>
+                Start engagement
               </button>
             </div>
-          </div>
-          <textarea className="input code tg-area" value={form.targets} onChange={(ev) => setForm({ ...form, targets: ev.target.value })} placeholder={"0.0.0.0/0 (allows all traffic, like Burp Suite)\nlocalhost\napp.example.com\n*.example.com"} />
-          <label className="label">Never contact (optional)</label>
-          <textarea className="input code tg-area" value={form.exclude} onChange={(ev) => setForm({ ...form, exclude: ev.target.value })} placeholder="admin.example.com" />
-          <p className="muted small">Forms: 0.0.0.0/0 (all traffic), example.com, *.example.com, 10.0.0.5, 10.0.0.0/24, each optionally with :port.</p>
-          <label className="check">
-            <input type="checkbox" checked={form.sure} onChange={(ev) => setForm({ ...form, sure: ev.target.checked })} /> I understand the engagement can never be changed or removed afterwards
-          </label>
-          <div>
-            <button className="btn primary" disabled={!form.sure || !lines(form.targets).length} onClick={start}>
-              Start engagement
-            </button>
           </div>
         </div>
       )}
 
-      <h3>Check a host</h3>
-      <form
-        className="row gap"
-        onSubmit={(ev) => {
-          ev.preventDefault();
-          runCheck();
-        }}
-      >
-        <input className="input" style={{ width: 280 }} placeholder="host[:port]" value={host} onChange={(ev) => setHost(ev.target.value)} />
-        <button className="btn">Check</button>
-      </form>
-      {check && (
-        <dl className="facts tg-check">
-          <dt>Engagement</dt>
-          <dd>
-            {typeof check.engagement === "string" ? (
-              <span className="s5">{check.engagement}</span>
-            ) : (
-              (Array.isArray(check.engagement) ? check.engagement : []).map((r) => (
-                <div key={r.port}>
-                  <span className={r.allowed ? "s2" : "s5"}>{r.allowed ? "allowed" : "blocked"}</span> port {r.port}
-                  {r.reason && <span className="muted"> · {r.reason}</span>}
-                </div>
-              ))
-            )}
-          </dd>
-          <dt>Proxy recording</dt>
-          <dd>{typeof check.proxy === "string" ? <span className="s5">{check.proxy}</span> : check.proxy ? <span className="s2">in scope</span> : <span className="muted">out of scope</span>}</dd>
-        </dl>
-      )}
+      <div className="burp-scope-header">
+        <div>
+          <h3>Target scope</h3>
+          <p className="muted small">
+            Define which hosts, ports, protocols, and URL paths are in scope for this project. Every In-Scope filter across Traffic, Site map, Organiser, Auth Analyzer, JS Recon, and Feed evaluates these rules live.
+          </p>
+        </div>
+        <div className="row gap">
+          <button type="button" className="btn small" onClick={exportScopeJson} disabled={saving}>
+            Export JSON…
+          </button>
+          {(includeRules.length > 0 || excludeRules.length > 0) && (
+            <button type="button" className="btn small" onClick={() => void clearAllRules()} disabled={saving}>
+              Clear all
+            </button>
+          )}
+        </div>
+      </div>
 
-      <h3>Proxy recording scope</h3>
-      <p className="muted small">
-        Which hosts the proxy intercepts, modifies, and records (Burp Suite-style target scope). Patterns are case-insensitive regexes on host names; empty means everything allowed by the engagement.
-        Traffic outside it still leaves a row with only the request line (a tunnel's row for HTTPS), unless it is recorded too.
-      </p>
       {narrowedNotice(scope?.narrowed_by_agent) && (
         <p className="error">
           {narrowedNotice(scope?.narrowed_by_agent)}
           {"\n"}Saving the scope yourself clears the scope's flag; changing the pass-through list in Settings › Connections
-          clears the pass-through list's. Keeping it as it is clears every flag shown here; the agent putting a setting back as it was clears that one.{" "}
+          clears the pass-through list's.{" "}
           <button className="btn small" onClick={markReviewed}>
             Keep as it is
           </button>
@@ -2325,64 +2683,294 @@ function Scope({ active }: { active: boolean }) {
       {reroutedNotice(scope?.routing_changed_by_agent) && (
         <p className="error">
           {reroutedNotice(scope?.routing_changed_by_agent)}
-          {"\n"}Traffic to these hosts goes through the proxy, address or certificate the agent set (Settings › Connections).
-          Changing that setting yourself clears its flag, and so does the agent putting it back as it was.{" "}
+          {"\n"}Traffic to these hosts goes through the proxy, address or certificate the agent set (Settings › Connections).{" "}
           <button className="btn small" onClick={markRoutingReviewed}>
             Keep as it is
           </button>
         </p>
       )}
-      {scope && (
-        <div className="tg-form">
-          <label className="label">Include, one per line</label>
-          <textarea className="input code tg-area" value={edit.include} onChange={(ev) => setEdit({ ...edit, include: ev.target.value })} placeholder="(everything)" />
-          <label className="label">Exclude, one per line</label>
-          <textarea className="input code tg-area" value={edit.exclude} onChange={(ev) => setEdit({ ...edit, exclude: ev.target.value })} />
-          <label className="check">
-            <input type="checkbox" checked={edit.record} onChange={(ev) => setEdit({ ...edit, record: ev.target.checked })} /> Also record out-of-scope traffic (never intercepted or modified)
-          </label>
-          <div className="row gap">
-            <button className="btn primary" onClick={save}>
-              Save scope
-            </button>
-            <button className="btn" onClick={() => scopeCmd(["clear"])}>
-              Clear
-            </button>
-            <button className="btn" onClick={loadScope}>
-              Revert
-            </button>
+
+      <div className="burp-scope-controls-row">
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={advanced}
+            onChange={(ev) => void persistScope(includeRules, excludeRules, ev.target.checked, recordOutOfScope)}
+          />
+          Use advanced scope control
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={recordOutOfScope}
+            onChange={(ev) => void persistScope(includeRules, excludeRules, advanced, ev.target.checked)}
+          />
+          Also record out-of-scope traffic (never intercepted or modified)
+        </label>
+      </div>
+
+      {renderRuleTable("include", "Include in scope", includeRules, selInc, setSelInc)}
+      {renderRuleTable("exclude", "Exclude from scope", excludeRules, selExc, setSelExc)}
+
+      <section className="burp-scope-section burp-scope-tester">
+        <h4>Test a URL or host</h4>
+        <form
+          className="row gap"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void runCheck();
+          }}
+        >
+          <input
+            className="input"
+            style={{ width: 380, maxWidth: "100%" }}
+            placeholder="https://api.example.com:443/v1/users or host[:port]"
+            value={host}
+            onChange={(ev) => setHost(ev.target.value)}
+          />
+          <button type="submit" className="btn small">
+            Check scope
+          </button>
+        </form>
+        {check && (
+          <dl className="facts tg-check">
+            <dt>Target scope</dt>
+            <dd>
+              {typeof check.proxy === "string" ? (
+                <span className="s5">{check.proxy}</span>
+              ) : check.proxy ? (
+                <span className="s2">In scope</span>
+              ) : (
+                <span className="s4">Out of scope</span>
+              )}
+              {check.localReason && <span className="muted"> · {check.localReason}</span>}
+            </dd>
+            <dt>Network boundary</dt>
+            <dd>
+              {typeof check.engagement === "string" ? (
+                <span className="s5">{check.engagement}</span>
+              ) : (
+                (Array.isArray(check.engagement) ? check.engagement : []).map((r) => (
+                  <span key={r.port} style={{ marginRight: 10 }}>
+                    <span className={r.allowed ? "s2" : "s5"}>{r.allowed ? "allowed" : "blocked"}</span> :{r.port}
+                    {r.reason && <span className="muted"> ({r.reason})</span>}
+                  </span>
+                ))
+              )}
+            </dd>
+          </dl>
+        )}
+      </section>
+
+      {!!scope?.recording_changes?.length && (
+        <details className="burp-scope-disclosure">
+          <summary>Scope &amp; recording audit log ({scope.recording_changes.length})</summary>
+          <div className="burp-scope-disclosure-body">
+            <table className="set-table">
+              <thead>
+                <tr>
+                  <th>When</th>
+                  <th>By</th>
+                  <th>Change</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {(scope.recording_changes ?? []).map((c, i) => (
+                  <tr key={i}>
+                    <td>{new Date(c.time).toLocaleString()}</td>
+                    <td>{byText(c.by)}</td>
+                    <td className="mono">{changeText(c)}</td>
+                    <td>{c.narrowed && <span className={c.by === "mcp" ? "s5" : "muted"}>narrowed recording</span>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
+
+      {e && (
+        <details className="burp-scope-disclosure">
+          <summary>Advanced: Engagement network boundary</summary>
+          <div className="burp-scope-disclosure-body">
+            <p className="muted small">
+              Safety boundary configured when this project was created. Proxy traffic is filtered by Target scope rules above; this boundary only restricts raw outbound sockets.
+            </p>
+            <dl className="facts">
+              {e.name && (
+                <>
+                  <dt>Name</dt>
+                  <dd>{e.name}</dd>
+                </>
+              )}
+              <dt>Allowed networks</dt>
+              <dd className="mono">{(e.include ?? []).join(", ")}</dd>
+              {(e.exclude ?? []).length > 0 && (
+                <>
+                  <dt>Never contact</dt>
+                  <dd className="mono">{(e.exclude ?? []).join(", ")}</dd>
+                </>
+              )}
+              {eng?.system_file && (
+                <>
+                  <dt>System policy</dt>
+                  <dd className="mono">{eng.system_file}</dd>
+                </>
+              )}
+            </dl>
+          </div>
+        </details>
+      )}
+
+      {ruleModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={ruleModal.index == null ? "Add scope rule" : "Edit scope rule"}
+          onMouseDown={() => setRuleModal(null)}
+        >
+          <div className="modal-box" onMouseDown={(ev) => ev.stopPropagation()}>
+            <div className="modal-head">
+              <span>
+                {ruleModal.index == null ? "Add" : "Edit"} {ruleModal.list === "include" ? "Include" : "Exclude"} Scope Rule
+              </span>
+              <button type="button" className="icon-btn tiny" onClick={() => setRuleModal(null)} aria-label="Close">
+                ×
+              </button>
+            </div>
+            <div className="modal-body">
+              {!advanced && ruleModal.index == null && (
+                <div className="modal-field">
+                  <label className="label">URL prefix (simple mode)</label>
+                  <input
+                    className="input mono"
+                    autoFocus
+                    placeholder="https://app.example.com/api/"
+                    value={ruleModal.prefixUrl}
+                    onChange={(ev) => setRuleModal({ ...ruleModal, prefixUrl: ev.target.value })}
+                    onKeyDown={(ev) => ev.key === "Enter" && commitRuleModal()}
+                  />
+                  <span className="muted small">Converts automatically into Protocol, Host, Port, and File regexes.</span>
+                </div>
+              )}
+              {(advanced || ruleModal.index != null) && (
+                <>
+                  <div className="modal-field">
+                    <label className="label">Protocol</label>
+                    <select
+                      className="input"
+                      value={ruleModal.rule.protocol}
+                      onChange={(ev) =>
+                        setRuleModal({
+                          ...ruleModal,
+                          rule: { ...ruleModal.rule, protocol: ev.target.value as ScopeProtocol },
+                        })
+                      }
+                    >
+                      <option value="any">Any</option>
+                      <option value="http">HTTP</option>
+                      <option value="https">HTTPS</option>
+                    </select>
+                  </div>
+                  <div className="modal-field">
+                    <label className="label">Host or IP range (regex)</label>
+                    <input
+                      className="input mono"
+                      autoFocus
+                      placeholder="^api\.example\.com$ or example\.com"
+                      value={ruleModal.rule.host}
+                      onChange={(ev) =>
+                        setRuleModal({ ...ruleModal, rule: { ...ruleModal.rule, host: ev.target.value } })
+                      }
+                      onKeyDown={(ev) => ev.key === "Enter" && commitRuleModal()}
+                    />
+                  </div>
+                  <div className="modal-field">
+                    <label className="label">Port (regex, optional)</label>
+                    <input
+                      className="input mono"
+                      placeholder="^443$ or ^(80|443)$"
+                      value={ruleModal.rule.port}
+                      onChange={(ev) =>
+                        setRuleModal({ ...ruleModal, rule: { ...ruleModal.rule, port: ev.target.value } })
+                      }
+                      onKeyDown={(ev) => ev.key === "Enter" && commitRuleModal()}
+                    />
+                  </div>
+                  <div className="modal-field">
+                    <label className="label">File / Path (regex, optional)</label>
+                    <input
+                      className="input mono"
+                      placeholder="^/api/v1/.*"
+                      value={ruleModal.rule.file}
+                      onChange={(ev) =>
+                        setRuleModal({ ...ruleModal, rule: { ...ruleModal.rule, file: ev.target.value } })
+                      }
+                      onKeyDown={(ev) => ev.key === "Enter" && commitRuleModal()}
+                    />
+                  </div>
+                </>
+              )}
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={ruleModal.rule.enabled}
+                  onChange={(ev) =>
+                    setRuleModal({ ...ruleModal, rule: { ...ruleModal.rule, enabled: ev.target.checked } })
+                  }
+                />
+                Enabled
+              </label>
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn small" onClick={() => setRuleModal(null)}>
+                Cancel
+              </button>
+              <button type="button" className="btn primary small" onClick={commitRuleModal}>
+                OK
+              </button>
+            </div>
           </div>
         </div>
       )}
 
-      {!!scope?.recording_changes?.length && (
-        <>
-          <h3>Changes to what the proxy records</h3>
-          <p className="muted small">
-            The latest changes to the recording scope and the TLS pass-through list, and every earlier one an agent made or that narrowed recording, newest first, with who changed them.
-          </p>
-          <table className="set-table">
-            <thead>
-              <tr>
-                <th>When</th>
-                <th>By</th>
-                <th>Change</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {(scope.recording_changes ?? []).map((c, i) => (
-                // Two changes can share a millisecond; the list is only ever replaced whole.
-                <tr key={i}>
-                  <td>{new Date(c.time).toLocaleString()}</td>
-                  <td>{byText(c.by)}</td>
-                  <td className="mono">{changeText(c)}</td>
-                  <td>{c.narrowed && <span className={c.by === "mcp" ? "s5" : "muted"}>narrowed recording</span>}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </>
+      {pasteModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Paste URLs into scope"
+          onMouseDown={() => setPasteModal(null)}
+        >
+          <div className="modal-box" onMouseDown={(ev) => ev.stopPropagation()}>
+            <div className="modal-head">
+              <span>Paste URL(s) to {pasteModal.list === "include" ? "Include" : "Exclude"}</span>
+              <button type="button" className="icon-btn tiny" onClick={() => setPasteModal(null)} aria-label="Close">
+                ×
+              </button>
+            </div>
+            <div className="modal-body">
+              <label className="label">One URL or host per line</label>
+              <textarea
+                className="input code tg-area"
+                autoFocus
+                placeholder={"https://app.example.com/api\napi.example.com"}
+                value={pasteModal.value}
+                onChange={(ev) => setPasteModal({ ...pasteModal, value: ev.target.value })}
+              />
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn small" onClick={() => setPasteModal(null)}>
+                Cancel
+              </button>
+              <button type="button" className="btn primary small" onClick={commitPasteModal}>
+                Add
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -22,8 +22,11 @@ import {
 import { Icon } from "../ui/Icons";
 import { Menu, useMenu, type MenuItem } from "../ui/Menu";
 import { PaneSwitcher } from "../ui/PaneSwitcher";
+import { ScopeQuickToggle } from "../ui/ScopeToggle";
 import { Split } from "../ui/Split";
+import { estimateAutoFitWidth, reorderColumnKeys, resolveOrderedColumns, type TablePref } from "../ui/tablePrefs.ts";
 import { draftFromRequest } from "./manualFinding";
+import { OrganiserFilterModal } from "./OrganiserFilterModal";
 import { RepeaterInspector } from "./RepeaterInspector.tsx";
 import { RepeaterNotes } from "./RepeaterNotes.tsx";
 import {
@@ -45,10 +48,12 @@ import {
   isFilterActive,
   loadOrganiserLayout,
   nextOrganiserSelection,
+  normalizeOrganiserFilters,
   notesPreview,
   renameOrganiserCollection,
   saveOrganiserLayout,
   sortOrganiserItems,
+  statusLabel,
   summarizeFilterSettings,
   updateOrganiserItem,
   updateOrganiserItems,
@@ -86,11 +91,22 @@ export function OrganiserView() {
 
   const [colSearch, setColSearch] = useState("");
   const [itemSearch, setItemSearch] = useState("");
-  const [filters, setFilters] = useState<OrganiserFilterState>(DEFAULT_ORGANISER_FILTERS);
-  const [sort, setSort] = useState<{ key: OrganiserSortKey; desc: boolean }>({ key: "id", desc: true });
+  const [filters, setFiltersState] = useState<OrganiserFilterState>(() => {
+    const saved = app.getViewPref<{ filters?: unknown }>("organiser");
+    return saved?.filters ? normalizeOrganiserFilters(saved.filters) : DEFAULT_ORGANISER_FILTERS;
+  });
+  const [sort, setSortState] = useState<{ key: OrganiserSortKey; desc: boolean }>(() => {
+    const saved = app.getTablePref("organiser");
+    if (saved?.sort?.key && ORGANISER_COLUMNS_META.some((c) => c.key === saved.sort?.key)) {
+      return { key: saved.sort.key as OrganiserSortKey, desc: saved.sort.desc };
+    }
+    return { key: "id", desc: true };
+  });
 
   const [layout, setLayout] = useState<OrganiserLayoutPrefs>(loadOrganiserLayout);
   const [singlePane, setSinglePane] = useState<"req" | "resp">("req");
+  const [dragColId, setDragColId] = useState<OrganiserColumnKey | null>(null);
+  const [dropColHint, setDropColHint] = useState<{ id: OrganiserColumnKey; side: "before" | "after" } | null>(null);
 
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
@@ -99,7 +115,7 @@ export function OrganiserView() {
   const [dragItemIds, setDragItemIds] = useState<number[] | null>(null);
   const [dragOverColId, setDragOverColId] = useState<string | null>(null);
 
-  const [showFilterPop, setShowFilterPop] = useState(false);
+  const [showFilterModal, setShowFilterModal] = useState(false);
   const [showHelpPop, setShowHelpPop] = useState(false);
   const [showColSettings, setShowColSettings] = useState(false);
   const [showRailSettings, setShowRailSettings] = useState(false);
@@ -120,7 +136,6 @@ export function OrganiserView() {
   });
   const applyReqSelectionRef = useRef<((replacement: string) => void) | null>(null);
 
-  const filterBtnRef = useRef<HTMLButtonElement>(null);
   const helpBtnRef = useRef<HTMLButtonElement>(null);
   const settingsBtnRef = useRef<HTMLButtonElement>(null);
   const railGearBtnRef = useRef<HTMLButtonElement>(null);
@@ -130,6 +145,44 @@ export function OrganiserView() {
   const [tableHeight, setTableHeight] = useState(280);
 
   const { menu, open: openMenu, close: closeMenu } = useMenu();
+
+  // Sync persisted Organiser filters & sort when project UI preferences load.
+  const syncedPrefProjectRef = useRef<string>("");
+  useEffect(() => {
+    const key = `${app.project}::${app.uiPrefsLoaded}`;
+    if (!app.uiPrefsLoaded || syncedPrefProjectRef.current === key) return;
+    syncedPrefProjectRef.current = key;
+    const savedView = app.getViewPref<{ filters?: unknown }>("organiser");
+    if (savedView?.filters) {
+      setFiltersState(normalizeOrganiserFilters(savedView.filters));
+    } else {
+      setFiltersState(DEFAULT_ORGANISER_FILTERS);
+    }
+    const savedTable = app.getTablePref("organiser");
+    if (savedTable?.sort?.key && ORGANISER_COLUMNS_META.some((c) => c.key === savedTable.sort?.key)) {
+      setSortState({ key: savedTable.sort.key as OrganiserSortKey, desc: savedTable.sort.desc });
+    }
+  }, [app.project, app.uiPrefsLoaded]);
+
+  const setFilters = (nextOrUpdater: OrganiserFilterState | ((prev: OrganiserFilterState) => OrganiserFilterState)) => {
+    setFiltersState((prev) => {
+      const next = typeof nextOrUpdater === "function" ? nextOrUpdater(prev) : nextOrUpdater;
+      app.setViewPref("organiser", { filters: next });
+      return next;
+    });
+  };
+
+  const setSort = (
+    nextOrUpdater:
+      | { key: OrganiserSortKey; desc: boolean }
+      | ((prev: { key: OrganiserSortKey; desc: boolean }) => { key: OrganiserSortKey; desc: boolean }),
+  ) => {
+    setSortState((prev) => {
+      const next = typeof nextOrUpdater === "function" ? nextOrUpdater(prev) : nextOrUpdater;
+      app.setTablePref("organiser", { sort: { key: next.key, desc: next.desc } });
+      return next;
+    });
+  };
 
   const updateLayout = (patch: Partial<OrganiserLayoutPrefs>) => {
     setLayout((prev) => {
@@ -173,8 +226,8 @@ export function OrganiserView() {
   }, [org.collections, colSearch]);
 
   const filteredItems = useMemo(
-    () => filterOrganiserItems(org.items, activeCollection.id, filters, itemSearch),
-    [org.items, activeCollection.id, filters, itemSearch],
+    () => filterOrganiserItems(org.items, activeCollection.id, filters, itemSearch, app.isUrlInScope),
+    [org.items, activeCollection.id, filters, itemSearch, app.isUrlInScope],
   );
 
   const sortedItems = useMemo(
@@ -221,14 +274,41 @@ export function OrganiserView() {
     }
   }, [activeId, sortedItems]);
 
-  const visibleColumns = useMemo(
-    () => ORGANISER_COLUMNS_META.filter((c) => layout.visibleColumns[c.key] !== false),
-    [layout.visibleColumns],
+  const tablePref: TablePref | undefined = app.getTablePref("organiser");
+  const effectiveHiddenIds = useMemo(() => {
+    if (tablePref?.hidden) return tablePref.hidden;
+    return ORGANISER_COLUMNS_META.filter((c) => layout.visibleColumns[c.key] === false).map((c) => c.key);
+  }, [tablePref?.hidden, layout.visibleColumns]);
+
+  const columnDefs = useMemo(
+    () =>
+      ORGANISER_COLUMNS_META.map((c) => ({
+        ...c,
+        id: c.key,
+        width: DEFAULT_ORGANISER_COLUMN_WIDTHS[c.key],
+      })),
+    [],
   );
 
-  const colWidth = (key: OrganiserColumnKey) => layout.columnWidths[key] ?? DEFAULT_ORGANISER_COLUMN_WIDTHS[key];
-  const templateCols = visibleColumns.map((c) => `${colWidth(c.key)}px`).join(" ") + " minmax(0, 1fr)";
-  const minTableWidth = visibleColumns.reduce((acc, c) => acc + colWidth(c.key), 0) + 40;
+  const resolvedColumns = useMemo(() => {
+    const { ordered, hiddenSet } = resolveOrderedColumns(columnDefs, {
+      order: tablePref?.order,
+      hidden: effectiveHiddenIds,
+    });
+    const mergedWidths: Record<string, number> = { ...layout.columnWidths, ...(tablePref?.widths ?? {}) };
+    return ordered.map((c) => ({
+      ...c,
+      visible: !hiddenSet.has(c.key),
+      width: mergedWidths[c.key] ?? c.width,
+    }));
+  }, [columnDefs, tablePref?.order, tablePref?.widths, effectiveHiddenIds, layout.columnWidths]);
+
+  const visibleColumns = useMemo(() => resolvedColumns.filter((c) => c.visible), [resolvedColumns]);
+
+  const colWidth = (key: OrganiserColumnKey) =>
+    resolvedColumns.find((c) => c.id === key)?.width ?? DEFAULT_ORGANISER_COLUMN_WIDTHS[key];
+  const templateCols = visibleColumns.map((c) => `${c.width}px`).join(" ") + " minmax(0, 1fr)";
+  const minTableWidth = visibleColumns.reduce((acc, c) => acc + c.width, 0) + 40;
 
   const firstVisibleIdx = Math.max(0, Math.floor(tableScrollTop / ROW_H) - 8);
   const lastVisibleIdx = Math.min(sortedItems.length, Math.ceil((tableScrollTop + tableHeight) / ROW_H) + 8);
@@ -376,21 +456,100 @@ export function OrganiserView() {
     }
   };
 
+  const persistColWidth = (key: OrganiserColumnKey, nextW: number) => {
+    const nextWidths = { ...(tablePref?.widths ?? {}), [key]: nextW };
+    app.setTablePref("organiser", { widths: nextWidths });
+    setLayout((prev) => {
+      const next: OrganiserLayoutPrefs = {
+        ...prev,
+        columnWidths: { ...prev.columnWidths, [key]: nextW },
+      };
+      saveOrganiserLayout(next);
+      return next;
+    });
+  };
+
+  const toggleOrganiserColumn = (key: OrganiserColumnKey, visible: boolean) => {
+    const curHidden = new Set(effectiveHiddenIds);
+    if (visible) curHidden.delete(key);
+    else if (visibleColumns.length > 1) curHidden.add(key);
+    const nextHidden = [...curHidden];
+    app.setTablePref("organiser", { hidden: nextHidden });
+    updateLayout({
+      visibleColumns: { ...layout.visibleColumns, [key]: !curHidden.has(key) },
+    });
+  };
+
+  const resetOrganiserColumns = () => {
+    app.resetTablePref("organiser");
+    updateLayout({
+      visibleColumns: defaultVisibleColumns(),
+      columnWidths: { ...DEFAULT_ORGANISER_COLUMN_WIDTHS },
+    });
+  };
+
+  const columnTextValue = (row: OrganiserItem, key: OrganiserColumnKey): string => {
+    switch (key) {
+      case "id": return String(row.id);
+      case "status": return statusLabel(row.status);
+      case "tool": return row.tool;
+      case "method": return row.method;
+      case "host": return row.host;
+      case "path": return row.path;
+      case "paramCount": return String(row.paramCount);
+      case "length": return row.length != null ? String(row.length) : "";
+      case "statusCode": return row.statusCode != null ? String(row.statusCode) : "";
+      case "createdAt": return formatOrganiserTime(row.createdAt);
+      case "query": return row.query;
+      case "notes": return notesPreview(row.notes);
+    }
+  };
+
+  const autoFitOrganiserColumn = (key: OrganiserColumnKey) => {
+    const label = ORGANISER_COLUMNS_META.find((c) => c.key === key)?.label ?? key;
+    const samples = sortedItems.slice(0, 120).map((r) => columnTextValue(r, key));
+    const width = estimateAutoFitWidth(label, samples, 48, 560);
+    persistColWidth(key, width);
+  };
+
+  const openColumnHeaderMenu = (e: ReactMouseEvent, key: OrganiserColumnKey) => {
+    e.preventDefault();
+    const items: (MenuItem | "-")[] = [
+      {
+        label: "Auto-fit column width",
+        action: () => autoFitOrganiserColumn(key),
+      },
+      "-",
+      ...resolvedColumns.map((col) => ({
+        label: `${col.visible ? "✓ " : "   "}${col.label}`,
+        disabled: col.visible && visibleColumns.length <= 1,
+        action: () => toggleOrganiserColumn(col.id as OrganiserColumnKey, !col.visible),
+      })),
+      "-",
+      {
+        label: "Reset columns (order, widths, visibility)",
+        action: resetOrganiserColumns,
+      },
+    ];
+    openMenu(e, items);
+  };
+
   const startColResize = (key: OrganiserColumnKey, startX: number, startW: number) => {
+    let lastW = startW;
     const move = (ev: globalThis.MouseEvent) => {
-      const nextW = Math.max(36, Math.min(900, Math.round(startW + ev.clientX - startX)));
+      lastW = Math.max(36, Math.min(900, Math.round(startW + ev.clientX - startX)));
       setLayout((prev) => {
         const next: OrganiserLayoutPrefs = {
           ...prev,
-          columnWidths: { ...prev.columnWidths, [key]: nextW },
+          columnWidths: { ...prev.columnWidths, [key]: lastW },
         };
-        saveOrganiserLayout(next);
         return next;
       });
     };
     const up = () => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
+      persistColWidth(key, lastW);
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
@@ -703,20 +862,6 @@ export function OrganiserView() {
     openMenu(e, items);
   };
 
-  const toggleFilterStatus = (s: OrganiserStatus) => {
-    setFilters((f) => ({
-      ...f,
-      statuses: f.statuses.includes(s) ? f.statuses.filter((x) => x !== s) : [...f.statuses, s],
-    }));
-  };
-
-  const toggleFilterColor = (c: OrganiserColor) => {
-    setFilters((f) => ({
-      ...f,
-      colors: f.colors.includes(c) ? f.colors.filter((x) => x !== c) : [...f.colors, c],
-    }));
-  };
-
   const filterSummary = summarizeFilterSettings(filters);
   const filtersActive = isFilterActive(filters);
 
@@ -879,44 +1024,48 @@ export function OrganiserView() {
                 const isSelected = c.id === activeCollection.id;
                 const count = collectionCounts.get(c.id) ?? 0;
                 const isInbox = c.id === INBOX_COLLECTION_ID;
+                const hasCustomAfterInbox =
+                  isInbox && visibleCollections.some((other) => other.id !== INBOX_COLLECTION_ID);
                 return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`org-col-item${isSelected ? " active" : ""}${dragOverColId === c.id ? " drag-over" : ""}`}
-                    onClick={() => setActiveCollection(c.id)}
-                    onContextMenu={(e) => openCollectionMenu(e, c)}
-                    onDragOver={(e) => {
-                      if (!dragItemIds?.length) return;
-                      e.preventDefault();
-                      if (dragOverColId !== c.id) setDragOverColId(c.id);
-                    }}
-                    onDragLeave={() => setDragOverColId((cur) => (cur === c.id ? null : cur))}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      if (dragItemIds?.length && c.id !== activeCollection.id) {
-                        const moved = dragItemIds.length;
-                        app.setOrganiser((cur) => updateOrganiserItems(cur, dragItemIds, { collectionId: c.id }));
-                        app.toast(`Moved ${moved} item${moved === 1 ? "" : "s"} to ${c.name}`);
-                      }
-                      setDragItemIds(null);
-                      setDragOverColId(null);
-                    }}
-                  >
-                    <span className="org-col-icon" aria-hidden>
-                      {isInbox ? (
-                        <Icon name="organiser" size={14} />
-                      ) : (
-                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
-                          <path d="M1.5 3.5h4.2l1.3 1.5H14.5v7.5h-13z" />
-                        </svg>
-                      )}
-                    </span>
-                    <span className="org-col-name">{c.name}</span>
-                    {count > 0 && <span className="org-col-count">{count}</span>}
-                  </button>
+                  <div key={c.id} className="org-col-entry">
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      className={`org-col-item${isSelected ? " active" : ""}${dragOverColId === c.id ? " drag-over" : ""}`}
+                      onClick={() => setActiveCollection(c.id)}
+                      onContextMenu={(e) => openCollectionMenu(e, c)}
+                      onDragOver={(e) => {
+                        if (!dragItemIds?.length) return;
+                        e.preventDefault();
+                        if (dragOverColId !== c.id) setDragOverColId(c.id);
+                      }}
+                      onDragLeave={() => setDragOverColId((cur) => (cur === c.id ? null : cur))}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (dragItemIds?.length && c.id !== activeCollection.id) {
+                          const moved = dragItemIds.length;
+                          app.setOrganiser((cur) => updateOrganiserItems(cur, dragItemIds, { collectionId: c.id }));
+                          app.toast(`Moved ${moved} item${moved === 1 ? "" : "s"} to ${c.name}`);
+                        }
+                        setDragItemIds(null);
+                        setDragOverColId(null);
+                      }}
+                    >
+                      <span className="org-col-icon" aria-hidden>
+                        {isInbox ? (
+                          <Icon name="organiser" size={14} />
+                        ) : (
+                          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+                            <path d="M1.5 3.5h4.2l1.3 1.5H14.5v7.5h-13z" />
+                          </svg>
+                        )}
+                      </span>
+                      <span className="org-col-name">{c.name}</span>
+                      {count > 0 && <span className="org-col-count">{count}</span>}
+                    </button>
+                    {hasCustomAfterInbox && <div className="sidebar-inbox-sep" role="separator" />}
+                  </div>
                 );
               })
             )}
@@ -956,12 +1105,11 @@ export function OrganiserView() {
 
             <div className="popover-anchor org-filter-anchor">
               <button
-                ref={filterBtnRef}
                 type="button"
                 className={`org-filter-pill${filtersActive ? " active" : ""}`}
-                onClick={() => setShowFilterPop((v) => !v)}
-                aria-expanded={showFilterPop}
-                title="Filter Organiser items by status, highlight colour, method, status code, tool, or notes"
+                onClick={() => setShowFilterModal(true)}
+                aria-haspopup="dialog"
+                title="Open Organiser filter modal (request type, MIME, status code, tool, search, extension, annotation, status & sort)"
               >
                 <svg className="org-funnel-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden>
                   <path d="M2 3h12l-4.5 5.3V13l-3-1.4V8.3z" />
@@ -980,137 +1128,12 @@ export function OrganiserView() {
                   ×
                 </button>
               )}
-
-              <AnchoredPopover
-                open={showFilterPop}
-                anchorRef={filterBtnRef}
-                onClose={() => setShowFilterPop(false)}
-                className="org-filter-popover"
-                role="dialog"
-                ariaLabel="Organiser filter settings"
-              >
-                <div className="popover-head">
-                  <span>Filter settings</span>
-                  <button type="button" className="icon-btn tiny" onClick={() => setShowFilterPop(false)} aria-label="Close">×</button>
-                </div>
-
-                <div className="popover-section">
-                  <div className="popover-section-title">Filter by status</div>
-                  <div className="org-filter-grid">
-                    {ORGANISER_STATUSES.map((s) => (
-                      <label key={s.id} className="check popover-check">
-                        <input
-                          type="checkbox"
-                          checked={filters.statuses.includes(s.id)}
-                          onChange={() => toggleFilterStatus(s.id)}
-                        />
-                        <span>{s.symbol} {s.label}</span>
-                      </label>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="popover-section">
-                  <div className="popover-section-title">Filter by highlight colour</div>
-                  <div className="org-color-chips">
-                    {ORGANISER_COLORS.map((c) => {
-                      const on = filters.colors.includes(c.id);
-                      return (
-                        <button
-                          key={c.id}
-                          type="button"
-                          className={`org-color-chip${on ? " on" : ""}`}
-                          onClick={() => toggleFilterColor(c.id)}
-                        >
-                          <span
-                            className="org-color-swatch"
-                            style={{ background: c.hex || "transparent", borderColor: c.hex || "var(--border-strong)" }}
-                          />
-                          <span>{c.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="popover-section">
-                  <div className="popover-field-row">
-                    <label className="label org-pop-label" htmlFor="org-flt-method">Method</label>
-                    <input
-                      id="org-flt-method"
-                      className="input mono"
-                      placeholder="e.g. GET, POST"
-                      value={filters.method}
-                      onChange={(e) => setFilters((f) => ({ ...f, method: e.target.value }))}
-                    />
-                  </div>
-                  <div className="popover-field-row">
-                    <label className="label org-pop-label" htmlFor="org-flt-code">Status code</label>
-                    <input
-                      id="org-flt-code"
-                      className="input mono"
-                      placeholder="e.g. 200, 2xx, 4xx, 500-599"
-                      value={filters.statusCode}
-                      onChange={(e) => setFilters((f) => ({ ...f, statusCode: e.target.value }))}
-                    />
-                  </div>
-                  <div className="popover-field-row">
-                    <label className="label org-pop-label" htmlFor="org-flt-tool">Tool</label>
-                    <input
-                      id="org-flt-tool"
-                      className="input"
-                      placeholder="e.g. Proxy, Replay, Scanner"
-                      value={filters.tool}
-                      onChange={(e) => setFilters((f) => ({ ...f, tool: e.target.value }))}
-                    />
-                  </div>
-                </div>
-
-                <div className="popover-section">
-                  <label className="check popover-check">
-                    <input
-                      type="checkbox"
-                      checked={filters.onlyWithNotes}
-                      onChange={(e) => setFilters((f) => ({ ...f, onlyWithNotes: e.target.checked }))}
-                    />
-                    Show only items with notes
-                  </label>
-                  <label className="check popover-check">
-                    <input
-                      type="checkbox"
-                      checked={filters.onlyWithResponse}
-                      onChange={(e) => setFilters((f) => ({ ...f, onlyWithResponse: e.target.checked }))}
-                    />
-                    Show only items with a response
-                  </label>
-                  <label className="check popover-check">
-                    <input
-                      type="checkbox"
-                      checked={filters.onlyInScope}
-                      onChange={(e) => setFilters((f) => ({ ...f, onlyInScope: e.target.checked }))}
-                    />
-                    Show only in-scope items
-                  </label>
-                </div>
-
-                <div className="org-popover-foot">
-                  <button
-                    type="button"
-                    className="btn small"
-                    onClick={() => setFilters(DEFAULT_ORGANISER_FILTERS)}
-                  >
-                    Reset filters
-                  </button>
-                  <button
-                    type="button"
-                    className="btn primary small"
-                    onClick={() => setShowFilterPop(false)}
-                  >
-                    Close
-                  </button>
-                </div>
-              </AnchoredPopover>
             </div>
+
+            <ScopeQuickToggle
+              active={filters.onlyInScope}
+              onToggle={() => setFilters((f) => ({ ...f, onlyInScope: !f.onlyInScope }))}
+            />
 
             <div className="org-filter-right">
               <div className="org-item-search-wrap">
@@ -1210,16 +1233,13 @@ export function OrganiserView() {
                     <button type="button" className="icon-btn tiny" onClick={() => setShowColSettings(false)} aria-label="Close">×</button>
                   </div>
                   <div className="popover-section org-cols-list">
-                    {ORGANISER_COLUMNS_META.map((col) => (
-                      <label key={col.key} className="check popover-check">
+                    {resolvedColumns.map((col) => (
+                      <label key={col.id} className="check popover-check">
                         <input
                           type="checkbox"
-                          checked={layout.visibleColumns[col.key] !== false}
-                          onChange={(e) =>
-                            updateLayout({
-                              visibleColumns: { ...layout.visibleColumns, [col.key]: e.target.checked },
-                            })
-                          }
+                          checked={col.visible}
+                          disabled={col.visible && visibleColumns.length <= 1}
+                          onChange={(e) => toggleOrganiserColumn(col.id as OrganiserColumnKey, e.target.checked)}
                         />
                         <span>{col.label}</span>
                       </label>
@@ -1229,12 +1249,7 @@ export function OrganiserView() {
                     <button
                       type="button"
                       className="btn small"
-                      onClick={() =>
-                        updateLayout({
-                          visibleColumns: defaultVisibleColumns(),
-                          columnWidths: { ...DEFAULT_ORGANISER_COLUMN_WIDTHS },
-                        })
-                      }
+                      onClick={resetOrganiserColumns}
                     >
                       Reset columns
                     </button>
@@ -1294,16 +1309,58 @@ export function OrganiserView() {
                   style={{ gridTemplateColumns: templateCols, minWidth: `${minTableWidth}px` }}
                 >
                   {visibleColumns.map((col) => {
-                    const align = col.key === "id" || col.key === "paramCount" || col.key === "length" || col.key === "statusCode" ? "right" : "";
-                    const isSorted = sort.key === col.key;
+                    const key = col.id as OrganiserColumnKey;
+                    const align = key === "id" || key === "paramCount" || key === "length" || key === "statusCode" ? "right" : "";
+                    const isSorted = sort.key === key;
+                    const isDragging = dragColId === key;
+                    const dropClass =
+                      dropColHint?.id === key
+                        ? dropColHint.side === "before"
+                          ? " drop-before"
+                          : " drop-after"
+                        : "";
                     return (
                       <div
-                        key={col.key}
-                        className={`th ${align} ${isSorted ? "sorted" : ""}`}
+                        key={key}
+                        draggable
+                        onDragStart={(e) => {
+                          setDragColId(key);
+                          e.dataTransfer.effectAllowed = "move";
+                          e.dataTransfer.setData("text/plain", key);
+                        }}
+                        onDragOver={(e) => {
+                          if (!dragColId || dragColId === key) return;
+                          e.preventDefault();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const side: "before" | "after" = e.clientX < rect.left + rect.width / 2 ? "before" : "after";
+                          if (dropColHint?.id !== key || dropColHint.side !== side) {
+                            setDropColHint({ id: key, side });
+                          }
+                        }}
+                        onDragLeave={() => {
+                          setDropColHint((cur) => (cur?.id === key ? null : cur));
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          if (dragColId && dragColId !== key && dropColHint) {
+                            const currentOrder = resolvedColumns.map((c) => c.id);
+                            const nextOrder = reorderColumnKeys(currentOrder, dragColId, key, dropColHint.side);
+                            app.setTablePref("organiser", { order: nextOrder });
+                          }
+                          setDragColId(null);
+                          setDropColHint(null);
+                        }}
+                        onDragEnd={() => {
+                          setDragColId(null);
+                          setDropColHint(null);
+                        }}
+                        onContextMenu={(e) => openColumnHeaderMenu(e, key)}
+                        className={`th ${align} ${isSorted ? "sorted" : ""}${isDragging ? " dragging" : ""}${dropClass}`}
+                        title="Click to sort · Drag to reorder · Double-click divider to auto-fit · Right-click for columns"
                         onClick={() =>
                           setSort((s) => ({
-                            key: col.key,
-                            desc: s.key === col.key ? !s.desc : col.key === "id" || col.key === "createdAt",
+                            key,
+                            desc: s.key === key ? !s.desc : key === "id" || key === "createdAt",
                           }))
                         }
                       >
@@ -1312,9 +1369,14 @@ export function OrganiserView() {
                         <span
                           className="resize"
                           onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            autoFitOrganiserColumn(key);
+                          }}
                           onMouseDown={(e) => {
                             e.preventDefault();
-                            startColResize(col.key, e.clientX, colWidth(col.key));
+                            e.stopPropagation();
+                            startColResize(key, e.clientX, colWidth(key));
                           }}
                         />
                       </div>
@@ -1772,6 +1834,17 @@ export function OrganiserView() {
           </div>
         </div>
       )}
+
+      <OrganiserFilterModal
+        open={showFilterModal}
+        filters={filters}
+        sort={sort}
+        onApply={(nextFilters, nextSort) => {
+          setFilters(nextFilters);
+          setSort(nextSort);
+        }}
+        onClose={() => setShowFilterModal(false)}
+      />
 
       <Menu menu={menu} close={closeMenu} />
     </div>

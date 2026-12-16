@@ -410,12 +410,14 @@ export function evaluateTrafficSettingsRow(
   settings: TrafficHistoryFilterSettings,
   deep?: TrafficDeepColumns,
   searchMatcher?: SearchMatcherResult,
+  isInScope?: (url: string) => boolean,
 ): boolean {
   const candidate = historyItemToCandidate(row, deep);
 
   // 1. Request type
-  if (settings.onlyInScope && row.error && row.error.startsWith("out of scope")) {
-    return false;
+  if (settings.onlyInScope) {
+    if (row.error && row.error.startsWith("out of scope")) return false;
+    if (isInScope && !isInScope(row.url)) return false;
   }
   if (settings.hideWithoutResponses && (row.status == null || row.status === 0)) {
     return false;
@@ -512,9 +514,13 @@ export function evaluateTrafficSettingsRow(
 
 // ---------------- Bambda Script Runtime (ProxyHttpRequestResponse) ----------------
 
-export function createProxyHttpRequestResponse(row: HistoryItem, deep?: TrafficDeepColumns) {
+export function createProxyHttpRequestResponse(
+  row: HistoryItem,
+  deep?: TrafficDeepColumns,
+  isInScope?: (url: string) => boolean,
+) {
   const candidate = historyItemToCandidate(row, deep);
-  const node = createSiteMapNode(candidate);
+  const node = createSiteMapNode(candidate, isInScope);
   const baseRr = node.requestResponse();
   const tags = row.tags ?? [];
   const listenerPort = listenerPortFromTags(tags) ?? candidate.port;
@@ -545,7 +551,10 @@ export interface CompiledTrafficScript {
   transpiled: string;
 }
 
-export function compileTrafficHistoryScript(code: string): CompiledTrafficScript {
+export function compileTrafficHistoryScript(
+  code: string,
+  isInScope?: (url: string) => boolean,
+): CompiledTrafficScript {
   const trimmed = code.trim();
   if (!trimmed) {
     return { fn: () => true, error: null, transpiled: "return true;" };
@@ -576,7 +585,7 @@ export function compileTrafficHistoryScript(code: string): CompiledTrafficScript
 
     const eq = (a: unknown, b: unknown) => String(a ?? "") === String(b ?? "");
     const fn = (row: HistoryItem, deep?: TrafficDeepColumns): boolean => {
-      const { requestResponse, node } = createProxyHttpRequestResponse(row, deep);
+      const { requestResponse, node } = createProxyHttpRequestResponse(row, deep, isInScope);
       return Boolean(
         runner(
           requestResponse,
@@ -611,9 +620,10 @@ export function evaluateTrafficHistoryRows(
   rows: readonly HistoryItem[],
   filter: TrafficHistoryFilter,
   deepById?: ReadonlyMap<number, TrafficDeepColumns>,
+  isInScope?: (url: string) => boolean,
 ): TrafficHistoryFilterEvalResult {
   if (filter.mode === "script") {
-    const compiled = compileTrafficHistoryScript(filter.script);
+    const compiled = compileTrafficHistoryScript(filter.script, isInScope);
     if (compiled.error || !compiled.fn) {
       return {
         matched: [],
@@ -662,7 +672,7 @@ export function evaluateTrafficHistoryRows(
 
   const matched: HistoryItem[] = [];
   for (const row of rows) {
-    if (evaluateTrafficSettingsRow(row, filter.settings, deepById?.get(row.id), matcher)) {
+    if (evaluateTrafficSettingsRow(row, filter.settings, deepById?.get(row.id), matcher, isInScope)) {
       matched.push(row);
     }
   }

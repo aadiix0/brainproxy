@@ -1,4 +1,17 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { originOf, useApp } from "../store";
+import {
+  buildSaveItemContent,
+  defaultItemFilename,
+  dispatchFocusSiteMap,
+  downloadTextFile,
+  openResponseInBrowser,
+  openUrlInBrowser,
+  updateHostScope,
+} from "../ui/contextTools";
+import { copyAsCurl } from "../ui/CurlDialog";
+import { HttpView } from "../ui/HttpView";
+import { buildMessageContextMenu } from "../ui/httpContextMenu";
 import {
   ALL_TOKEN_LOCATIONS,
   DEFAULT_AUTO_EXTRACT_LOCATIONS,
@@ -845,9 +858,12 @@ export function EndpointVaultModal({
   initialSelectedId?: string;
   onSendToReplay?: (msg: { raw: string; target: string; title: string }) => void;
 }) {
+  const app = useApp();
   const [filter, setFilter] = useState("");
+  const [methodFilter, setMethodFilter] = useState<string>("ALL");
   const [selectedId, setSelectedId] = useState<string>(() => initialSelectedId ?? vault[0]?.id ?? "");
-  const [activeTab, setActiveTab] = useState<string>("original-req");
+  const [activeSessionTab, setActiveSessionTab] = useState<string>("original");
+  const [activeSubTab, setActiveSubTab] = useState<"request" | "response">("response");
   const [confirmClear, setConfirmClear] = useState(false);
 
   useEffect(() => {
@@ -861,17 +877,70 @@ export function EndpointVaultModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  const filtered = vault.filter((item) => {
-    if (!filter.trim()) return true;
-    const f = filter.toLowerCase();
-    return (
-      item.endpointKey.toLowerCase().includes(f) ||
-      item.url.toLowerCase().includes(f) ||
-      (item.comment && item.comment.toLowerCase().includes(f))
-    );
-  });
+  const availableMethods = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of vault) set.add((item.method || "GET").toUpperCase());
+    return ["ALL", ...Array.from(set).sort()];
+  }, [vault]);
+
+  const filtered = useMemo(() => {
+    const f = filter.trim().toLowerCase();
+    return vault.filter((item) => {
+      if (methodFilter !== "ALL" && (item.method || "GET").toUpperCase() !== methodFilter) return false;
+      if (!f) return true;
+      return (
+        item.endpointKey.toLowerCase().includes(f) ||
+        item.url.toLowerCase().includes(f) ||
+        item.host.toLowerCase().includes(f) ||
+        (item.comment && item.comment.toLowerCase().includes(f))
+      );
+    });
+  }, [vault, filter, methodFilter]);
 
   const selectedItem = vault.find((v) => v.id === selectedId) ?? filtered[0] ?? null;
+
+  const validSessionTab =
+    activeSessionTab === "original" || sessions.some((s) => s.id === activeSessionTab)
+      ? activeSessionTab
+      : "original";
+  const activeSessObj = validSessionTab !== "original" ? sessions.find((s) => s.id === validSessionTab) : undefined;
+  const activeSessRes = selectedItem && validSessionTab !== "original" ? selectedItem.responses[validSessionTab] : undefined;
+  const activeReqRaw = selectedItem
+    ? validSessionTab === "original"
+      ? selectedItem.rawRequest
+      : (activeSessRes?.rawRequest ?? "")
+    : "";
+  const activeRespRaw = selectedItem
+    ? validSessionTab === "original"
+      ? selectedItem.rawResponse
+      : (activeSessRes?.rawResponse ?? "")
+    : "";
+  const activePaneRaw = activeSubTab === "request" ? activeReqRaw : activeRespRaw;
+
+  const sendSelectedToReplay = (rawOverride?: string, labelSuffix?: string) => {
+    if (!selectedItem) return;
+    const raw = rawOverride || selectedItem.rawRequest;
+    if (!raw) return;
+    const target = originOf(selectedItem.url) || selectedItem.host;
+    const title = `Vault: ${selectedItem.endpointKey}${labelSuffix ? ` (${labelSuffix})` : ""}`;
+    if (onSendToReplay) onSendToReplay({ raw, target, title });
+    else app.sendToRepeater({ raw, target, title });
+  };
+
+  const sendSelectedToOrganiser = (collectionId?: string) => {
+    if (!selectedItem) return;
+    app.sendToOrganiser({
+      rawRequest: activeReqRaw || selectedItem.rawRequest,
+      rawResponse: activeRespRaw || selectedItem.rawResponse,
+      target: originOf(selectedItem.url) || selectedItem.host,
+      url: selectedItem.url,
+      tool: activeSessObj ? `Vault (${activeSessObj.name})` : "Auth Vault",
+      statusCode: validSessionTab === "original" ? selectedItem.originalStatus : (activeSessRes?.status ?? null),
+      length: validSessionTab === "original" ? selectedItem.originalLength : (activeSessRes?.length ?? null),
+      notes: selectedItem.comment || undefined,
+      collectionId,
+    });
+  };
 
   return (
     <div
@@ -881,12 +950,9 @@ export function EndpointVaultModal({
       aria-label="Endpoint Baseline Vault"
       onMouseDown={onClose}
     >
-      <div
-        className="aa-vault-slider-panel"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        <div className="modal-head aa-vault-slider-head">
-          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+      <div className="aa-vault-slider-panel aa-vault-modern" onMouseDown={(e) => e.stopPropagation()}>
+        <header className="aa-vault-header">
+          <div className="aa-vault-header-left">
             <button
               type="button"
               className="btn small"
@@ -895,99 +961,110 @@ export function EndpointVaultModal({
             >
               ← Back
             </button>
-            <span style={{ fontWeight: 600 }}>Endpoint Baseline Vault</span>
-            <span className="muted small" style={{ fontVariantNumeric: "tabular-nums" }}>
-              · {vault.length} stored
+            <h2 className="aa-vault-title">Endpoint Baseline Vault</h2>
+            <span className="aa-vault-meta muted">
+              {filtered.length === vault.length ? `${vault.length} stored` : `${filtered.length} of ${vault.length} shown`}
             </span>
-          </span>
-          <button type="button" className="btn primary small" onClick={onClose} title="Close Endpoint Baseline Vault (Esc)">
-            Close
-          </button>
-        </div>
+          </div>
+          <div className="aa-vault-header-right">
+            {vault.length > 0 && (
+              confirmClear ? (
+                <div className="aa-vault-confirm-clear">
+                  <span className="small muted">Clear all {vault.length} baselines?</span>
+                  <button type="button" className="btn small" onClick={() => setConfirmClear(false)}>
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small danger"
+                    onClick={() => {
+                      setConfirmClear(false);
+                      onClearAll();
+                    }}
+                  >
+                    Confirm Clear
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => setConfirmClear(true)}
+                  title="Remove all stored endpoint baselines"
+                >
+                  Clear Vault
+                </button>
+              )
+            )}
+            <button type="button" className="btn primary small" onClick={onClose} title="Close Endpoint Baseline Vault (Esc)">
+              Close
+            </button>
+          </div>
+        </header>
 
         {vault.length === 0 ? (
-          <div className="modal-body col fill center muted" style={{ padding: 48, textAlign: "center" }}>
-            <p style={{ fontSize: 14, marginBottom: 8 }}>No baseline endpoints stored yet.</p>
-            <p className="small">
-              In the requests table, right-click any request row and choose <strong>"Save to Vault (Store Baseline)"</strong> to establish benchmark results for duplicate gating.
+          <div className="aa-vault-empty">
+            <div className="aa-vault-empty-title">No baseline endpoints stored yet</div>
+            <p className="small muted">
+              Right-click any captured row in Auth Analyzer and choose <strong>Save to Vault (Store Baseline)</strong> to lock in reference responses for duplicate gating and regression checks.
             </p>
           </div>
         ) : (
-          <div className="modal-body col fill" style={{ padding: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
-            {/* Top Toolbar */}
-            <div className="row gap" style={{ padding: "8px 12px", borderBottom: "1px solid var(--border)", background: "var(--panel-2)", alignItems: "center" }}>
-              <input
-                className="input search small"
-                placeholder="Filter stored endpoints..."
-                value={filter}
-                onChange={(e) => setFilter(e.target.value)}
-                style={{ width: 220 }}
-              />
-              <span className="small muted">
-                Showing {filtered.length} of {vault.length}
-              </span>
-              <div className="row gap" style={{ marginLeft: "auto", gap: 6 }}>
-                {confirmClear ? (
-                  <>
-                    <span className="small muted">Clear all stored baselines?</span>
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() => setConfirmClear(false)}
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      className="btn small primary"
-                      onClick={() => {
-                        setConfirmClear(false);
-                        onClearAll();
-                      }}
-                    >
-                      Confirm Clear
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn small"
-                    onClick={() => setConfirmClear(true)}
-                    title="Remove all stored endpoints"
-                  >
-                    Clear Vault
-                  </button>
+          <div className="aa-vault-body">
+            {/* Master rail */}
+            <aside className="aa-vault-rail">
+              <div className="aa-vault-rail-controls">
+                <input
+                  className="input aa-vault-search"
+                  placeholder="Filter host, path, or note…"
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                />
+                {availableMethods.length > 2 && (
+                  <div className="aa-vault-method-bar" role="group" aria-label="Filter by HTTP method">
+                    {availableMethods.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`aa-vault-method-btn${methodFilter === m ? " on" : ""}`}
+                        onClick={() => setMethodFilter(m)}
+                      >
+                        {m === "ALL" ? "All" : m}
+                      </button>
+                    ))}
+                  </div>
                 )}
               </div>
-            </div>
 
-            {/* Split layout: List on left, Inspector on right */}
-            <div className="row fill" style={{ minHeight: 0, overflow: "hidden" }}>
-              {/* Left pane: list */}
-              <div className="col" style={{ width: 340, borderRight: "1px solid var(--border)", overflowY: "auto", background: "var(--panel)" }}>
+              <div className="aa-vault-cards">
                 {filtered.map((item) => {
                   const isSel = item.id === selectedItem?.id;
+                  const sameCount = sessions.filter((s) => item.responses[s.id]?.bypassStatus === "SAME").length;
+                  const simCount = sessions.filter((s) => item.responses[s.id]?.bypassStatus === "SIMILAR").length;
                   return (
                     <div
                       key={item.id}
-                      className={`aa-vault-list-item ${isSel ? "selected" : ""}`}
+                      role="button"
+                      tabIndex={0}
+                      className={`aa-vault-card${isSel ? " selected" : ""}`}
                       onClick={() => setSelectedId(item.id)}
-                      style={{
-                        padding: "8px 10px",
-                        borderBottom: "1px solid var(--border)",
-                        cursor: "pointer",
-                        background: isSel ? "var(--sel)" : "transparent",
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedId(item.id);
+                        }
                       }}
                     >
-                      <div className="row" style={{ alignItems: "center", justifyContent: "space-between", marginBottom: 3 }}>
-                        <span style={{ fontWeight: 600, fontSize: 12 }}>
-                          <span className="method">{item.method}</span>{" "}
-                          <span className="mono" style={{ fontSize: 11.5 }}>{item.path}</span>
+                      <div className="aa-vault-card-top">
+                        <span className="method">{item.method}</span>
+                        <span className="aa-vault-card-path mono ellipsis" title={item.path}>
+                          {item.path}
                         </span>
                         <button
                           type="button"
-                          className="icon-btn small muted"
+                          className="aa-vault-card-del"
                           title="Delete from vault"
+                          aria-label={`Delete ${item.endpointKey}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             onDelete(item.id);
@@ -996,139 +1073,164 @@ export function EndpointVaultModal({
                           ✕
                         </button>
                       </div>
-                      <div className="row gap small muted" style={{ fontSize: 10.5, flexWrap: "wrap", alignItems: "center" }}>
-                        <span>{item.host}</span>
-                        <span>•</span>
+                      <div className="aa-vault-card-meta">
+                        <span className="ellipsis" title={item.host}>{item.host}</span>
+                        <span className="aa-vault-sep">·</span>
                         <span className={statusClass(item.originalStatus)}>{item.originalStatus ?? "—"}</span>
-                        <span>({item.originalLength ?? 0}b)</span>
-                        <span>•</span>
-                        <span>{new Date(item.storedAt).toLocaleTimeString()}</span>
+                        <span className="aa-vault-sep">·</span>
+                        <span>{item.originalLength ?? 0} B</span>
+                        <span className="aa-vault-sep">·</span>
+                        <span>{new Date(item.storedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
                       </div>
-                      {/* Mini session badges */}
-                      <div className="row gap" style={{ gap: 4, marginTop: 4, flexWrap: "wrap" }}>
+                      <div className="aa-vault-card-verdicts">
                         {sessions.map((s) => {
                           const r = item.responses[s.id];
                           const st = r?.bypassStatus ?? "NA";
                           return (
                             <span
                               key={s.id}
-                              style={{
-                                fontSize: 9.5,
-                                padding: "1px 4px",
-                                borderRadius: 3,
-                                border: `1px solid ${s.color}`,
-                                color: s.color,
-                              }}
-                              title={`${s.name}: ${r?.status ?? "—"} (${st})`}
+                              className="aa-vault-sess-item"
+                              title={`${s.name}: HTTP ${r?.status ?? "—"} (${st})`}
                             >
-                              {s.name}: {r?.status ?? "—"}
+                              <span className="aa-sess-dot" style={{ background: s.color }} />
+                              <span className="aa-vault-sess-name">{s.name}</span>
+                              <span className={statusClass(r?.status ?? null)}>{r?.status ?? "—"}</span>
+                              {st !== "NA" && (
+                                <span className={st === "SAME" ? "s5" : st === "SIMILAR" ? "s4" : "s2"}>
+                                  {st === "DIFFERENT" ? "DIFF" : st}
+                                </span>
+                              )}
                             </span>
                           );
                         })}
+                        {(sameCount > 0 || simCount > 0) && (
+                          <span className="aa-vault-flag s5" title="Potential authorization issue in stored baseline">
+                            {sameCount > 0 ? `${sameCount} SAME` : `${simCount} SIM`}
+                          </span>
+                        )}
                       </div>
+                      {item.comment && (
+                        <div className="aa-vault-card-note ellipsis" title={item.comment}>
+                          {item.comment}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
+                {filtered.length === 0 && (
+                  <div className="aa-vault-rail-empty muted small">No stored baselines match this filter.</div>
+                )}
               </div>
+            </aside>
 
-              {/* Right pane: detail inspector */}
-              {selectedItem ? (
-                <div className="col fill" style={{ minWidth: 0, overflow: "hidden" }}>
-                  {/* Detail header */}
-                  <div style={{ padding: "8px 12px", borderBottom: "1px solid var(--border)", background: "var(--panel-2)" }}>
-                    <div className="row" style={{ alignItems: "center", justifyContent: "space-between" }}>
-                      <span className="mono" style={{ fontSize: 13, fontWeight: 600 }}>
-                        <span className="method">{selectedItem.method}</span> {selectedItem.url}
-                      </span>
-                      {onSendToReplay && (
-                        <button
-                          type="button"
-                          className="btn small"
-                          onClick={() => {
-                            try {
-                              const u = new URL(selectedItem.url);
-                              onSendToReplay({
-                                raw: selectedItem.rawRequest,
-                                target: u.origin,
-                                title: `Vault: ${selectedItem.endpointKey}`,
-                              });
-                            } catch {
-                              onSendToReplay({
-                                raw: selectedItem.rawRequest,
-                                target: selectedItem.host,
-                                title: `Vault: ${selectedItem.endpointKey}`,
-                              });
-                            }
-                          }}
-                        >
-                          Send to Replay
-                        </button>
-                      )}
-                    </div>
-                    <div className="row gap small muted" style={{ marginTop: 4 }}>
-                      <span>Saved: {new Date(selectedItem.storedAt).toLocaleString()}</span>
-                      {selectedItem.comment && <span>• Note: {selectedItem.comment}</span>}
-                    </div>
+            {/* Detail inspector */}
+            {selectedItem ? (
+              <section className="aa-vault-inspector">
+                <div className="aa-vault-inspector-head">
+                  <div className="aa-vault-inspector-url">
+                    <span className="method">{selectedItem.method}</span>
+                    <span className="mono ellipsis" title={selectedItem.url}>{selectedItem.url}</span>
                   </div>
-
-                  {/* Top-Table Summary Grid */}
-                  <div style={{ overflowX: "auto", borderBottom: "1px solid var(--border)", background: "var(--panel)" }}>
-                    <table className="aa-table" style={{ fontSize: 11.5 }}>
-                      <thead>
-                        <tr>
-                          <th>Target</th>
-                          <th className="right">Code</th>
-                          <th className="right">Length</th>
-                          <th className="right">Diff</th>
-                          <th className="center">Verdict</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <tr>
-                          <td className="mono" style={{ fontWeight: 600 }}>Original</td>
-                          <td className={`right ${statusClass(selectedItem.originalStatus)}`}>{selectedItem.originalStatus ?? "—"}</td>
-                          <td className="right muted">{selectedItem.originalLength ?? "—"}</td>
-                          <td className="right muted">0</td>
-                          <td className="center muted">Baseline</td>
-                        </tr>
-                        {sessions.map((s) => {
-                          const r = selectedItem.responses[s.id];
-                          const d =
-                            selectedItem.originalLength != null && r?.length != null
-                              ? selectedItem.originalLength - r.length
-                              : null;
-                          const st = r?.bypassStatus ?? "NA";
-                          return (
-                            <tr key={s.id} onClick={() => setActiveTab(`sess-${s.id}-resp`)}>
-                              <td style={{ color: s.color, fontWeight: 600 }}>{s.name}</td>
-                              <td className={`right ${statusClass(r?.status ?? null)}`}>{r?.status ?? "—"}</td>
-                              <td className="right muted">{r?.length ?? "—"}</td>
-                              <td className="right muted">{d ?? "—"}</td>
-                              <td className="center">
-                                <span className={bypassBadgeClass(st)}>{st === "NA" ? "N/A" : st}</span>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  {/* Inspector Tabs */}
-                  <div className="tabs" style={{ background: "var(--panel)", borderBottom: "1px solid var(--border)", padding: "0 8px" }}>
+                  <div className="aa-vault-inspector-actions">
                     <button
                       type="button"
-                      className={`tab ${activeTab === "original-req" ? "active" : ""}`}
-                      onClick={() => setActiveTab("original-req")}
+                      className="btn small"
+                      onClick={() => navigator.clipboard?.writeText(selectedItem.url).then(() => app.toast("URL copied"))}
                     >
-                      Original Request
+                      Copy URL
                     </button>
                     <button
                       type="button"
-                      className={`tab ${activeTab === "original-resp" ? "active" : ""}`}
-                      onClick={() => setActiveTab("original-resp")}
+                      className="btn small"
+                      onClick={() => sendSelectedToOrganiser()}
                     >
-                      Original Response ({selectedItem.originalStatus ?? "—"})
+                      Send to Organiser
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small primary"
+                      onClick={() => sendSelectedToReplay(activeReqRaw || selectedItem.rawRequest, activeSessObj?.name)}
+                    >
+                      Send to Replay
+                    </button>
+                  </div>
+                </div>
+                <div className="aa-vault-inspector-sub">
+                  <span>Saved {new Date(selectedItem.storedAt).toLocaleString()}</span>
+                  <span className="aa-vault-sep">·</span>
+                  <span>Original {selectedItem.originalStatus ?? "—"} ({selectedItem.originalLength ?? 0} B)</span>
+                  {selectedItem.comment && (
+                    <>
+                      <span className="aa-vault-sep">·</span>
+                      <span>Note: {selectedItem.comment}</span>
+                    </>
+                  )}
+                </div>
+
+                {/* Comparison matrix */}
+                <div className="aa-vault-matrix-wrap">
+                  <table className="aa-table aa-vault-matrix">
+                    <thead>
+                      <tr>
+                        <th>Session</th>
+                        <th className="right">Code</th>
+                        <th className="right">Length</th>
+                        <th className="right">Diff</th>
+                        <th className="center">Verdict</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        className={validSessionTab === "original" ? "selected" : undefined}
+                        onClick={() => setActiveSessionTab("original")}
+                      >
+                        <td className="mono" style={{ fontWeight: 600 }}>Original</td>
+                        <td className={`right ${statusClass(selectedItem.originalStatus)}`}>{selectedItem.originalStatus ?? "—"}</td>
+                        <td className="right muted">{selectedItem.originalLength ?? "—"}</td>
+                        <td className="right muted">0</td>
+                        <td className="center muted">Baseline</td>
+                      </tr>
+                      {sessions.map((s) => {
+                        const r = selectedItem.responses[s.id];
+                        const d =
+                          selectedItem.originalLength != null && r?.length != null
+                            ? selectedItem.originalLength - r.length
+                            : null;
+                        const st = r?.bypassStatus ?? "NA";
+                        return (
+                          <tr
+                            key={s.id}
+                            className={validSessionTab === s.id ? "selected" : undefined}
+                            onClick={() => setActiveSessionTab(s.id)}
+                          >
+                            <td>
+                              <span className="aa-vault-sess-cell">
+                                <span className="aa-sess-dot" style={{ background: s.color }} />
+                                <span style={{ fontWeight: 600 }}>{s.name}</span>
+                              </span>
+                            </td>
+                            <td className={`right ${statusClass(r?.status ?? null)}`}>{r?.status ?? "—"}</td>
+                            <td className="right muted">{r?.length ?? "—"}</td>
+                            <td className="right muted">{d ?? "—"}</td>
+                            <td className="center">
+                              <span className={bypassBadgeClass(st)}>{st === "NA" ? "N/A" : st}</span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Message tabs + HttpView */}
+                <div className="aa-vault-viewer">
+                  <div className="subtabs">
+                    <button
+                      type="button"
+                      className={validSessionTab === "original" ? "on" : ""}
+                      onClick={() => setActiveSessionTab("original")}
+                    >
+                      Original
                     </button>
                     {sessions.map((s) => {
                       const r = selectedItem.responses[s.id];
@@ -1136,63 +1238,104 @@ export function EndpointVaultModal({
                         <button
                           key={s.id}
                           type="button"
-                          className={`tab ${activeTab === `sess-${s.id}-req` || activeTab === `sess-${s.id}-resp` ? "active" : ""}`}
-                          onClick={() => setActiveTab(`sess-${s.id}-resp`)}
-                          style={{ borderBottomColor: activeTab === `sess-${s.id}-req` || activeTab === `sess-${s.id}-resp` ? s.color : undefined }}
+                          className={validSessionTab === s.id ? "on" : ""}
+                          onClick={() => setActiveSessionTab(s.id)}
                         >
-                          <span style={{ color: s.color }}>● {s.name}</span> ({r?.status ?? "—"})
+                          <span className="aa-sess-dot" style={{ background: s.color }} />
+                          <span>{s.name}</span>
+                          {r?.status != null && <span className={`small ${statusClass(r.status)}`}>{r.status}</span>}
                         </button>
                       );
                     })}
-                  </div>
-
-                  {/* Inspector Sub-tabs if session selected */}
-                  {activeTab.startsWith("sess-") && (
-                    <div className="row gap" style={{ padding: "4px 8px", background: "var(--panel-2)", borderBottom: "1px solid var(--border)" }}>
-                      {(() => {
-                        const isReq = activeTab.endsWith("-req");
-                        const sessId = activeTab.slice("sess-".length, isReq ? -"-req".length : -"-resp".length);
-                        return (
-                          <>
-                            <button
-                              type="button"
-                              className={`btn small ${isReq ? "primary" : ""}`}
-                              onClick={() => setActiveTab(`sess-${sessId}-req`)}
-                            >
-                              Session Request
-                            </button>
-                            <button
-                              type="button"
-                              className={`btn small ${!isReq ? "primary" : ""}`}
-                              onClick={() => setActiveTab(`sess-${sessId}-resp`)}
-                            >
-                              Session Response
-                            </button>
-                          </>
-                        );
-                      })()}
+                    <div className="aa-vault-subtab-seg">
+                      <button
+                        type="button"
+                        className={activeSubTab === "request" ? "on" : ""}
+                        onClick={() => setActiveSubTab("request")}
+                      >
+                        Request
+                      </button>
+                      <button
+                        type="button"
+                        className={activeSubTab === "response" ? "on" : ""}
+                        onClick={() => setActiveSubTab("response")}
+                      >
+                        Response
+                      </button>
                     </div>
-                  )}
-
-                  {/* Content viewer */}
-                  <div className="fill col" style={{ overflow: "auto", padding: 8 }}>
-                    <pre className="mono small" style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
-                      {(() => {
-                        if (activeTab === "original-req") return selectedItem.rawRequest || "(Empty request)";
-                        if (activeTab === "original-resp") return selectedItem.rawResponse || "(Empty response)";
-                        const isReq = activeTab.endsWith("-req");
-                        const sessId = activeTab.slice("sess-".length, isReq ? -"-req".length : -"-resp".length);
-                        const r = selectedItem.responses[sessId];
-                        if (isReq) return r?.rawRequest || "(No session request recorded)";
-                        return r?.rawResponse || (r?.error ? `Error: ${r.error}` : "(No session response recorded)");
-                      })()}
-                    </pre>
+                  </div>
+                  <div className="aa-vault-http-pane">
+                    <HttpView
+                      value={activePaneRaw}
+                      isResponse={activeSubTab === "response"}
+                      allowRequestTools={activeSubTab === "request"}
+                      title={
+                        validSessionTab === "original"
+                          ? `Original ${activeSubTab === "request" ? "Request" : "Response"}`
+                          : `${activeSessObj?.name ?? validSessionTab} ${activeSubTab === "request" ? "Request" : "Response"}`
+                      }
+                      target={originOf(selectedItem.url)}
+                      placeholder={
+                        activeSessRes?.error
+                          ? `Error: ${activeSessRes.error}`
+                          : `No ${activeSubTab} recorded for this baseline.`
+                      }
+                      onSendToDecoder={app.sendToDecoder}
+                      onSendToComparer={app.sendToComparer}
+                      onToast={app.toast}
+                      contextMenu={({ isResponse, selection }) =>
+                        buildMessageContextMenu({
+                          isResponse,
+                          onSendToReplay: activeReqRaw
+                            ? () => sendSelectedToReplay(activeReqRaw, activeSessObj?.name)
+                            : undefined,
+                          onSendToOrganiser: activeReqRaw ? (cid) => sendSelectedToOrganiser(cid) : undefined,
+                          organiserCollections: app.organiser.collections,
+                          onSendToFuzzer:
+                            !isResponse && activeReqRaw
+                              ? () => app.sendToFuzzer({ raw: activeReqRaw, target: originOf(selectedItem.url) })
+                              : undefined,
+                          onSendToCodec: activePaneRaw
+                            ? () => app.sendToDecoder(selection || activePaneRaw)
+                            : undefined,
+                          onSendRequestToDiff: activeReqRaw ? () => app.sendToComparer(activeReqRaw) : undefined,
+                          onSendResponseToDiff: activeRespRaw ? () => app.sendToComparer(activeRespRaw) : undefined,
+                          onRequestInBrowser: () => void openUrlInBrowser(selectedItem.url, app.toast),
+                          onOpenResponseInBrowser: activeRespRaw
+                            ? () => void openResponseInBrowser(activeRespRaw, selectedItem.url, app.toast)
+                            : undefined,
+                          onAddHostToScope: () => void updateHostScope(selectedItem.url, "include", app.toast),
+                          onExcludeHostFromScope: () => void updateHostScope(selectedItem.url, "exclude", app.toast),
+                          onRevealInSiteMap: () => {
+                            onClose();
+                            app.setTab("target");
+                            setTimeout(() => dispatchFocusSiteMap({ url: selectedItem.url }), 0);
+                          },
+                          onCopyUrl: () =>
+                            navigator.clipboard?.writeText(selectedItem.url).then(() => app.toast("URL copied")),
+                          onCopyAsCurl:
+                            !isResponse && activeReqRaw
+                              ? () => copyAsCurl(activeReqRaw, originOf(selectedItem.url), false, app.toast)
+                              : undefined,
+                          onSaveItem: activePaneRaw
+                            ? () => {
+                                const content = buildSaveItemContent(activeReqRaw, activeRespRaw);
+                                downloadTextFile(
+                                  defaultItemFilename(selectedItem.url, isResponse ? "response" : "request"),
+                                  content,
+                                );
+                                app.toast("Saved baseline to file");
+                              }
+                            : undefined,
+                        })
+                      }
+                    />
                   </div>
                 </div>
-              ) : (
-                <div className="fill center muted">Select an endpoint to inspect</div>
-              )}
-            </div>
+              </section>
+            ) : (
+              <div className="aa-vault-empty muted">Select an endpoint from the left rail to inspect its baseline.</div>
+            )}
           </div>
         )}
       </div>

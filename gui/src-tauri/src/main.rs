@@ -21,9 +21,24 @@ use serde_json::{json, Value};
 use tauri::Manager;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 
 static CLI_NAME: OnceLock<String> = OnceLock::new();
+
+/// Caps concurrent `brainproxy` CLI child processes so slow SQLite queries or UI bursts can
+/// never accumulate hundreds of processes and gigabytes of RAM. Regular calls and long-running
+/// cancellable calls (content search, browser login) use separate pools so long operations never
+/// starve quick UI requests.
+struct CliLimiter {
+    regular: Semaphore,
+    cancellable: Semaphore,
+}
+
+impl Default for CliLimiter {
+    fn default() -> Self {
+        Self { regular: Semaphore::new(6), cancellable: Semaphore::new(4) }
+    }
+}
 
 /// The CLI's file name: the sidecar's (`bundle.externalBin`) in the config this app was built
 /// with, else `brainproxy`. Releases bundle `binaries/brainproxy`; a dev package
@@ -102,7 +117,16 @@ async fn cli(
         Ok(files) => files,
         Err(e) => return failure(format!("cannot stage request files: {e}")),
     };
-    let Some(call) = call else { return run(&project, &args, stdin, &env).await };
+    let limiter = app.state::<CliLimiter>();
+    let Some(call) = call else {
+        let Ok(_permit) = limiter.regular.acquire().await else {
+            return failure("cli process limiter closed".into());
+        };
+        return run(&project, &args, stdin, &env).await;
+    };
+    let Ok(_permit) = limiter.cancellable.acquire().await else {
+        return failure("cli process limiter closed".into());
+    };
     let mut child = match spawn(&project, &args, stdin, &env) {
         Ok(c) => c,
         Err(e) => return e,
@@ -340,6 +364,7 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .manage(TempLocks::default())
         .manage(Cancellable::default())
+        .manage(CliLimiter::default())
         .invoke_handler(tauri::generate_handler![
             cli,
             cli_cancel,

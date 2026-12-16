@@ -197,7 +197,7 @@ export const PWNFOX_COLORS = [
   { name: "Green", value: "#98c379" },
   { name: "Cyan", value: "#56b6c2" },
   { name: "Blue", value: "#61afef" },
-  { name: "Purple", value: "#c678dd" },
+  { name: "Magenta", value: "#c678dd" },
   { name: "Pink", value: "#ff79c6" },
 ];
 
@@ -595,10 +595,15 @@ export function evaluateGlobalFilters(
   filters: GlobalFilters,
   scopeEntries: string[],
   excludeEntries: string[] = [],
+  isInScope?: (url: string) => boolean,
 ): keyof FilterCounts | null {
-  if (filters.onlyInScope && (scopeEntries.length > 0 || excludeEntries.length > 0)) {
-    if (!urlMatchesEngagementScope(candidate.url, scopeEntries, excludeEntries)) {
-      return "onlyInScope";
+  if (filters.onlyInScope) {
+    if (isInScope) {
+      if (!isInScope(candidate.url)) return "onlyInScope";
+    } else if (scopeEntries.length > 0 || excludeEntries.length > 0) {
+      if (!urlMatchesEngagementScope(candidate.url, scopeEntries, excludeEntries)) {
+        return "onlyInScope";
+      }
     }
   }
   if (filters.onlyProxy) {
@@ -801,6 +806,7 @@ function pwnfoxColorsMatch(a: string, b: string): boolean {
     if (aNorm === bNorm) return true;
     if ((aNorm === "cyan" && bNorm === "turquoise") || (aNorm === "turquoise" && bNorm === "cyan")) return true;
     if ((aNorm === "gray" && bNorm === "grey") || (aNorm === "grey" && bNorm === "gray")) return true;
+    if ((aNorm === "purple" && bNorm === "magenta") || (aNorm === "magenta" && bNorm === "purple")) return true;
   }
   return false;
 }

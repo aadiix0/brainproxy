@@ -1411,7 +1411,7 @@ byte, side by side or unified.
 
 Every app action is a command; `--format json` (the default when output isn't a terminal)
 gives one JSON object per call, with `ok`, the command, and `data` or an `error` with a
-`kind`. `brainproxy capabilities` describes all 222 commands, their flags, and exit codes.
+`kind`. `brainproxy capabilities` describes all 224 commands, their flags, and exit codes.
 
 When a command's output can contain anything from the target (bodies, headers, page
 titles, out-of-band interactions, finding evidence), the object also has
@@ -1491,6 +1491,9 @@ brainproxy history list --contains 'Bearer [A-Za-z0-9._-]{20,}' --regex   # a re
 brainproxy history list --filter 'status:5xx resp.body:"stack trace" NOT path:/health'   # the filter language (Traffic's Query)
 brainproxy intercept enable --filter 'method=POST NOT path:/static'   # hold only what the same language matches
 brainproxy intercept set --path '^/api' --filter 'method=POST'   # the same filters, intercept left on or off
+brainproxy intercept forward-all                                 # forward every currently pending message (disable also auto-forwards)
+brainproxy intercept drop-all                                    # drop every currently pending message
+brainproxy scope set --rules-json -                              # replace Burp-style protocol/host/port/file scope rules from stdin
 brainproxy history filters list                           # the app's saved Traffic filters, kept in the project
 echo '{"filters":[{"name":"errors","filter":{"text":"status:5xx","query":true}}]}' \
     | brainproxy history filters save --append            # adds one (replaces them without --append)

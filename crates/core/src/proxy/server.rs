@@ -58,7 +58,7 @@ use crate::ws::db::WsEvent;
 use crate::ws::relay::{Hold, Hooks};
 use crate::ws::{Deflate, Direction, Message};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SETTINGS_REFRESH: Duration = Duration::from_millis(300);
 /// Bytes of captures and WebSocket messages that may wait for the recorder thread.
 const RECORD_BUDGET: usize = 64 * 1024 * 1024;
@@ -1287,9 +1287,10 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
     let live = live(ctx);
     let pwnfox = live.pwnfox.enabled.then(|| pwnfox_color(&req_head.headers)).flatten();
     let pwnfox_tag = pwnfox.map(pwnfox_tag);
+    let url_in_scope = live.scope.allows_url(&target.scheme, &target.host, target.port, &req_head.target);
     // Outside the recording scope the row keeps the request line only (unless out-of-scope
     // traffic is recorded too): every request that goes out leaves a row.
-    let omit = (!live.scope.allows(&target.host) && !live.scope.record_out_of_scope).then_some(OUT_OF_SCOPE);
+    let omit = (!url_in_scope && !live.scope.record_out_of_scope).then_some(OUT_OF_SCOPE);
     let row = |target: &Target, request: &[u8], response: Option<&[u8]>, ms: Option<i64>, error: Option<&str>| {
         let mut c = match omit {
             Some(reason) => crate::sent::content_omitted("proxy", target, request, response, ms, error, reason),
@@ -1303,8 +1304,7 @@ async fn handle_request(ctx: &Arc<Ctx>, target: &Target, mut request: Vec<u8>, h
     // Intercept, rules, and the auth session apply only to requests that can go out: in the
     // proxy scope and allowed by the engagement. A request the guard will refuse anyway is
     // never held for a decision.
-    let in_scope =
-        live.scope.allows(&target.host) && ctx.guard.as_ref().is_some_and(|g| g.may_allow(&target.host, target.port));
+    let in_scope = url_in_scope && ctx.guard.as_ref().is_some_and(|g| g.may_allow(&target.host, target.port));
 
     let auth = ctx.auth.as_ref().filter(|_| in_scope);
     let mut prepared = None;

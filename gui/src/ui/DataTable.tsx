@@ -1,7 +1,26 @@
-// A dense, virtualized, sortable table with resizable columns and keyboard selection.
-// Rows have a fixed height, so only the visible slice is rendered.
+// A dense, virtualized, sortable table with drag-and-drop reorderable, resizable,
+// hideable columns persisted per project via `.bpdb` `ui_prefs`.
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
+import { useOptionalApp } from "../store";
+import { Menu, useMenu, type MenuEntry } from "./Menu";
+import {
+  estimateAutoFitWidth,
+  fallbackTableId,
+  reorderColumnKeys,
+  resolveOrderedColumns,
+  toggleHiddenKey,
+  type TablePref,
+} from "./tablePrefs";
 
 export interface Column<T> {
   key: string;
@@ -14,6 +33,8 @@ export interface Column<T> {
 }
 
 interface Props<T> {
+  /** Stable identifier used to persist column order, widths, visibility, and sort in `.bpdb`. */
+  id?: string;
   rows: T[];
   columns: Column<T>[];
   rowKey: (row: T) => number | string;
@@ -35,16 +56,59 @@ interface Props<T> {
 const ROW = 24;
 
 export function DataTable<T>(p: Props<T>) {
-  const [sort, setSort] = useState(p.initialSort ?? { key: p.columns[0].key, desc: false });
-  const [widths, setWidths] = useState<Record<string, number>>({});
+  const app = useOptionalApp();
+  const colKeysSig = p.columns.map((c) => c.key).join(",");
+  const tableId = useMemo(
+    () => p.id ?? fallbackTableId(p.columns.map((c) => c.key)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [p.id, colKeysSig],
+  );
+  const persisted: TablePref | undefined = app?.uiPrefs.tables[tableId];
+
+  const defaultSort = p.initialSort ?? { key: p.columns[0]?.key ?? "", desc: false };
+  const [localSort, setLocalSort] = useState(defaultSort);
+  const sort = persisted?.sort ?? localSort;
+
+  const [dragWidths, setDragWidths] = useState<Record<string, number>>({});
+  const [localPref, setLocalPref] = useState<TablePref>({});
+  const activePref = app ? persisted : localPref;
+
+  const [dragKey, setDragKey] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ key: string; place: "before" | "after" } | null>(null);
+
   const [scroll, setScroll] = useState(0);
   const [height, setHeight] = useState(400);
   const box = useRef<HTMLDivElement>(null);
   const tableRef = useRef<HTMLDivElement>(null);
   const lastClickedIndex = useRef<number>(-1);
+  const headerMenu = useMenu();
+
+  const updatePref = (patch: Partial<TablePref> | ((cur: TablePref) => TablePref)) => {
+    if (app) {
+      app.setTablePref(tableId, patch);
+    } else {
+      setLocalPref((cur) => (typeof patch === "function" ? patch(cur) : { ...cur, ...patch }));
+    }
+  };
+
+  const resetPref = () => {
+    setDragWidths({});
+    setLocalSort(defaultSort);
+    if (app) app.resetTablePref(tableId);
+    else setLocalPref({});
+  };
+
+  const { ordered: orderedColumns, visible: visibleColumns, hiddenSet } = useMemo(
+    () => resolveOrderedColumns(p.columns, activePref),
+    [p.columns, activePref],
+  );
+
+  const effectiveWidth = (c: Column<T>): number =>
+    dragWidths[c.key] ?? activePref?.widths?.[c.key] ?? c.width;
 
   useLayoutEffect(() => {
-    const el = box.current!;
+    const el = box.current;
+    if (!el) return;
     const ro = new ResizeObserver(() => setHeight(el.clientHeight));
     ro.observe(el);
     return () => ro.disconnect();
@@ -58,12 +122,13 @@ export function DataTable<T>(p: Props<T>) {
       const y = col.value(b);
       if (x == null) return y == null ? 0 : 1;
       if (y == null) return -1;
-      return x < y ? -1 : x > y ? 1 : 0;
+      if (typeof x === "number" && typeof y === "number") return x - y;
+      return String(x).localeCompare(String(y), undefined, { numeric: true, sensitivity: "base" });
     });
     return sort.desc ? out.reverse() : out;
   }, [p.rows, p.columns, sort]);
 
-  const template = p.columns.map((c) => `${widths[c.key] ?? c.width}px`).join(" ") + " minmax(0,1fr)";
+  const template = visibleColumns.map((c) => `${effectiveWidth(c)}px`).join(" ") + " minmax(0,1fr)";
   const first = Math.max(0, Math.floor(scroll / ROW) - 10);
   const last = Math.min(sorted.length, Math.ceil((scroll + height) / ROW) + 10);
   const index = p.selected == null ? -1 : sorted.findIndex((r) => p.rowKey(r) === p.selected);
@@ -75,13 +140,9 @@ export function DataTable<T>(p: Props<T>) {
     if (atEnd) onEnd.current?.();
   }, [atEnd, sorted.length]);
 
-  // The selection last scrolled into view. Only a new selection (by keyboard, click or a view
-  // picking one) scrolls: rows added around it (a poll, newest first) move its index, and
-  // following that would pull the list back from wherever it was scrolled to on every poll.
   const revealed = useRef<number | string | null>(null);
   useEffect(() => {
     const el = box.current;
-    // Not in the list (filtered out, or none): shown again when it comes back.
     if (index < 0) revealed.current = null;
     if (!el || index < 0 || revealed.current === p.selected) return;
     revealed.current = p.selected ?? null;
@@ -89,6 +150,12 @@ export function DataTable<T>(p: Props<T>) {
     if (top < el.scrollTop) el.scrollTop = top;
     else if (top + ROW * 2 > el.scrollTop + el.clientHeight) el.scrollTop = top + ROW * 2 - el.clientHeight;
   }, [index, p.selected]);
+
+  const applySort = (key: string, desc?: boolean) => {
+    const next = { key, desc: desc ?? (sort.key === key ? !sort.desc : false) };
+    setLocalSort(next);
+    updatePref({ sort: next });
+  };
 
   const onKey = (e: React.KeyboardEvent) => {
     if ((e.ctrlKey || e.metaKey) && (e.key === "a" || e.key === "A")) {
@@ -113,7 +180,6 @@ export function DataTable<T>(p: Props<T>) {
 
     if (!sorted.length || !p.onSelect) return;
     const step = { ArrowDown: 1, ArrowUp: -1, PageDown: 20, PageUp: -20 }[e.key];
-    // A move with Ctrl, ⌘ or Alt is a shortcut (Replay's next tab, say), left to it.
     if (step && (e.ctrlKey || e.metaKey || e.altKey)) return;
     if (step) {
       e.preventDefault();
@@ -173,13 +239,107 @@ export function DataTable<T>(p: Props<T>) {
   };
 
   const startResize = (key: string, startX: number, startW: number) => {
-    const move = (e: globalThis.MouseEvent) => setWidths((w) => ({ ...w, [key]: Math.max(32, startW + e.clientX - startX) }));
+    let finalW = startW;
+    const move = (e: globalThis.MouseEvent) => {
+      finalW = Math.max(32, Math.min(1800, Math.round(startW + e.clientX - startX)));
+      setDragWidths((w) => ({ ...w, [key]: finalW }));
+    };
     const up = () => {
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
+      setDragWidths((w) => {
+        const next = { ...w };
+        delete next[key];
+        return next;
+      });
+      updatePref((cur) => ({ ...cur, widths: { ...(cur.widths ?? {}), [key]: finalW } }));
     };
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
+  };
+
+  const autoFitColumn = (col: Column<T>) => {
+    const fitted = estimateAutoFitWidth(
+      col.label,
+      sorted.map((r) => col.value(r)),
+    );
+    updatePref((cur) => ({ ...cur, widths: { ...(cur.widths ?? {}), [col.key]: fitted } }));
+  };
+
+  const handleDragStart = (key: string, e: DragEvent<HTMLDivElement>) => {
+    setDragKey(key);
+    e.dataTransfer.effectAllowed = "move";
+    try {
+      e.dataTransfer.setData("text/plain", key);
+    } catch {}
+  };
+
+  const handleDragOver = (targetKey: string, e: DragEvent<HTMLDivElement>) => {
+    if (!dragKey || dragKey === targetKey) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    const rect = e.currentTarget.getBoundingClientRect();
+    const place: "before" | "after" = e.clientX - rect.left < rect.width / 2 ? "before" : "after";
+    setDropTarget((cur) => (cur?.key === targetKey && cur.place === place ? cur : { key: targetKey, place }));
+  };
+
+  const handleDrop = (targetKey: string, e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const fromKey = dragKey;
+    const place = dropTarget?.key === targetKey ? dropTarget.place : "before";
+    setDragKey(null);
+    setDropTarget(null);
+    if (!fromKey || fromKey === targetKey) return;
+    const currentKeys = orderedColumns.map((c) => c.key);
+    const nextOrder = reorderColumnKeys(currentKeys, fromKey, targetKey, place);
+    updatePref({ order: nextOrder });
+  };
+
+  const openHeaderMenu = (col: Column<T> | null, e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const allKeys = orderedColumns.map((c) => c.key);
+    const items: MenuEntry[] = [];
+    if (col) {
+      items.push(
+        {
+          label: `Sort "${col.label}" ascending`,
+          selected: sort.key === col.key && !sort.desc,
+          action: () => applySort(col.key, false),
+        },
+        {
+          label: `Sort "${col.label}" descending`,
+          selected: sort.key === col.key && sort.desc,
+          action: () => applySort(col.key, true),
+        },
+        {
+          label: `Auto-fit "${col.label}" width`,
+          action: () => autoFitColumn(col),
+        },
+        "-",
+      );
+    }
+    items.push({ section: "Columns" });
+    for (const c of orderedColumns) {
+      const visible = !hiddenSet.has(c.key);
+      const isLastVisible = visible && visibleColumns.length <= 1;
+      items.push({
+        label: c.label || c.key,
+        disabled: isLastVisible,
+        toggle: {
+          checked: visible,
+          onToggle: () => {
+            const nextHidden = toggleHiddenKey(allKeys, [...hiddenSet], c.key);
+            updatePref({ hidden: nextHidden });
+          },
+        },
+      });
+    }
+    items.push("-", {
+      label: "Reset columns to default",
+      action: resetPref,
+    });
+    headerMenu.open(e, items);
   };
 
   return (
@@ -190,26 +350,49 @@ export function DataTable<T>(p: Props<T>) {
       onKeyDown={onKey}
       onMouseDown={() => tableRef.current?.focus()}
     >
-      <div className="table-head" style={{ gridTemplateColumns: template }}>
-        {p.columns.map((c) => (
-          <div
-            key={c.key}
-            className={`th ${c.align ?? ""} ${sort.key === c.key ? "sorted" : ""}`}
-            onClick={() => setSort((s) => ({ key: c.key, desc: s.key === c.key ? !s.desc : false }))}
-          >
-            {c.label}
-            {sort.key === c.key && <span className="sort">{sort.desc ? "▾" : "▴"}</span>}
-            <span
-              className="resize"
-              onClick={(e) => e.stopPropagation()}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                startResize(c.key, e.clientX, widths[c.key] ?? c.width);
+      <div className="table-head" style={{ gridTemplateColumns: template }} onContextMenu={(e) => openHeaderMenu(null, e)}>
+        {visibleColumns.map((c) => {
+          const dropCls =
+            dropTarget?.key === c.key ? (dropTarget.place === "before" ? " drop-before" : " drop-after") : "";
+          const dragCls = dragKey === c.key ? " dragging" : "";
+          return (
+            <div
+              key={c.key}
+              className={`th ${c.align ?? ""} ${sort.key === c.key ? "sorted" : ""}${dragCls}${dropCls}`}
+              draggable
+              title="Click to sort · Drag to reorder · Right-click for columns"
+              onClick={() => applySort(c.key)}
+              onContextMenu={(e) => openHeaderMenu(c, e)}
+              onDragStart={(e) => handleDragStart(c.key, e)}
+              onDragOver={(e) => handleDragOver(c.key, e)}
+              onDragLeave={() => setDropTarget((cur) => (cur?.key === c.key ? null : cur))}
+              onDrop={(e) => handleDrop(c.key, e)}
+              onDragEnd={() => {
+                setDragKey(null);
+                setDropTarget(null);
               }}
-            />
-          </div>
-        ))}
-        <div className="th" />
+            >
+              <span className="th-label">{c.label}</span>
+              {sort.key === c.key && <span className="sort">{sort.desc ? "▾" : "▴"}</span>}
+              <span
+                className="resize"
+                draggable={false}
+                title="Drag to resize · Double-click to auto-fit"
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  autoFitColumn(c);
+                }}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  startResize(c.key, e.clientX, effectiveWidth(c));
+                }}
+              />
+            </div>
+          );
+        })}
+        <div className="th" onContextMenu={(e) => openHeaderMenu(null, e)} />
       </div>
       <div className="table-body" ref={box} onScroll={(e) => setScroll(e.currentTarget.scrollTop)}>
         {sorted.length === 0 ? (
@@ -228,7 +411,7 @@ export function DataTable<T>(p: Props<T>) {
                   onDoubleClick={() => p.onActivate?.(row)}
                   onContextMenu={(e) => handleContextMenu(row, rowIndex, e)}
                 >
-                  {p.columns.map((c) => (
+                  {visibleColumns.map((c) => (
                     <div key={c.key} className={`td ${c.align ?? ""}`}>
                       {c.render ? c.render(row) : c.value(row)}
                     </div>
@@ -240,6 +423,8 @@ export function DataTable<T>(p: Props<T>) {
           </div>
         )}
       </div>
+      <Menu menu={headerMenu.menu} close={headerMenu.close} />
     </div>
   );
 }
+

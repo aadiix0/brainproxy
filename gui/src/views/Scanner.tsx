@@ -59,8 +59,8 @@ export function ScannerView({ active }: { active: boolean }) {
   const [selected, setSelected] = useState<number | null>(null);
   const [picked, setPicked] = useState(new Set<number>()); // active rules chosen in Rules, used by New scan
   const [finished, setFinished] = useState<Job | null>(null);
-  // Polled even when the tab is hidden, so finished scans are noticed anywhere.
-  const [jobs, refreshJobs] = usePoll<{ jobs: Job[] }>(() => run(["job", "list", "--limit", "100"]), 2000);
+  // Polled slower when the tab is hidden, so finished scans are still noticed without spawning processes every 2s.
+  const [jobs, refreshJobs] = usePoll<{ jobs: Job[] }>(() => run(["job", "list", "--limit", "100"]), active ? 2500 : 12000);
   const seen = useRef<Map<number, string> | null>(null);
 
   // Toast when a job leaves the running states; jobs first seen after the first poll count as new.
@@ -137,7 +137,7 @@ export function ScannerView({ active }: { active: boolean }) {
         <Tasks jobs={jobs?.jobs ?? []} selected={selected} setSelected={setSelected} refresh={refreshJobs} />
       </div>
       <div className="fill" hidden={sub !== "new"}>
-        <NewScan picked={picked} onLaunched={launched} active={sub === "new"} />
+        <NewScan picked={picked} onLaunched={launched} active={active && sub === "new"} />
       </div>
       <div className="fill" hidden={sub !== "rules"}>
         <Rules active={active && sub === "rules"} picked={picked} setPicked={setPicked} />
@@ -533,13 +533,14 @@ function NewScan({ picked, onLaunched, active }: { picked: Set<number>; onLaunch
   const [quick] = usePoll<{ checks: { id: string; name: string; severity: string }[] }>(
     () => run(["checks", "list", "brainproxy", "--tags", "quick-check", "--limit", "200"]),
     60000,
+    active,
   );
   const [quickId, setQuickId] = useState("");
   const quickCheck = quick?.checks?.find((c) => c.id === quickId) ?? quick?.checks?.[0];
   const [f, setF] = useState(SCAN_DEFAULTS);
   const [hints, setHints] = useState<Suggestions | null>(null);
   // Downloaded Nuclei templates join active scans by default (high severity and up).
-  const [checksStatus] = usePoll<ChecksStatus>(() => run(["checks", "status"]), 30000);
+  const [checksStatus] = usePoll<ChecksStatus>(() => run(["checks", "status"]), 30000, active);
   const nucleiInstalled = checksStatus?.nuclei ?? null;
   const [useNuclei, setUseNuclei] = useState(true);
   const [nucleiSeverity, setNucleiSeverity] = useState("high");
@@ -548,7 +549,7 @@ function NewScan({ picked, onLaunched, active }: { picked: Set<number>; onLaunch
   // recorded, or attack only the listed URLs.
   const [mode, setMode] = useState<"crawl" | "recorded" | "urls">("crawl");
   // A project setting shared with the CLI (`scan prune`), so it isn't a flag of this scan.
-  const [prune, refreshPrune] = usePoll<{ prune: boolean }>(() => run(["scan", "prune"]), 30000);
+  const [prune, refreshPrune] = usePoll<{ prune: boolean }>(() => run(["scan", "prune"]), 30000, active);
   const setPrune = async (on: boolean) => {
     try {
       await run(["scan", "prune", on ? "on" : "off"]);
@@ -566,18 +567,18 @@ function NewScan({ picked, onLaunched, active }: { picked: Set<number>; onLaunch
       })
       .catch(() => {});
   }, []);
-  const [auth] = usePoll<{ profiles: { name: string }[] }>(() => run(["auth", "list"]), 30000);
-  const [policies] = usePolicies();
+  const [auth] = usePoll<{ profiles: { name: string }[] }>(() => run(["auth", "list"]), 30000, active);
+  const [policies] = usePolicies(active);
   // A policy removed in the meantime stays picked (and passed, so the scan refuses to start)
   // rather than quietly becoming every rule.
   const chosenPolicy = policies?.policies?.find((x) => x.name === f.policy);
   const policyGone = !!f.policy && !!policies && !chosenPolicy;
   // Opt-in rules run only when named in Only rules or turned on in the policy: say which won't.
-  const [activeRules] = usePoll<{ rules: RuleInfo[] }>(() => run(["scan", "rules", "--active"]), 300000);
+  const [activeRules] = usePoll<{ rules: RuleInfo[] }>(() => run(["scan", "rules", "--active"]), 300000, active);
   const [scriptChecks] = usePoll<{ scripts: ScriptCheck[] }>(() => run(SCRIPT_LIST_ARGS), 30000, active);
   const optInsOff = optInsLeftOut(activeRules?.rules ?? [], f.rules, chosenPolicy && policyOf(chosenPolicy));
   // The JavaScript crawl needs a Chromium-based browser on this machine.
-  const [browsers] = usePoll<BrowserList>(() => run(["browser", "list"]), 60000);
+  const [browsers] = usePoll<BrowserList>(() => run(["browser", "list"]), 60000, active);
   const canBrowse = hasChromium(browsers);
   const set = (patch: Partial<typeof SCAN_DEFAULTS>) => setF((x) => ({ ...x, ...patch }));
 

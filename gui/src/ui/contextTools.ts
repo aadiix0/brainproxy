@@ -3,6 +3,7 @@
 // passive scan trigger, managed browser handoff, and Site Map focus dispatch.
 
 import { run } from "../api.ts";
+import { dispatchScopeChanged } from "../views/scopeMatcher.ts";
 
 export const SHOW_SITE_MAP_FOCUS = "brainproxy:sitemap:focus";
 
@@ -149,6 +150,22 @@ export async function openUrlInBrowser(url: string | undefined, toast?: ToastFn)
   }
 }
 
+/** Opens the response URL in the managed proxy browser, or downloads the response body if no URL is present. */
+export async function openResponseInBrowser(
+  rawResponse: string,
+  url: string | undefined,
+  toast?: ToastFn,
+): Promise<void> {
+  const clean = (url ?? "").trim();
+  if (clean && /^https?:\/\//i.test(clean)) {
+    return openUrlInBrowser(clean, toast);
+  }
+  const idx = rawResponse.search(/\r?\n\r?\n/);
+  const body = idx >= 0 ? rawResponse.slice(idx).replace(/^\r?\n\r?\n/, "") : rawResponse;
+  downloadTextFile(defaultItemFilename(url, "response.html"), body);
+  toast?.("Saved response body as HTML file", "info");
+}
+
 /** Adds or excludes the host of `urlOrHost` in the active project's proxy scope. */
 export async function updateHostScope(
   urlOrHost: string | undefined,
@@ -163,6 +180,7 @@ export async function updateHostScope(
   const pattern = escapeRegexHost(host);
   try {
     await run(["scope", "add", mode === "include" ? "--include" : "--exclude", pattern]);
+    dispatchScopeChanged();
     toast?.(
       mode === "include" ? `Added ${host} to proxy scope` : `Excluded ${host} from proxy scope`,
       "info",

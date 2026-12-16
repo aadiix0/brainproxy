@@ -315,6 +315,7 @@ test("session helpers, setup round-trip, table filter, and HTML/CSV export", () 
 test("pwnfoxColorName maps preset PwnFox colors and returns null for custom hex", () => {
   assert.equal(pwnfoxColorName("#e06c75"), "red");
   assert.equal(pwnfoxColorName("#61AFEF"), "blue");
+  assert.equal(pwnfoxColorName("#c678dd"), "magenta");
   assert.equal(pwnfoxColorName("#123456"), null);
 });
 

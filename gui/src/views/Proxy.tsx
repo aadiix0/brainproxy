@@ -11,6 +11,7 @@ import { buildMessageContextMenu } from "../ui/httpContextMenu.ts";
 import { Icon } from "../ui/Icons";
 import { Menu, useMenu, type MenuEntry } from "../ui/Menu";
 import { HttpPairSplit } from "../ui/PaneSwitcher";
+import { ScopeQuickToggle } from "../ui/ScopeToggle";
 import { Split } from "../ui/Split";
 import { usePoll } from "../ui/usePoll";
 import { useActions } from "../ui/useActions.ts";
@@ -111,9 +112,11 @@ import {
 import { TrafficFilterModal } from "./TrafficFilterModal.tsx";
 
 export function ProxyView({
+  active = true,
   browsers = [],
   onOpenBrowser,
 }: {
+  active?: boolean;
   browsers?: { id: string; name: string; kind: string }[];
   onOpenBrowser?: (id: string) => void;
 }) {
@@ -200,7 +203,7 @@ export function ProxyView({
       </div>
       <div className="fill" hidden={sub !== "history"}>
         <History
-          active={sub === "history"}
+          active={active && sub === "history"}
           expanded={expanded.history}
           onToggleExpanded={() => toggleExpanded("history")}
           headerSlot={sub === "history" ? historySlot : null}
@@ -209,7 +212,7 @@ export function ProxyView({
       </div>
       <div className="fill" hidden={sub !== "intercept"}>
         <Intercept
-          active={sub === "intercept"}
+          active={active && sub === "intercept"}
           expanded={expanded.intercept}
           onToggleExpanded={() => toggleExpanded("intercept")}
           headerSlot={sub === "intercept" ? interceptSlot : null}
@@ -218,7 +221,7 @@ export function ProxyView({
       </div>
       <div className="fill" hidden={sub !== "ws"}>
         <WebSockets
-          active={sub === "ws"}
+          active={active && sub === "ws"}
           expanded={expanded.ws}
           onToggleExpanded={() => toggleExpanded("ws")}
           headerSlot={sub === "ws" ? wsSlot : null}
@@ -227,7 +230,7 @@ export function ProxyView({
       </div>
       <div className="fill" hidden={sub !== "sse"}>
         <EventStreams
-          active={sub === "sse"}
+          active={active && sub === "sse"}
           expanded={expanded.sse}
           onToggleExpanded={() => toggleExpanded("sse")}
           headerSlot={sub === "sse" ? sseSlot : null}
@@ -520,7 +523,7 @@ function History({
     }
     await recheck(waiting);
     await searchMore();
-  }, 1500);
+  }, 1500, active);
 
   // A new search shortly after the text, the single source or (for a contents search) Aa stops changing. The old one's
   // CLI call is stopped at once: it may be reading every body in the project.
@@ -735,22 +738,52 @@ function History({
     trafficFilterNeedsDeepColumns(trafficHistoryFilter) ||
     (filterModalOpen && modalDraftFilter != null && trafficFilterNeedsDeepColumns(modalDraftFilter));
 
+  const deepCacheRef = useRef<{
+    project: string;
+    maxId: number;
+    data: { byId: Map<number, TrafficDeepColumns>; loaded: boolean };
+  }>({ project: "", maxId: 0, data: { byId: new Map(), loaded: false } });
+
   const [deepTrafficData] = usePoll<{ byId: Map<number, TrafficDeepColumns>; loaded: boolean }>(
-    () =>
-      run<{ rows?: ({ id: number } & TrafficDeepColumns)[] }>([
-        "query",
-        "SELECT id, req_headers, resp_headers, req_body_text, resp_body_text FROM history ORDER BY id DESC",
-        "--shape",
-        "objects",
-        "--limit",
-        "20000",
-      ])
-        .then((d) => {
-          const map = new Map<number, TrafficDeepColumns>();
-          for (const item of d.rows ?? []) map.set(item.id, item);
-          return { byId: map, loaded: true };
-        })
-        .catch(() => ({ byId: new Map<number, TrafficDeepColumns>(), loaded: true })),
+    async () => {
+      if (deepCacheRef.current.project !== app.project) {
+        deepCacheRef.current = { project: app.project, maxId: 0, data: { byId: new Map(), loaded: false } };
+      }
+      const cache = deepCacheRef.current;
+      // Skip SQLite completely when no new history rows arrived since the last deep fetch.
+      if (cache.data.loaded && cache.maxId >= lastId.current && lastId.current > 0) {
+        return cache.data;
+      }
+      const sql =
+        cache.maxId > 0
+          ? `SELECT id, req_headers, resp_headers, req_body_text, resp_body_text FROM history WHERE id > ${cache.maxId} ORDER BY id DESC`
+          : "SELECT id, req_headers, resp_headers, req_body_text, resp_body_text FROM history ORDER BY id DESC";
+      try {
+        const d = await run<{ rows?: ({ id: number } & TrafficDeepColumns)[] }>([
+          "query",
+          sql,
+          "--shape",
+          "objects",
+          "--limit",
+          "20000",
+        ]);
+        const incoming = d.rows ?? [];
+        if (cache.data.loaded && incoming.length === 0) {
+          return cache.data;
+        }
+        const map = new Map(cache.data.byId);
+        let maxId = cache.maxId;
+        for (const item of incoming) {
+          map.set(item.id, item);
+          if (item.id > maxId) maxId = item.id;
+        }
+        const next = { byId: map, loaded: true };
+        deepCacheRef.current = { project: app.project, maxId, data: next };
+        return next;
+      } catch {
+        return cache.data.loaded ? cache.data : { byId: new Map<number, TrafficDeepColumns>(), loaded: true };
+      }
+    },
     4000,
     active && needsDeepTraffic,
   );
@@ -759,8 +792,8 @@ function History({
   const refused = useMemo(() => unclearedRows.filter(isRefused).length, [unclearedRows]);
   const baseShown = useMemo(() => visibleRows(unclearedRows, filter, found), [unclearedRows, filter, found]);
   const historyFilterEval = useMemo(
-    () => evaluateTrafficHistoryRows(baseShown, trafficHistoryFilter, deepById),
-    [baseShown, trafficHistoryFilter, deepById],
+    () => evaluateTrafficHistoryRows(baseShown, trafficHistoryFilter, deepById, app.isUrlInScope),
+    [baseShown, trafficHistoryFilter, deepById, app.isUrlInScope],
   );
   const shown = historyFilterEval.matched;
   const modalPreviewStats = useMemo(() => {
@@ -769,7 +802,7 @@ function History({
     if (filterModalOpen && draftNeedsDeep && !deepTrafficData?.loaded) {
       return { matched: 0, total: unclearedRows.length, loading: true, error: null, runtimeErrors: 0 };
     }
-    const res = evaluateTrafficHistoryRows(unclearedRows, targetFilter, deepById);
+    const res = evaluateTrafficHistoryRows(unclearedRows, targetFilter, deepById, app.isUrlInScope);
     return {
       matched: res.matched.length,
       total: res.total,
@@ -777,7 +810,7 @@ function History({
       error: res.error,
       runtimeErrors: res.runtimeErrors,
     };
-  }, [filterModalOpen, modalDraftFilter, trafficHistoryFilter, deepTrafficData?.loaded, unclearedRows, deepById]);
+  }, [filterModalOpen, modalDraftFilter, trafficHistoryFilter, deepTrafficData?.loaded, unclearedRows, deepById, app.isUrlInScope]);
   const contents = searchFor(filter) != null;
   const note = contents ? (isCurrent(found, filter) ? searchNote(found, lastId.current) : "Searching…") : "";
 
@@ -1124,6 +1157,19 @@ function History({
       {headerSlot &&
         createPortal(
           <>
+            <ScopeQuickToggle
+              active={trafficHistoryFilter.mode === "settings" && trafficHistoryFilter.settings.onlyInScope}
+              onToggle={() =>
+                persistTrafficHistoryFilter({
+                  ...trafficHistoryFilter,
+                  mode: "settings",
+                  settings: {
+                    ...trafficHistoryFilter.settings,
+                    onlyInScope: !trafficHistoryFilter.settings.onlyInScope,
+                  },
+                })
+              }
+            />
             <button
               type="button"
               className={`proxy-collapse-btn${expanded ? " open" : ""}${activeFilterCount > 0 ? " has-active" : ""}`}
@@ -1359,6 +1405,7 @@ function History({
       {exporting && <TrafficExport filter={filter} shown={shown.length} close={() => setExporting(false)} />}
       <Split id="history" dir="col" initial={0.5}>
         <DataTable
+          id="proxy-traffic"
           rows={shown}
           columns={COLUMNS}
           rowKey={(r) => r.id}
@@ -1710,32 +1757,129 @@ function Intercept({
   endSlot: HTMLDivElement | null;
 }) {
   const app = useApp();
-  const [settings, refreshSettings] = usePoll<{ settings: InterceptSettings; pending: number }>(() => run(["intercept", "status"]), 2000, active);
-  const [held, refreshHeld] = usePoll<{ items: Held[] }>(() => run(["intercept", "list"]), 1000, active);
+  const [settings, refreshSettings] = usePoll<{ settings: InterceptSettings; pending: number }>(
+    () => run(["intercept", "status"]),
+    1500,
+    active,
+  );
+  const [held, refreshHeld] = usePoll<{ items: Held[] }>(() => run(["intercept", "list"]), 500, active);
   const [current, setCurrent] = useState<number | null>(null);
   const [heldColors, setHeldColors] = useState<Record<number, OrganiserColor>>({});
   const { menu: heldMenu, open: openHeldMenu, close: closeHeldMenu } = useMenu();
   // binary: the text holds one char per byte; truncated: only the first 2 MB arrived, so it can't be edited.
-  const [message, setMessage] = useState<{ original: string; text: string; binary: boolean; truncated: boolean } | null>(null);
-  const items = held?.items ?? [];
+  type HeldMessage = { original: string; text: string; binary: boolean; truncated: boolean };
+  const [message, setMessage] = useState<HeldMessage | null>(null);
 
-  // Follow the oldest held message unless the user picked one that is still held.
-  useEffect(() => {
-    if (current != null && items.some((i) => i.id === current)) return;
-    setCurrent(items[0]?.id ?? null);
-  }, [items, current]);
+  // Optimistic queue state so rapid Forward/Drop clicks never stall waiting on CLI round-trips.
+  const [dismissedIds, setDismissedIds] = useState<Set<number>>(() => new Set());
+  const dismissedRef = useRef<Set<number>>(dismissedIds);
+  dismissedRef.current = dismissedIds;
+  const bodyCacheRef = useRef<Map<number, HeldMessage>>(new Map());
+  const inFlightBodyRef = useRef<Set<number>>(new Set());
+  const currentRef = useRef<number | null>(current);
+  currentRef.current = current;
+  const dispatchChainRef = useRef<Promise<void>>(Promise.resolve());
+  const [optimisticEnabled, setOptimisticEnabled] = useState<boolean | null>(null);
 
+  // Burp-style split button state: choosing "Forward all" / "Drop all" switches the primary button label.
+  const [forwardMode, setForwardMode] = useState<"one" | "all">("one");
+  const [dropMode, setDropMode] = useState<"one" | "all">("one");
+  const [forwardMenuOpen, setForwardMenuOpen] = useState(false);
+  const [dropMenuOpen, setDropMenuOpen] = useState(false);
+  const forwardCaretRef = useRef<HTMLButtonElement | null>(null);
+  const dropCaretRef = useRef<HTMLButtonElement | null>(null);
+
+  const rawItems = held?.items ?? [];
+
+  // Drop IDs from dismissedIds and bodyCache once the backend confirms they are no longer held.
   useEffect(() => {
-    if (current == null) return setMessage(null);
-    run<{ message: Body }>(["intercept", "show", String(current), MAX_BODY])
+    const liveIds = new Set(rawItems.map((i) => i.id));
+    setDismissedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (liveIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    for (const cachedId of bodyCacheRef.current.keys()) {
+      if (!liveIds.has(cachedId)) bodyCacheRef.current.delete(cachedId);
+    }
+  }, [rawItems]);
+
+  const items = useMemo(() => rawItems.filter((i) => !dismissedIds.has(i.id)), [rawItems, dismissedIds]);
+
+  const fetchHeldBody = useCallback((id: number) => {
+    if (bodyCacheRef.current.has(id) || inFlightBodyRef.current.has(id)) return;
+    inFlightBodyRef.current.add(id);
+    run<{ message: Body }>(["intercept", "show", String(id), MAX_BODY])
       .then((d) => {
         const text = bodyText(d.message);
-        setMessage({ original: text, text, binary: isBinary(d.message), truncated: !!d.message.truncated });
+        const loaded: HeldMessage = {
+          original: text,
+          text,
+          binary: isBinary(d.message),
+          truncated: !!d.message.truncated,
+        };
+        bodyCacheRef.current.set(id, loaded);
+        if (currentRef.current === id) {
+          setMessage(loaded);
+        }
       })
-      .catch(() => setMessage(null));
-  }, [current]);
+      .catch(() => {
+        if (currentRef.current === id) setMessage(null);
+      })
+      .finally(() => {
+        inFlightBodyRef.current.delete(id);
+      });
+  }, []);
+
+  // Follow the oldest visible held message unless the user picked one that is still visible.
+  useEffect(() => {
+    if (current != null && items.some((i) => i.id === current)) return;
+    const nextId = items[0]?.id ?? null;
+    setCurrent(nextId);
+    if (nextId != null) {
+      const cached = bodyCacheRef.current.get(nextId);
+      if (cached) setMessage(cached);
+    } else {
+      setMessage(null);
+    }
+  }, [items, current]);
+
+  // Prefetch the next 5 visible held message bodies so stepping through requests is instant.
+  useEffect(() => {
+    for (const row of items.slice(0, 5)) {
+      fetchHeldBody(row.id);
+    }
+  }, [items, fetchHeldBody]);
+
+  // Load current message from cache synchronously when available, otherwise fetch immediately.
+  useEffect(() => {
+    if (current == null) {
+      setMessage(null);
+      return;
+    }
+    const cached = bodyCacheRef.current.get(current);
+    if (cached) {
+      setMessage(cached);
+      return;
+    }
+    setMessage(null);
+    fetchHeldBody(current);
+  }, [current, fetchHeldBody]);
 
   const s = settings?.settings;
+  const effectiveEnabled = optimisticEnabled ?? !!s?.enabled;
+
+  useEffect(() => {
+    if (optimisticEnabled != null && s && s.enabled === optimisticEnabled) {
+      setOptimisticEnabled(null);
+    }
+  }, [s, optimisticEnabled]);
+
   // Changes run one after another, each on the settings as they are when its turn comes,
   // against the project they were made for (`interceptChanger`).
   const latest = useRef({ toast: app.toast, refresh: refreshSettings });
@@ -1762,9 +1906,9 @@ function Intercept({
     setFilterDraft((d) => (d === text ? null : d));
   }, [s]);
   const applyFilter = async (text: string) => {
-    if (!s?.enabled) return setFilterDraft(null);
+    if (!effectiveEnabled) return setFilterDraft(null);
     // Nothing typed, and the box left: nothing to do.
-    if (filterDraft === null && !filterChanged(s, text)) return;
+    if (filterDraft === null && (!s || !filterChanged(s, text))) return;
     if (triedFilter.current === text) return;
     triedFilter.current = text;
     // Compared with the settings as they are when its turn comes, not as last polled: an apply
@@ -1775,27 +1919,103 @@ function Intercept({
   const toggle = (patch: (cur: InterceptSettings) => Partial<InterceptSettings>) => {
     // A query refused for these settings may do for the new ones: Enter tries it again.
     triedFilter.current = null;
+    const nextEnabledPreview = s ? patch(s).enabled : undefined;
+    if (typeof nextEnabledPreview === "boolean") {
+      setOptimisticEnabled(nextEnabledPreview);
+      if (!nextEnabledPreview) {
+        // Turning Intercept OFF auto-forwards everything pending (mirroring Burp).
+        const allIds = items.map((i) => i.id);
+        if (allIds.length > 0) {
+          setDismissedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of allIds) next.add(id);
+            return next;
+          });
+          setCurrent(null);
+          setMessage(null);
+        }
+      }
+    }
     return change((cur) => {
       const next = { ...cur, ...patch(cur) };
       return next.enabled ? interceptEnableArgs(next) : ["intercept", "disable"];
+    }).finally(() => {
+      refreshHeld();
+      setOptimisticEnabled(null);
     });
   };
 
-  const decide = async (how: "forward" | "drop") => {
-    if (current == null || !message) return;
-    try {
-      if (how === "drop") await run(["intercept", "drop", String(current)]);
-      else if (message.text !== message.original) await run(["intercept", "forward", String(current), "--file=-"], textBytes(message.text, message.binary));
-      else await run(["intercept", "forward", String(current)]);
-      setCurrent(null);
-      refreshHeld();
-    } catch (e: any) {
-      app.toast(e.message, "error");
+  const enqueueDispatch = (task: () => Promise<void>) => {
+    dispatchChainRef.current = dispatchChainRef.current
+      .then(task)
+      .catch((e: any) => {
+        app.toast(e?.message ?? String(e), "error");
+      })
+      .finally(() => {
+        refreshHeld();
+      });
+  };
+
+  const decide = (how: "forward" | "drop") => {
+    const targetId = current ?? items[0]?.id ?? null;
+    if (targetId == null) return;
+    const snapshot = targetId === current ? message : bodyCacheRef.current.get(targetId) ?? null;
+    const isEdited = how === "forward" && !!snapshot && snapshot.text !== snapshot.original;
+
+    // Optimistic pop: immediately hide targetId and show the next cached item so rapid clicking never lags.
+    const nextDismissed = new Set(dismissedRef.current);
+    nextDismissed.add(targetId);
+    dismissedRef.current = nextDismissed;
+    setDismissedIds(nextDismissed);
+
+    const remaining = rawItems.filter((i) => !nextDismissed.has(i.id));
+    const nextId = remaining[0]?.id ?? null;
+    currentRef.current = nextId;
+    setCurrent(nextId);
+    if (nextId != null) {
+      const cached = bodyCacheRef.current.get(nextId);
+      setMessage(cached ?? null);
+      if (!cached) fetchHeldBody(nextId);
+    } else {
+      setMessage(null);
     }
+
+    enqueueDispatch(async () => {
+      if (how === "drop") {
+        await run(["intercept", "drop", String(targetId)]);
+      } else if (isEdited && snapshot) {
+        await run(["intercept", "forward", String(targetId), "--file=-"], textBytes(snapshot.text, snapshot.binary));
+      } else {
+        await run(["intercept", "forward", String(targetId)]);
+      }
+    });
+  };
+
+  const decideAll = (how: "forward" | "drop") => {
+    if (items.length === 0) return;
+    const nextDismissed = new Set(dismissedRef.current);
+    for (const row of items) nextDismissed.add(row.id);
+    dismissedRef.current = nextDismissed;
+    setDismissedIds(nextDismissed);
+    currentRef.current = null;
+    setCurrent(null);
+    setMessage(null);
+
+    enqueueDispatch(async () => {
+      await run(["intercept", how === "forward" ? "forward-all" : "drop-all"]);
+    });
   };
 
   const item = items.find((i) => i.id === current);
-  const toReplay = () => item && message && app.sendToRepeater({ raw: message.text, binary: message.binary, target: originOf(item.url), origin: { view: "proxy", label: `Intercept #${item.id}` } });
+  const toReplay = () =>
+    item &&
+    message &&
+    app.sendToRepeater({
+      raw: message.text,
+      binary: message.binary,
+      target: originOf(item.url),
+      origin: { view: "proxy", label: `Intercept #${item.id}` },
+    });
   const toOrganiser = () =>
     item &&
     message &&
@@ -1837,7 +2057,8 @@ function Intercept({
       }),
     );
   };
-  const nothingHeld: string | false = message ? false : "Nothing is held";
+  const hasHeld = items.length > 0;
+  const nothingHeld: string | false = hasHeld ? false : "Nothing is held";
   useActions([
     {
       id: "proxy.intercept.toggle",
@@ -1846,17 +2067,56 @@ function Intercept({
       keys: "Mod+T",
       keywords: "hold intercept",
       // On the settings as they are when it runs, polled or not.
-      run: () => toggle((c) => ({ enabled: !c.enabled, requests: c.enabled ? c.requests : c.requests || !(c.responses || c.ws_to_server || c.ws_to_client) })),
+      run: () =>
+        toggle((c) => ({
+          enabled: !c.enabled,
+          requests: c.enabled ? c.requests : c.requests || !(c.responses || c.ws_to_server || c.ws_to_client),
+        })),
     },
     { ...FORWARD, hidden: !active, disabled: nothingHeld, run: () => decide("forward") },
-    { id: "proxy.intercept.drop", title: "Drop the held message", group: "Proxy", where: "proxy", hidden: !active, disabled: nothingHeld, run: () => decide("drop") },
+    {
+      id: "proxy.intercept.forwardAll",
+      title: "Forward all held messages",
+      group: "Proxy",
+      where: "proxy",
+      keys: "Mod+Shift+F",
+      hidden: !active,
+      disabled: nothingHeld,
+      run: () => decideAll("forward"),
+    },
+    {
+      id: "proxy.intercept.drop",
+      title: "Drop the held message",
+      group: "Proxy",
+      where: "proxy",
+      hidden: !active,
+      disabled: nothingHeld,
+      run: () => decide("drop"),
+    },
+    {
+      id: "proxy.intercept.dropAll",
+      title: "Drop all held messages",
+      group: "Proxy",
+      where: "proxy",
+      keys: "Mod+Shift+D",
+      hidden: !active,
+      disabled: nothingHeld,
+      run: () => decideAll("drop"),
+    },
     {
       id: "proxy.intercept.replay",
       title: "Send the held request to Replay",
       group: "Proxy",
       where: "proxy",
       hidden: !active,
-      disabled: nothingHeld || (message?.truncated ? "Over 2 MB: read-only" : item?.direction !== "request" ? "Only a held request can go to Replay" : false),
+      disabled:
+        !message
+          ? "Nothing is held"
+          : message.truncated
+            ? "Over 2 MB: read-only"
+            : item?.direction !== "request"
+              ? "Only a held request can go to Replay"
+              : false,
       run: toReplay,
     },
     {
@@ -1865,11 +2125,19 @@ function Intercept({
       group: "Proxy",
       where: "proxy",
       hidden: !active,
-      disabled: nothingHeld || (message?.truncated ? "Over 2 MB: read-only" : item?.direction !== "request" ? "Only a held request can go to Organiser" : false),
+      disabled:
+        !message
+          ? "Nothing is held"
+          : message.truncated
+            ? "Over 2 MB: read-only"
+            : item?.direction !== "request"
+              ? "Only a held request can go to Organiser"
+              : false,
       run: toOrganiser,
     },
   ]);
   const interceptFilterCount = countActiveInterceptFilters(s, filterDraft);
+  const forwardEdited = forwardMode === "one" && !!message && message.text !== message.original;
   return (
     <div className="col fill">
       {headerSlot &&
@@ -1877,17 +2145,133 @@ function Intercept({
           <>
             <button
               type="button"
-              className={`btn small proxy-inline-btn ${s?.enabled ? "primary" : ""}`}
-              onClick={() => s && toggle((c) => ({ enabled: !c.enabled, requests: c.enabled ? c.requests : c.requests || !(c.responses || c.ws_to_server || c.ws_to_client) }))}
+              className={`btn small proxy-inline-btn ${effectiveEnabled ? "primary" : ""}`}
+              onClick={() =>
+                toggle((c) => ({
+                  enabled: !c.enabled,
+                  requests: c.enabled ? c.requests : c.requests || !(c.responses || c.ws_to_server || c.ws_to_client),
+                }))
+              }
             >
-              Intercept is {s?.enabled ? "on" : "off"}
+              Intercept is {effectiveEnabled ? "on" : "off"}
             </button>
-            <button type="button" className="btn small primary proxy-inline-btn" disabled={!message} onClick={() => decide("forward")}>
-              Forward{message && message.text !== message.original ? " edited" : ""}
-            </button>
-            <button type="button" className="btn small proxy-inline-btn" disabled={!message} onClick={() => decide("drop")}>
-              Drop
-            </button>
+            <div className={`split-action-btn primary${!hasHeld ? " disabled" : ""}`}>
+              <button
+                type="button"
+                className="split-action-main"
+                disabled={!hasHeld}
+                onClick={() => (forwardMode === "all" ? decideAll("forward") : decide("forward"))}
+                title={forwardMode === "all" ? "Forward all held requests (Ctrl+Shift+F)" : "Forward current request (Ctrl+F)"}
+              >
+                <span className="split-action-icon" aria-hidden="true">→</span>
+                <span>{forwardMode === "all" ? "Forward all" : forwardEdited ? "Forward edited" : "Forward"}</span>
+              </button>
+              <button
+                ref={forwardCaretRef}
+                type="button"
+                className="split-action-caret"
+                aria-label="Choose Forward mode"
+                aria-haspopup="menu"
+                aria-expanded={forwardMenuOpen}
+                onClick={() => {
+                  setDropMenuOpen(false);
+                  setForwardMenuOpen((v) => !v);
+                }}
+              >
+                ▾
+              </button>
+              <AnchoredPopover
+                open={forwardMenuOpen}
+                anchorRef={forwardCaretRef}
+                onClose={() => setForwardMenuOpen(false)}
+                className="split-action-popover"
+                role="menu"
+                ariaLabel="Forward action"
+              >
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={forwardMode === "one"}
+                  className={`menu-item${forwardMode === "one" ? " on" : ""}`}
+                  onClick={() => {
+                    setForwardMode("one");
+                    setForwardMenuOpen(false);
+                  }}
+                >
+                  Forward
+                </button>
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={forwardMode === "all"}
+                  className={`menu-item${forwardMode === "all" ? " on" : ""}`}
+                  onClick={() => {
+                    setForwardMode("all");
+                    setForwardMenuOpen(false);
+                  }}
+                >
+                  Forward all
+                </button>
+              </AnchoredPopover>
+            </div>
+            <div className={`split-action-btn${!hasHeld ? " disabled" : ""}`}>
+              <button
+                type="button"
+                className="split-action-main"
+                disabled={!hasHeld}
+                onClick={() => (dropMode === "all" ? decideAll("drop") : decide("drop"))}
+                title={dropMode === "all" ? "Drop all held requests (Ctrl+Shift+D)" : "Drop current request"}
+              >
+                <span>{dropMode === "all" ? "Drop all" : "Drop"}</span>
+              </button>
+              <button
+                ref={dropCaretRef}
+                type="button"
+                className="split-action-caret"
+                aria-label="Choose Drop mode"
+                aria-haspopup="menu"
+                aria-expanded={dropMenuOpen}
+                onClick={() => {
+                  setForwardMenuOpen(false);
+                  setDropMenuOpen((v) => !v);
+                }}
+              >
+                ▾
+              </button>
+              <AnchoredPopover
+                open={dropMenuOpen}
+                anchorRef={dropCaretRef}
+                onClose={() => setDropMenuOpen(false)}
+                className="split-action-popover"
+                role="menu"
+                ariaLabel="Drop action"
+              >
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={dropMode === "one"}
+                  className={`menu-item${dropMode === "one" ? " on" : ""}`}
+                  onClick={() => {
+                    setDropMode("one");
+                    setDropMenuOpen(false);
+                  }}
+                >
+                  Drop
+                </button>
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={dropMode === "all"}
+                  className={`menu-item${dropMode === "all" ? " on" : ""}`}
+                  onClick={() => {
+                    setDropMode("all");
+                    setDropMenuOpen(false);
+                  }}
+                >
+                  Drop all
+                </button>
+              </AnchoredPopover>
+            </div>
             <button
               type="button"
               className={`proxy-collapse-btn${expanded ? " open" : ""}${interceptFilterCount > 0 ? " has-active" : ""}`}
@@ -1920,32 +2304,56 @@ function Intercept({
       {expanded && (
         <div className="toolbar proxy-collapsible-bar">
           <label className="check">
-            <input type="checkbox" checked={!!s?.requests} disabled={!s?.enabled} onChange={(e) => {
+            <input
+              type="checkbox"
+              checked={!!s?.requests}
+              disabled={!effectiveEnabled}
+              onChange={(e) => {
                 const on = e.target.checked;
                 toggle(() => ({ requests: on }));
-              }} /> Requests
+              }}
+            />{" "}
+            Requests
           </label>
           <label className="check">
-            <input type="checkbox" checked={!!s?.responses} disabled={!s?.enabled} onChange={(e) => {
+            <input
+              type="checkbox"
+              checked={!!s?.responses}
+              disabled={!effectiveEnabled}
+              onChange={(e) => {
                 const on = e.target.checked;
                 toggle(() => ({ responses: on }));
-              }} /> Responses
+              }}
+            />{" "}
+            Responses
           </label>
           <label className="check" title="WebSocket messages from the browser (text and binary)">
-            <input type="checkbox" checked={!!s?.ws_to_server} disabled={!s?.enabled} onChange={(e) => {
+            <input
+              type="checkbox"
+              checked={!!s?.ws_to_server}
+              disabled={!effectiveEnabled}
+              onChange={(e) => {
                 const on = e.target.checked;
                 toggle(() => ({ ws_to_server: on }));
-              }} /> WS to server
+              }}
+            />{" "}
+            WS to server
           </label>
           <label className="check" title="WebSocket messages from the server (text and binary)">
-            <input type="checkbox" checked={!!s?.ws_to_client} disabled={!s?.enabled} onChange={(e) => {
+            <input
+              type="checkbox"
+              checked={!!s?.ws_to_client}
+              disabled={!effectiveEnabled}
+              onChange={(e) => {
                 const on = e.target.checked;
                 toggle(() => ({ ws_to_client: on }));
-              }} /> WS to client
+              }}
+            />{" "}
+            WS to client
           </label>
           <InterceptFilter
             value={filterDraft ?? s?.filter ?? ""}
-            disabled={!s?.enabled}
+            disabled={!effectiveEnabled}
             width={240}
             onChange={(text) => {
               triedFilter.current = null;
@@ -1970,11 +2378,14 @@ function Intercept({
             Send to Organiser
           </button>
           <span className="grow" />
-          <span className="muted">{s ? `Unanswered messages are ${s.timeout_action === "drop" ? "dropped" : "forwarded"} after ${s.timeout_secs} s` : ""}</span>
+          <span className="muted">
+            {s ? `Unanswered messages are ${s.timeout_action === "drop" ? "dropped" : "forwarded"} after ${s.timeout_secs} s` : ""}
+          </span>
         </div>
       )}
       <Split id="intercept" dir="col" initial={0.28}>
         <DataTable
+          id="proxy-intercept"
           rows={items}
           columns={[
             { key: "id", label: "#", width: 50, value: (r: Held) => r.id, align: "right" },
@@ -2003,7 +2414,11 @@ function Intercept({
             return pwnfoxRowClass(manual && manual !== "none" ? manual : r.color);
           }}
           initialSort={{ key: "id", desc: false }}
-          empty={s?.enabled ? "Waiting for traffic through the proxy…" : "Intercept is off. Turn it on to hold requests before they are sent."}
+          empty={
+            effectiveEnabled
+              ? "Waiting for traffic through the proxy…"
+              : "Intercept is off. Turn it on to hold requests before they are sent."
+          }
         />
         <HttpView
           title={item ? `${HELD_TITLE[item.direction]} ${hostOf(item.url.replace(/^ws/, "http"))}` : "Message"}
@@ -2011,7 +2426,15 @@ function Intercept({
           value={message?.text ?? ""}
           binary={message?.binary}
           target={item ? originOf(item.url.replace(/^ws/, "http")) : undefined}
-          onChange={message && !message.truncated ? (text) => setMessage({ ...message, text }) : undefined}
+          onChange={
+            message && !message.truncated
+              ? (text) => {
+                  const updated = { ...message, text };
+                  setMessage(updated);
+                  if (current != null) bodyCacheRef.current.set(current, updated);
+                }
+              : undefined
+          }
           onSendToDecoder={app.sendToDecoder}
           onSendToComparer={app.sendToComparer}
           onToast={app.toast}
@@ -2023,9 +2446,7 @@ function Intercept({
               >
                 <span className="msg-color-dot" aria-hidden="true" />
                 <span>
-                  {pwnfoxColor(item.color)
-                    ? `PwnFox · ${pwnfoxColor(item.color)}`
-                    : heldColors[item.id]}
+                  {pwnfoxColor(item.color) ? `PwnFox · ${pwnfoxColor(item.color)}` : heldColors[item.id]}
                 </span>
               </span>
             ) : undefined
@@ -2039,9 +2460,11 @@ function Intercept({
               extraTop: [
                 {
                   label: message.text !== message.original ? "Forward edited" : "Forward",
-                  action: () => void decide("forward"),
+                  action: () => decide("forward"),
                 },
-                { label: "Drop", action: () => void decide("drop") },
+                { label: "Forward all", action: () => decideAll("forward") },
+                { label: "Drop", action: () => decide("drop") },
+                { label: "Drop all", action: () => decideAll("drop") },
               ],
               onSendToReplay: canSendReq ? toReplay : undefined,
               onSendToOrganiser: canSendReq

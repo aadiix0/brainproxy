@@ -158,7 +158,7 @@ export function AccessView({ active }: { active: boolean }) {
       </div>
       {/* Kept mounted, so what was picked survives hiding it. */}
       <div className="az-new" hidden={!showNew}>
-        <NewRun onStarted={started} />
+        <NewRun active={active && showNew} onStarted={started} />
       </div>
       {showSkips && <SkipPaths onSaved={refreshMatrix} onClose={() => setShowSkips(false)} />}
       {g && (
@@ -407,11 +407,11 @@ function Compare({ runId, picked, onClose }: { runId: number; picked: Picked; on
 
 // ---------------- new run ----------------
 
-function NewRun({ onStarted }: { onStarted: (id: number) => void }) {
+function NewRun({ active = true, onStarted }: { active?: boolean; onStarted: (id: number) => void }) {
   const app = useApp();
   const [f, setF] = useState(FORM);
   const set = (patch: Partial<RunForm>) => setF((x) => ({ ...x, ...patch }));
-  const [auth] = usePoll<{ profiles: { name: string; username?: string | null }[] }>(() => run(["auth", "list"]), 15000);
+  const [auth] = usePoll<{ profiles: { name: string; username?: string | null }[] }>(() => run(["auth", "list"]), 15000, active);
   const [hosts, setHosts] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const profiles = auth?.profiles ?? [];
