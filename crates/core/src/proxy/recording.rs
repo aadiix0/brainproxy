@@ -246,13 +246,7 @@ fn list_diff(same: Same, before: &[String], after: &[String]) -> Option<String> 
 /// never decrypted, so only the connection is recorded.
 pub fn scope_change(before: &Scope, after: &Scope) -> Option<(bool, String)> {
     let rule_sig = |r: &crate::proxy::config::ScopeRule| {
-        format!(
-            "{}:{}:{}:{}",
-            if r.protocol.is_empty() { "any" } else { r.protocol.as_str() },
-            r.host,
-            r.port,
-            r.file
-        )
+        format!("{}:{}:{}:{}", if r.protocol.is_empty() { "any" } else { r.protocol.as_str() }, r.host, r.port, r.file)
     };
     let eff_inc = |s: &Scope| -> Vec<String> {
         let mut v = s.include.clone();

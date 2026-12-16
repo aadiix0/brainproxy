@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 /**
  * Calls `apply` with each promise's value, except one that settles after a later call's value was
@@ -33,14 +33,20 @@ export function serializePoll<T>(
 ): { trigger: (manual?: boolean) => Promise<void>; isInFlight: () => boolean } {
   let inFlight = false;
   let queued = false;
+  let queuedWaiters: (() => void)[] = [];
   const trigger = async (manual = false): Promise<void> => {
     if (inFlight) {
-      if (manual) queued = true;
+      if (manual) {
+        queued = true;
+        await new Promise<void>((resolve) => queuedWaiters.push(resolve));
+      }
       return;
     }
     inFlight = true;
     try {
       for (;;) {
+        const waiters = queuedWaiters;
+        queuedWaiters = [];
         queued = false;
         let p: Promise<T>;
         try {
@@ -50,29 +56,38 @@ export function serializePoll<T>(
         }
         onValue(p);
         await p.catch(() => {});
+        for (const resolve of waiters) resolve();
         if (!queued) break;
       }
     } finally {
       inFlight = false;
+      for (const resolve of queuedWaiters) resolve();
+      queuedWaiters = [];
     }
   };
   return { trigger, isInFlight: () => inFlight };
 }
 
+export type PollRefresh = (() => void) & { wait: () => Promise<void> };
+
 /**
  * Calls `load` now and every `ms` after the previous call settles while the window is visible.
  * Never spawns overlapping concurrent calls; returns `[data, refreshNow]`.
  */
-export function usePoll<T>(load: () => Promise<T>, ms: number, enabled = true): [T | null, () => void] {
+export function usePoll<T>(load: () => Promise<T>, ms: number, enabled = true): [T | null, PollRefresh] {
   const [data, setData] = useState<T | null>(null);
   const loader = useRef(load);
   loader.current = load;
   const [accept] = useState(() => inOrder<T>(setData));
   const [gate] = useState(() => serializePoll<T>(() => loader.current(), accept));
 
-  const refresh = useCallback(() => {
-    void gate.trigger(true);
-  }, [gate]);
+  const [refresh] = useState<PollRefresh>(() => {
+    const fn = (() => {
+      void gate.trigger(true);
+    }) as PollRefresh;
+    fn.wait = () => gate.trigger(true);
+    return fn;
+  });
 
   useEffect(() => {
     if (!enabled) return;

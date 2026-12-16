@@ -91,19 +91,25 @@ test("serializePoll runs a single follow-up when manual refresh is called while 
   }, accept);
 
   const p1 = gate.trigger(false);
-  // Multiple manual refreshes while in flight coalesce into one follow-up call.
-  void gate.trigger(true);
-  void gate.trigger(true);
-  void gate.trigger(true);
+  // Multiple manual refreshes while in flight coalesce into one follow-up call,
+  // and resolve only after that follow-up completes.
+  let manualDone = false;
+  const m1 = gate.trigger(true).then(() => {
+    manualDone = true;
+  });
+  const m2 = gate.trigger(true);
+  const m3 = gate.trigger(true);
   assert.equal(calls, 1);
 
   d1.resolve(1);
   await settle();
   assert.equal(calls, 2);
+  assert.equal(manualDone, false);
 
   d2.resolve(2);
-  await p1;
+  await Promise.all([p1, m1, m2, m3]);
   await settle();
+  assert.equal(manualDone, true);
   assert.equal(calls, 2);
   assert.deepEqual(got, [1, 2]);
 });

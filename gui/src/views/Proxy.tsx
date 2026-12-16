@@ -69,7 +69,7 @@ import { ORGANISER_COLORS, type OrganiserColor } from "./organiser.ts";
 import { EventStreams } from "./EventStreams";
 import { modifiedRequestLabel, modifiedResponseLabel, ruleEditNote, scriptStop } from "./matchReplace.ts";
 import { WebSockets } from "./WebSockets";
-import { FORWARD, filterChange, filterChanged, INTERCEPT_FILTER_HELP, interceptChanger, interceptEnableArgs, savedQueries, savedQueryFor, type InterceptSettings } from "./intercept";
+import { FORWARD, filterChange, filterChanged, INTERCEPT_CHANGED, INTERCEPT_FILTER_HELP, interceptChanger, interceptEnableArgs, savedQueries, savedQueryFor, type InterceptSettings } from "./intercept";
 import { TrafficExport } from "./TrafficExport.tsx";
 import { PocDialog } from "./PocDialog";
 import type { PocKind, PocSource } from "./poc.ts";
@@ -1780,6 +1780,7 @@ function Intercept({
   currentRef.current = current;
   const dispatchChainRef = useRef<Promise<void>>(Promise.resolve());
   const [optimisticEnabled, setOptimisticEnabled] = useState<boolean | null>(null);
+  const toggleSeqRef = useRef(0);
 
   // Burp-style split button state: choosing "Forward all" / "Drop all" switches the primary button label.
   const [forwardMode, setForwardMode] = useState<"one" | "all">("one");
@@ -1919,7 +1920,11 @@ function Intercept({
   const toggle = (patch: (cur: InterceptSettings) => Partial<InterceptSettings>) => {
     // A query refused for these settings may do for the new ones: Enter tries it again.
     triedFilter.current = null;
-    const nextEnabledPreview = s ? patch(s).enabled : undefined;
+    const base: InterceptSettings = s
+      ? { ...s, enabled: effectiveEnabled }
+      : { enabled: effectiveEnabled, requests: true, responses: false, timeout_secs: 60, timeout_action: "forward" };
+    const nextEnabledPreview = patch(base).enabled;
+    const seq = ++toggleSeqRef.current;
     if (typeof nextEnabledPreview === "boolean") {
       setOptimisticEnabled(nextEnabledPreview);
       if (!nextEnabledPreview) {
@@ -1939,9 +1944,16 @@ function Intercept({
     return change((cur) => {
       const next = { ...cur, ...patch(cur) };
       return next.enabled ? interceptEnableArgs(next) : ["intercept", "disable"];
-    }).finally(() => {
-      refreshHeld();
-      setOptimisticEnabled(null);
+    }).then(async (ok) => {
+      window.dispatchEvent(new Event(INTERCEPT_CHANGED));
+      void refreshHeld();
+      // Wait for a fresh status poll after the command before clearing optimistic state
+      // so an older in-flight poll or pre-refresh state never flickers the toggle back off.
+      await refreshSettings.wait();
+      if (toggleSeqRef.current === seq) {
+        setOptimisticEnabled(null);
+      }
+      return ok;
     });
   };
 

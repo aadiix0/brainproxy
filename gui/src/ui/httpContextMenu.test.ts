@@ -97,7 +97,7 @@ test("buildMessageContextMenu groups Send to (with divider before Codec/Diff) an
     "Send to Organiser collection",
     "Send to Fuzzer",
     "Send to Auth Analyzer",
-    "Analyze in JS",
+    "Analyze in JS Recon",
     "Send message to Codec",
     "Send to Diff",
   ]);
@@ -173,7 +173,7 @@ test("buildMessageContextMenu omits request-only actions in Response panes while
   const sendLabels = labelsOf(findItem(items, "Send to")?.children ?? []);
   assert.deepEqual(sendLabels, ["Send to Replay", "Send to Organiser", "Send to Auth Analyzer"]);
   assert.equal(sendLabels.includes("Send to Fuzzer"), false);
-  assert.equal(sendLabels.includes("Analyze in JS"), false);
+  assert.equal(sendLabels.includes("Analyze in JS Recon"), false);
 
   const copyLabels = labelsOf(findItem(items, "Copy snippet")?.children ?? []);
   assert.deepEqual(copyLabels, ["Copy URL"]);

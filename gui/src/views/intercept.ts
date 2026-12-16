@@ -12,6 +12,8 @@ import type { SavedFilter } from "./trafficFilter";
  */
 export const FORWARD = { id: "proxy.intercept.forward", title: "Forward the held message", group: "Proxy", where: "proxy", keys: "Mod+F" } as const satisfies ActionDef;
 
+export const INTERCEPT_CHANGED = "brainproxy:intercept-changed";
+
 export interface InterceptSettings {
   enabled: boolean;
   requests: boolean;

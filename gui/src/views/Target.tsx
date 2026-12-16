@@ -127,7 +127,7 @@ export function TargetView({ active }: { active: boolean }) {
     };
   }, []);
   useActions(
-    subTabActions("target", "Site map", [["map", "Map"], ["js", "JS"], ["scope", "Scope"]] as const, (s) => {
+    subTabActions("target", "Site map", [["map", "Map"], ["js", "JS Recon"], ["scope", "Scope"]] as const, (s) => {
       app.setTab("target");
       setSub(s);
     }),
@@ -143,7 +143,7 @@ export function TargetView({ active }: { active: boolean }) {
         </div>
         <div className={`proxy-subtab-group${sub === "js" ? " active" : ""}`}>
           <button type="button" className={sub === "js" ? "on" : ""} onClick={() => setSub("js")}>
-            JS{jsUnread > 0 ? <span className="js-tab-unread"> ({jsUnread})</span> : null}
+            JS Recon{jsUnread > 0 ? <span className="js-tab-unread"> ({jsUnread})</span> : null}
           </button>
           {sub === "js" && <div className="proxy-inline-controls" ref={setJsSlot} />}
         </div>
@@ -1066,7 +1066,7 @@ function SiteMap({
         { label: "Send to Replay", shortcut: "Ctrl+R", action: () => toRepeater(lastId) },
         ...organiserMenuItems(app.organiser.collections, (colId) => toOrganiser(lastId, colId)),
         { label: "Send to Auth Analyzer", action: () => app.sendToAuthAnalyzer(lastId) },
-        { label: "Analyze in JS", tag: "JS", action: () => dispatchShowJsRecon({ historyId: lastId }) },
+        { label: "Analyze in JS Recon", tag: "JS", action: () => dispatchShowJsRecon({ historyId: lastId }) },
       ],
     },
     "-",

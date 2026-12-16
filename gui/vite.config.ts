@@ -164,6 +164,43 @@ const mockOrganiser = new Map<string, any>();
 const mockHistoryFilters = new Map<string, { rev: number; filters: any[] }>();
 const mockHistory = new Map<string, { nextId: number; entries: any[] }>();
 const mockEnvironments = new Map<string, { in_use: string | null; envs: Map<string, { name: string; origin: string; updated: string; variables: any[] }> }>();
+const mockIntercept = new Map<
+  string,
+  {
+    enabled: boolean;
+    requests: boolean;
+    responses: boolean;
+    ws_to_server: boolean;
+    ws_to_client: boolean;
+    host: string;
+    path: string;
+    method: string;
+    filter: string;
+    timeout_secs: number;
+    timeout_action: string;
+  }
+>();
+
+function getMockInterceptState(project: string) {
+  let state = mockIntercept.get(project);
+  if (!state) {
+    state = {
+      enabled: false,
+      requests: true,
+      responses: false,
+      ws_to_server: false,
+      ws_to_client: false,
+      host: "",
+      path: "",
+      method: "",
+      filter: "",
+      timeout_secs: 60,
+      timeout_action: "forward",
+    };
+    mockIntercept.set(project, state);
+  }
+  return state;
+}
 
 function getMockEnvState(project: string) {
   let state = mockEnvironments.get(project);
@@ -535,7 +572,16 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
   }
 
   if (sub === "proxy" && sub2 === "status") {
-    return { ok: true, command: cmd, data: { running: true, proxy: { listen: "127.0.0.1:8080", pid: 1234 }, pending_intercepts: 0, intercept_enabled: false } };
+    return {
+      ok: true,
+      command: cmd,
+      data: {
+        running: true,
+        proxy: { listen: "127.0.0.1:8080", pid: 1234 },
+        pending_intercepts: 0,
+        intercept_enabled: getMockInterceptState(project).enabled,
+      },
+    };
   }
   if (sub === "proxy" && (sub2 === "start" || sub2 === "restart")) return { ok: true, command: cmd, data: { listen: "127.0.0.1:8080", pid: 1234 } };
   if (sub === "proxy" && sub2 === "setup") return { ok: true, command: cmd, data: { all_interfaces: false, invisible: false, redirect: null } };
@@ -802,14 +848,46 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
   }
 
   if (sub === "intercept" && sub2 === "status") {
+    const state = getMockInterceptState(project);
     return {
       ok: true,
       command: cmd,
       data: {
-        settings: { enabled: false, requests: true, responses: false, ws_to_server: false, ws_to_client: false, host: "", path: "", method: "", filter: "", timeout_secs: 60, timeout_action: "forward" },
+        settings: { ...state },
         pending: 0,
       },
     };
+  }
+  if (sub === "intercept" && (sub2 === "enable" || sub2 === "set")) {
+    const state = getMockInterceptState(project);
+    const reqFlag = args.includes("--requests");
+    const respFlag = args.includes("--responses");
+    const wsSFlag = args.includes("--ws-to-server");
+    const wsCFlag = args.includes("--ws-to-client");
+    const hasDir = reqFlag || respFlag || wsSFlag || wsCFlag;
+    const timeoutRaw = flagValue(args, "--timeout");
+    const timeout = timeoutRaw != null && Number.isFinite(Number(timeoutRaw)) ? Number(timeoutRaw) : state.timeout_secs;
+    const next = {
+      enabled: sub2 === "enable" ? true : state.enabled,
+      requests: hasDir ? reqFlag : true,
+      responses: hasDir ? respFlag : false,
+      ws_to_server: hasDir ? wsSFlag : false,
+      ws_to_client: hasDir ? wsCFlag : false,
+      host: flagValue(args, "--host") ?? "",
+      path: flagValue(args, "--path") ?? "",
+      method: flagValue(args, "--method") ?? "",
+      filter: flagValue(args, "--filter") ?? "",
+      timeout_secs: timeout,
+      timeout_action: flagValue(args, "--timeout-action") ?? state.timeout_action,
+    };
+    mockIntercept.set(project, next);
+    return { ok: true, command: cmd, data: { settings: { ...next }, warning: null } };
+  }
+  if (sub === "intercept" && sub2 === "disable") {
+    const state = getMockInterceptState(project);
+    const next = { ...state, enabled: false };
+    mockIntercept.set(project, next);
+    return { ok: true, command: cmd, data: { settings: { ...next }, auto_forwarded: 0 } };
   }
   if (sub === "intercept") return { ok: true, command: cmd, data: { items: [] } };
 

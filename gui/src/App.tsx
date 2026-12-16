@@ -19,6 +19,7 @@ import { SequencerView } from "./views/SequencerView";
 import { PROXY_PORTS, proxyListen, savedProxyPort, startPorts, startProxy, stopOwned, stopProxy } from "./views/proxyPort";
 import { hostOf, isWildcard } from "./views/proxyMode";
 import { narrowedNotice, SHOW_SCOPE, type RecordingChange, reroutedNotice } from "./views/recording";
+import { INTERCEPT_CHANGED } from "./views/intercept";
 import { Logo } from "./ui/Logo";
 import { Icon } from "./ui/Icons";
 import { WindowControls } from "./ui/WindowControls.tsx";
@@ -277,6 +278,14 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
     window.addEventListener(ENGAGEMENT_CHANGED, load);
     return () => window.removeEventListener(ENGAGEMENT_CHANGED, load);
   }, []);
+
+  useEffect(() => {
+    const onIntercept = () => {
+      void refreshStatus();
+    };
+    window.addEventListener(INTERCEPT_CHANGED, onIntercept);
+    return () => window.removeEventListener(INTERCEPT_CHANGED, onIntercept);
+  }, [refreshStatus]);
 
   const [browsers, setBrowsers] = useState<{ id: string; name: string; kind: string }[]>([]);
   useEffect(() => {

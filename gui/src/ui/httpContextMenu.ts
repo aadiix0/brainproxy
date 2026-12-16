@@ -171,7 +171,7 @@ export function buildMessageContextMenu(opts: MessageContextMenuOptions): MenuEn
     topSendItems.push({ label: "Send to Auth Analyzer", action: opts.onSendToAuthAnalyzer });
   }
   if (!isResponse && opts.onAnalyzeJs) {
-    topSendItems.push({ label: "Analyze in JS", tag: "JS", action: opts.onAnalyzeJs });
+    topSendItems.push({ label: "Analyze in JS Recon", tag: "JS", action: opts.onAnalyzeJs });
   }
 
   const bottomSendItems: MenuEntry[] = [];

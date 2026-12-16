@@ -10050,56 +10050,77 @@ body.replay-dragging * {
   position: relative;
   display: inline-flex;
   align-items: stretch;
+  height: 22px;
+  box-sizing: border-box;
   border-radius: 6px;
   border: 1px solid var(--border-strong);
   background: var(--raised);
   color: var(--text);
   flex-shrink: 0;
+  overflow: hidden;
 }
 .split-action-btn.primary {
-  background: var(--accent);
+  background: var(--gradient);
   border-color: transparent;
   color: var(--accent-ink);
 }
 .split-action-btn.disabled {
-  opacity: 0.45;
+  opacity: 0.42;
 }
-.split-action-main,
-.split-action-caret {
+.split-action-btn .split-action-main,
+.split-action-btn .split-action-caret,
+.subtabs.proxy-subtabs .proxy-inline-controls .split-action-btn .split-action-main,
+.subtabs.proxy-subtabs .proxy-inline-controls .split-action-btn .split-action-caret {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 26px;
+  height: 100%;
   border: 0;
+  border-bottom: 0;
   background: transparent;
   color: inherit;
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
 }
-.split-action-main {
-  gap: 6px;
-  padding: 0 12px;
-  border-radius: 5px 0 0 5px;
+.split-action-btn.primary .split-action-main,
+.split-action-btn.primary .split-action-caret,
+.subtabs.proxy-subtabs .proxy-inline-controls .split-action-btn.primary .split-action-main,
+.subtabs.proxy-subtabs .proxy-inline-controls .split-action-btn.primary .split-action-caret {
+  font-weight: 600;
 }
-.split-action-caret {
-  width: 24px;
+.split-action-btn .split-action-main,
+.subtabs.proxy-subtabs .proxy-inline-controls .split-action-btn .split-action-main {
+  gap: 4px;
+  padding: 0 8px;
+  border-radius: 0;
+}
+.split-action-btn .split-action-caret,
+.subtabs.proxy-subtabs .proxy-inline-controls .split-action-btn .split-action-caret {
+  width: 18px;
+  min-width: 18px;
   padding: 0;
   border-left: 1px solid color-mix(in srgb, currentColor 24%, transparent);
-  border-radius: 0 5px 5px 0;
-  font-size: 10px;
+  border-radius: 0;
+  font-size: 9px;
 }
-.split-action-main:hover:not(:disabled),
-.split-action-caret:hover:not(:disabled) {
+.split-action-btn .split-action-main:hover:not(:disabled),
+.split-action-btn .split-action-caret:hover:not(:disabled),
+.subtabs.proxy-subtabs .proxy-inline-controls .split-action-btn .split-action-main:hover:not(:disabled),
+.subtabs.proxy-subtabs .proxy-inline-controls .split-action-btn .split-action-caret:hover:not(:disabled) {
   background: color-mix(in srgb, #ffffff 10%, transparent);
+  color: inherit;
 }
-.split-action-main:disabled,
-.split-action-caret:disabled {
+.split-action-btn .split-action-main:disabled,
+.split-action-btn .split-action-caret:disabled,
+.subtabs.proxy-subtabs .proxy-inline-controls .split-action-btn .split-action-main:disabled,
+.subtabs.proxy-subtabs .proxy-inline-controls .split-action-btn .split-action-caret:disabled {
   cursor: default;
 }
 .split-action-icon {
-  font-size: 13px;
+  font-size: 11px;
   line-height: 1;
 }
 .split-action-popover {

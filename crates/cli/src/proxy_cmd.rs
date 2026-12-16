@@ -2518,8 +2518,7 @@ pub fn scope(project: &Path, cmd: ScopeCmd, out: &Out) -> Result<(), Error> {
         match cmd {
             ScopeCmd::Set { include, exclude, record_out_of_scope, rules_json } => {
                 if let Some(src) = rules_json {
-                    let src =
-                        crate::mcp::local_file_arg(project, "--rules-json", &src, "pass the JSON on stdin (-)")?;
+                    let src = crate::mcp::local_file_arg(project, "--rules-json", &src, "pass the JSON on stdin (-)")?;
                     let bytes = if src == "-" {
                         crate::read_input(None)?
                     } else {
