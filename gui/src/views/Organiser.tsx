@@ -895,6 +895,12 @@ export function OrganiserView() {
           binary: activeItem.binary,
           target: activeItem.target,
         }),
+      onSendToParamMiner: (mode) =>
+        app.sendToParamMiner(mode, {
+          raw: activeItem.rawRequest,
+          binary: activeItem.binary,
+          target: activeItem.url || activeItem.target,
+        }),
       onSendToAccess:
         activeItem.historyId != null
           ? () => app.sendToAccess([{ id: activeItem.historyId!, method: activeItem.method, url: activeItem.url }])

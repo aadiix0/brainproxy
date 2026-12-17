@@ -941,6 +941,7 @@ function History({
       organiserCollections: app.organiser.collections,
       onSendToFuzzer: () => handoff(r.id, app.sendToFuzzer),
       onSendToAuthAnalyzer: () => app.sendToAuthAnalyzer(r.id),
+      onSendToParamMiner: (mode) => handoff(r.id, (h) => app.sendToParamMiner(mode, h)),
       onSendToCodec: () => handoff(r.id, (h) => app.sendToDecoder(h.raw)),
       onSendRequestToDiff: () => handoff(r.id, (h) => app.sendToComparer(h.raw)),
       onSendResponseToDiff: () => handoff(r.id, (h) => app.sendToComparer(rawResponse(h.entry))),
@@ -1076,6 +1077,7 @@ function History({
         setTimeout(() => dispatchShowJsRecon({ historyId: activeRow.id }), 0);
       },
       onSendToAuthAnalyzer: () => app.sendToAuthAnalyzer(activeRow.id),
+      onSendToParamMiner: (mode) => handoff(activeRow.id, (h) => app.sendToParamMiner(mode, h)),
       onSendToOrganiser: (collectionId) =>
         handoff(activeRow.id, (h) =>
           app.sendToOrganiser({
@@ -2496,6 +2498,9 @@ function Intercept({
               organiserCollections: app.organiser.collections,
               onSendToFuzzer: canSendReq
                 ? () => app.sendToFuzzer({ raw: message.text, binary: message.binary, target: originOf(item.url) })
+                : undefined,
+              onSendToParamMiner: canSendReq
+                ? (mode) => app.sendToParamMiner(mode, { raw: message.text, binary: message.binary, target: item.url })
                 : undefined,
               onPassiveScan: () => void runPassiveScan(app.toast),
               onRequestInBrowser: () => void openUrlInBrowser(item.url, app.toast),

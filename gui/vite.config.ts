@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "node:zlib";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { resolve, join } from "node:path";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
@@ -161,6 +161,7 @@ function cliBridge(): Plugin {
 
 const mockReplayTabs = new Map<string, { rev: number; tabs: any[]; active?: number }>();
 const mockOrganiser = new Map<string, any>();
+const mockProjectState = new Map<string, Map<string, any>>();
 const mockHistoryFilters = new Map<string, { rev: number; filters: any[] }>();
 const mockHistory = new Map<string, { nextId: number; entries: any[] }>();
 const mockEnvironments = new Map<string, { in_use: string | null; envs: Map<string, { name: string; origin: string; updated: string; variables: any[] }> }>();
@@ -342,6 +343,7 @@ function mockSendExchange(args: string[], project: string, stdinText: string, cm
     store.entries.unshift({
       id,
       time: new Date().toISOString(),
+      source: raceCount != null ? "race" : "send",
       host: parsed.baseOrigin.replace(/^https?:\/\//, "").split(":")[0],
       method: parsed.method,
       url: parsed.url,
@@ -353,6 +355,7 @@ function mockSendExchange(args: string[], project: string, stdinText: string, cm
       error: null,
       note: null,
       tags: [],
+      origin: "gui",
       requestRaw: parsed.rawText,
       responseRaw: `HTTP/1.1 ${status} ${reason}\r\n${respHeaders.join("\r\n")}\r\n\r\n${bodyContent}`,
     });
@@ -547,6 +550,25 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
   const sub3 = pos[2] || "";
 
   if (sub === "project" && sub2 === "info") return { ok: true, command: cmd, data: { path: "", history_count: 0 } };
+  if (sub === "project" && sub2 === "state") {
+    const key = sub3;
+    let map = mockProjectState.get(project);
+    if (!map) {
+      map = new Map();
+      mockProjectState.set(project, map);
+    }
+    if (args.includes("--set")) {
+      try {
+        const parsed = stdinText ? JSON.parse(stdinText) : null;
+        map.set(key, parsed);
+        return { ok: true, command: cmd, data: { saved: true, key, bytes: Buffer.byteLength(stdinText, "utf8") } };
+      } catch (e) {
+        return { ok: false, command: cmd, error: { kind: "invalid_input", message: String(e) } };
+      }
+    }
+    const val = map.has(key) ? map.get(key) : null;
+    return { ok: true, command: cmd, data: { present: val !== null, key, data: val } };
+  }
   if (sub === "project") return { ok: true, command: cmd, data: {} };
 
   if (sub === "engagement" && sub2 === "check") return { ok: true, command: cmd, data: { results: [] } };
@@ -806,7 +828,15 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
   }
   if (sub === "history" && sub2 === "list") {
     const store = mockHistory.get(project);
-    return { ok: true, command: cmd, data: { items: store ? store.entries.map(({ requestRaw: _r, responseRaw: _s, ...meta }) => meta) : [] } };
+    const afterRaw = flagValue(args, "--after");
+    const limitRaw = flagValue(args, "--limit");
+    const after = afterRaw != null ? Number(afterRaw) : null;
+    const limit = limitRaw != null && Number(limitRaw) > 0 ? Number(limitRaw) : 500;
+    let items = store ? store.entries.map(({ requestRaw: _r, responseRaw: _s, ...meta }) => meta) : [];
+    if (after != null && Number.isFinite(after)) {
+      items = items.filter((m) => m.id > after).sort((a, b) => a.id - b.id);
+    }
+    return { ok: true, command: cmd, data: { items: items.slice(0, limit) } };
   }
   if (sub === "history" && sub2 === "show") {
     const id = Number(sub3) || 0;
@@ -905,8 +935,37 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
       data: { columns: ["idx", "position", "payloads", "status", "length", "words", "lines", "duration_ms", "matched", "grep", "extract", "error", "history_id"], rows: [], truncated: false },
     };
   }
-  if (sub === "wordlists" && sub2 === "list") return { ok: true, command: cmd, data: { lists: [] } };
-  if (sub === "wordlists" && sub2 === "show") return { ok: true, command: cmd, data: { entries: [] } };
+  if (sub === "wordlists" && (sub2 === "list" || sub2 === "show")) {
+    const manifestPath = resolve(import.meta.dirname, "../crates/core/src/wordlists/data/MANIFEST.json");
+    let manifest: { sources?: Record<string, { repo?: string; commit?: string | null; license?: string }>; lists?: Record<string, any> } = {};
+    try {
+      if (existsSync(manifestPath)) manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    } catch {}
+    const describe = (name: string) => {
+      const l = manifest.lists?.[name] ?? {};
+      const sources = (Array.isArray(l.sources) ? l.sources : []).map((s: any) => {
+        const src = manifest.sources?.[s?.source ?? ""] ?? {};
+        return { repo: src.repo ?? "", path: s?.path ?? "", commit: src.commit ?? null, license: src.license ?? "" };
+      });
+      return {
+        name,
+        payload: `wordlist:${name}`,
+        description: l.description ?? "",
+        caution: l.caution ?? null,
+        count: typeof l.count === "number" ? l.count : 0,
+        sources,
+      };
+    };
+    if (sub2 === "list") {
+      const names = Object.keys(manifest.lists ?? {});
+      const lists = (names.length ? names : ["parameters", "headers", "content-discovery", "command-injection", "xss"]).map(describe);
+      return { ok: true, command: cmd, data: { lists, hint: "Use as a payload source: fuzz run -p wordlist:NAME" } };
+    }
+    const name = sub3 || pos[2] || "";
+    const p = resolve(import.meta.dirname, `../crates/core/src/wordlists/data/${name}.txt`);
+    const entries = existsSync(p) ? readFileSync(p, "utf8").split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+    return { ok: true, command: cmd, data: { ...describe(name), entries, count: entries.length || describe(name).count, truncated: false } };
+  }
 
   if (sub === "replay" && sub2 === "tabs" && sub3 === "list") {
     const cur = mockReplayTabs.get(project) ?? { rev: 0, tabs: [] };

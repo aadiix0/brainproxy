@@ -1256,6 +1256,10 @@ function SiteMap({
         historyRequest(selRow.id)
           .then(({ raw, binary, entry: e }) => app.sendToFuzzer({ raw, binary, target: originOf(e.url) }))
           .catch((e) => app.toast(e.message, "error")),
+      onSendToParamMiner: (mode) =>
+        historyRequest(selRow.id)
+          .then(({ raw, binary, entry: e }) => app.sendToParamMiner(mode, { raw, binary, target: e.url || originOf(e.url) }))
+          .catch((e) => app.toast(e.message, "error")),
       onSendToAccess: () => app.sendToAccess([{ id: selRow.id, method: selRow.method, url: selRow.url }]),
       onScan: () => scanRequest(selRow),
       onPassiveScan: () => void runPassiveScan(app.toast),

@@ -36,6 +36,7 @@ import {
   type OrganiserState,
 } from "./views/organiser.ts";
 import { appendFeedEvent, inferEventSource, type FeedEvent } from "./views/feedEvents.ts";
+import type { ParamMinerMode, ParamMinerConfig } from "./views/paramMinerEngine.ts";
 import { EMPTY_UI_PREFS, normalizeUiPrefs, type TablePref, type UiPrefs } from "./ui/tablePrefs";
 import {
   EMPTY_TARGET_SCOPE,
@@ -73,14 +74,17 @@ export type Tab =
   | "repeater"
   | "authAnalyzer"
   | "organiser"
+  | "logger"
   | "fuzzer"
   | "scanner"
   | "access"
   | "findings"
   | "oob"
+  | "workflow"
   | "decoder"
   | "comparer"
   | "sequencer"
+  | "paramMiner"
   | "settings";
 
 export interface HandoffOrigin {
@@ -211,6 +215,15 @@ interface State {
   /** Finding ID to focus when jumping into Findings from the Feed overlay. */
   focusFinding: { id: number; key: number } | null;
   openFinding: (id: number) => void;
+  /** Param Miner attack modal and launch state */
+  paramMinerModal: { open: boolean; mode: ParamMinerMode; targetUrl: string; raw?: string; targetOrigin?: string } | null;
+  openParamMinerModal: (mode: ParamMinerMode, targetUrl: string, raw?: string, targetOrigin?: string) => void;
+  closeParamMinerModal: () => void;
+  paramMinerShowDialog: boolean;
+  setParamMinerShowDialog: (show: boolean) => void;
+  sendToParamMiner: (mode: ParamMinerMode, handoff: Handoff) => void;
+  paramMinerLaunchTrigger: { mode: ParamMinerMode; targetUrl: string; raw?: string; targetOrigin?: string; config?: ParamMinerConfig; key: number } | null;
+  triggerParamMinerLaunch: (payload: { mode: ParamMinerMode; targetUrl: string; raw?: string; targetOrigin?: string; config?: ParamMinerConfig }) => void;
   /** Feed overlay (All Issues & Event Log) state and recorded app events. */
   feedOpen: boolean;
   setFeedOpen: (open: boolean) => void;
@@ -1179,6 +1192,68 @@ export function AppProvider({
     }
   }, [pulseTab, setTab, toast]);
 
+  const [paramMinerModal, setParamMinerModal] = useState<{
+    open: boolean;
+    mode: ParamMinerMode;
+    targetUrl: string;
+    raw?: string;
+    targetOrigin?: string;
+  } | null>(null);
+
+  const [paramMinerShowDialog, setParamMinerShowDialogState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("brainproxy.paramMiner.showDialog") !== "false";
+    } catch {
+      return true;
+    }
+  });
+
+  const setParamMinerShowDialog = useCallback((show: boolean) => {
+    setParamMinerShowDialogState(show);
+    try {
+      localStorage.setItem("brainproxy.paramMiner.showDialog", show ? "true" : "false");
+    } catch {}
+  }, []);
+
+  const [paramMinerLaunchTrigger, setParamMinerLaunchTrigger] = useState<{
+    mode: ParamMinerMode;
+    targetUrl: string;
+    raw?: string;
+    targetOrigin?: string;
+    config?: ParamMinerConfig;
+    key: number;
+  } | null>(null);
+
+  const triggerParamMinerLaunch = useCallback(
+    (payload: { mode: ParamMinerMode; targetUrl: string; raw?: string; targetOrigin?: string; config?: ParamMinerConfig }) => {
+      setParamMinerLaunchTrigger({ ...payload, key: newKey() });
+      pulseTab("paramMiner");
+      setTab("paramMiner");
+    },
+    [pulseTab, setTab],
+  );
+
+  const openParamMinerModal = useCallback((mode: ParamMinerMode, targetUrl: string, raw?: string, targetOrigin?: string) => {
+    setParamMinerModal({ open: true, mode, targetUrl, raw, targetOrigin });
+  }, []);
+
+  const closeParamMinerModal = useCallback(() => {
+    setParamMinerModal(null);
+  }, []);
+
+  const sendToParamMiner = useCallback(
+    (mode: ParamMinerMode, h: Handoff) => {
+      const url = h.target || "https://example.com";
+      if (paramMinerShowDialog) {
+        openParamMinerModal(mode, url, h.raw, h.target);
+      } else {
+        triggerParamMinerLaunch({ mode, targetUrl: url, raw: h.raw, targetOrigin: h.target });
+        toast(`Param Miner [${mode}] started`, "info", () => setTab("paramMiner"));
+      }
+    },
+    [openParamMinerModal, paramMinerShowDialog, setTab, toast, triggerParamMinerLaunch],
+  );
+
   const value = useMemo<State>(
     () => ({
       project,
@@ -1258,9 +1333,18 @@ export function AppProvider({
       hasScopeRules,
       refreshTargetScope,
       isUrlInScope,
+      paramMinerModal,
+      openParamMinerModal,
+      closeParamMinerModal,
+      paramMinerShowDialog,
+      setParamMinerShowDialog,
+      sendToParamMiner,
+      paramMinerLaunchTrigger,
+      triggerParamMinerLaunch,
     }),
     [project, temp, saveAsWithTabs, flushReplayTabs, flushAllProjectData, cleanupBackupOnQuit, tab, setTab, glowingTabs, pulseTab, dashboardSub,
-       repeater, setRepeater, replayFolders, setReplayFolders, replayActiveFolder, setReplayActiveFolder, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, setComparer, decoderInput, sendToDecoder, authAnalyzerInput, sendToAuthAnalyzer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, focusFinding, openFinding, feedOpen, feedTab, openFeed, feedEvents, recordFeedEvent, clearFeedEvents, backupConfig, backupPath, backupExists, backupRunning, backupProgressVisible, updateBackupConfig, runBackupNow, proxy, uiPrefs, uiPrefsLoaded, getTablePref, setTablePref, resetTablePref, getViewPref, setViewPref, targetScope, hasScopeRules, refreshTargetScope, isUrlInScope],
+       repeater, setRepeater, replayFolders, setReplayFolders, replayActiveFolder, setReplayActiveFolder, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, setComparer, decoderInput, sendToDecoder, authAnalyzerInput, sendToAuthAnalyzer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, focusFinding, openFinding, feedOpen, feedTab, openFeed, feedEvents, recordFeedEvent, clearFeedEvents, backupConfig, backupPath, backupExists, backupRunning, backupProgressVisible, updateBackupConfig, runBackupNow, proxy, uiPrefs, uiPrefsLoaded, getTablePref, setTablePref, resetTablePref, getViewPref, setViewPref, targetScope, hasScopeRules, refreshTargetScope, isUrlInScope,
+       paramMinerModal, openParamMinerModal, closeParamMinerModal, paramMinerShowDialog, setParamMinerShowDialog, sendToParamMiner, paramMinerLaunchTrigger, triggerParamMinerLaunch],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

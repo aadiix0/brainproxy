@@ -25,7 +25,10 @@ const PATHS: Record<string, string> = {
   globe: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M3 12h18 M12 3c2.5 2.7 3.5 5.7 3.5 9s-1 6.3-3.5 9c-2.5-2.7-3.5-5.7-3.5-9s1-6.3 3.5-9z",
   shield: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z",
   organiser: "M3 13h4l2 3h6l2-3h4 M5 5h14l2 8v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5z",
+  logger: "M4 6h10 M4 11h7 M4 16h6 M17 11v8 M13 15h8 M17 5h3",
   feed: "M2 12h4l2.5-7 4 14 3-7H22",
+  paramMiner: "M3 3h18v18H3z M8 12h8 M12 8v8 M6 6l3 3 M18 18l-3-3 M18 6l-3 3 M6 18l3-3",
+  workflow: "M6 3v6 M6 9a3 3 0 0 0 3 3h6a3 3 0 0 1 3 3v6 M18 15a3 3 0 0 0-3-3H9 M6 21v-6 M6 3a3 3 0 1 1 0 6 M6 15a3 3 0 1 1 0 6 M18 15a3 3 0 1 0 0 6",
 };
 
 export function Icon({ name, size = 16 }: { name: keyof typeof PATHS | string; size?: number }) {

@@ -6,6 +6,7 @@ import { RepeaterView } from "./views/Repeater";
 import { FindingsView } from "./views/Findings";
 import { DecoderView } from "./views/Decoder";
 import { OobView } from "./views/Oob";
+import { WorkflowsView } from "./views/Workflows";
 import { SettingsView } from "./views/Settings";
 import { FuzzerView } from "./views/Fuzzer";
 import { ComparerView } from "./views/Comparer";
@@ -15,7 +16,11 @@ import { ScannerView } from "./views/Scanner";
 import { AccessView } from "./views/Access";
 import { AuthAnalyzerView } from "./views/AuthAnalyzer.tsx";
 import { OrganiserView } from "./views/Organiser.tsx";
+import { LoggerView } from "./views/Logger.tsx";
 import { SequencerView } from "./views/SequencerView";
+import { ParamMinerView } from "./views/ParamMiner";
+import { ParamMinerDialog } from "./views/ParamMinerDialog";
+import { loadSavedAttackConfig, saveAttackConfig } from "./views/paramMinerCatalog";
 import { PROXY_PORTS, proxyListen, savedProxyPort, startPorts, startProxy, stopOwned, stopProxy } from "./views/proxyPort";
 import { hostOf, isWildcard } from "./views/proxyMode";
 import { narrowedNotice, SHOW_SCOPE, type RecordingChange, reroutedNotice } from "./views/recording";
@@ -693,6 +698,9 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         <div hidden={app.tab !== "organiser"} className="view-slot">
           <Boundary><OrganiserView /></Boundary>
         </div>
+        <div hidden={app.tab !== "logger"} className="view-slot">
+          <Boundary><LoggerView active={app.tab === "logger"} /></Boundary>
+        </div>
         <div hidden={app.tab !== "fuzzer"} className="view-slot">
           <Boundary><FuzzerView /></Boundary>
         </div>
@@ -708,6 +716,9 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         <div hidden={app.tab !== "oob"} className="view-slot">
           <Boundary><OobView active={app.tab === "oob"} /></Boundary>
         </div>
+        <div hidden={app.tab !== "workflow"} className="view-slot">
+          <Boundary><WorkflowsView active={app.tab === "workflow"} /></Boundary>
+        </div>
         <div hidden={app.tab !== "decoder"} className="view-slot">
           <Boundary><DecoderView /></Boundary>
         </div>
@@ -716,6 +727,9 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         </div>
         <div hidden={app.tab !== "sequencer"} className="view-slot">
           <Boundary><SequencerView /></Boundary>
+        </div>
+        <div hidden={app.tab !== "paramMiner"} className="view-slot">
+          <Boundary><ParamMinerView /></Boundary>
         </div>
         <div hidden={app.tab !== "settings"} className="view-slot">
           <Boundary><SettingsView active={app.tab === "settings"} /></Boundary>
@@ -733,6 +747,32 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
           unreadErrors={feedBadge.unreadErrors}
           onMarkAllRead={markFeedRead}
           onClose={closeFeed}
+        />
+      )}
+      {app.paramMinerModal?.open && (
+        <ParamMinerDialog
+          mode={app.paramMinerModal.mode}
+          targetUrl={app.paramMinerModal.targetUrl}
+          initialConfig={loadSavedAttackConfig()}
+          submitLabel="Start Mining"
+          showDialogPreference={app.paramMinerShowDialog}
+          onToggleShowDialogPreference={app.setParamMinerShowDialog}
+          onStart={(cfg) => {
+            saveAttackConfig(cfg);
+            const modal = app.paramMinerModal;
+            app.closeParamMinerModal();
+            if (modal) {
+              app.triggerParamMinerLaunch({
+                mode: modal.mode,
+                targetUrl: modal.targetUrl,
+                raw: modal.raw,
+                targetOrigin: modal.targetOrigin,
+                config: cfg,
+              });
+              app.toast(`Param Miner [${modal.mode}] started`, "info", () => app.setTab("paramMiner"));
+            }
+          }}
+          onCancel={app.closeParamMinerModal}
         />
       )}
       {app.backupProgressVisible && (

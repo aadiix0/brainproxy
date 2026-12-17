@@ -27,6 +27,7 @@ export const NAV: { group: string; items: NavItem[] }[] = [
       { id: "repeater", label: "Replay", icon: "replay", keys: "Mod+4" },
       { id: "authAnalyzer", label: "Auth Analyzer", icon: "shield" },
       { id: "organiser", label: "Organiser", icon: "organiser" },
+      { id: "logger", label: "Logger", icon: "logger" },
       { id: "fuzzer", label: "Fuzzer", icon: "fuzzer", keys: "Mod+5" },
       { id: "access", label: "Access", icon: "access", keys: "Mod+7" },
     ],
@@ -35,6 +36,7 @@ export const NAV: { group: string; items: NavItem[] }[] = [
     group: "Results",
     items: [
       { id: "oob", label: "Callbacks", icon: "callbacks", keys: "Mod+9" },
+      { id: "workflow", label: "Workflows", icon: "workflow" },
     ],
   },
   {
@@ -43,6 +45,7 @@ export const NAV: { group: string; items: NavItem[] }[] = [
       { id: "decoder", label: "Codec", icon: "codec" },
       { id: "comparer", label: "Diff", icon: "diff" },
       { id: "sequencer", label: "Sequencer", icon: "scans" },
+      { id: "paramMiner", label: "Param Miner", icon: "paramMiner" },
     ],
   },
 ];

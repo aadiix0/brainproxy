@@ -51,8 +51,19 @@ interface Wordlist {
 // The built-in lists never change while the app runs; load them once.
 let wordlistsCache: Promise<Wordlist[]> | null = null;
 const loadWordlists = () =>
-  (wordlistsCache ??= run<{ lists?: Wordlist[] }>(["wordlists", "list"]).then(
-    (d) => d.lists ?? [],
+  (wordlistsCache ??= run<{ lists?: (Wordlist | string)[] }>(["wordlists", "list"]).then(
+    (d) =>
+      (d.lists ?? []).map((item): Wordlist =>
+        typeof item === "string"
+          ? { name: item, description: "", caution: null, count: 0, sources: [] }
+          : {
+              name: String(item.name ?? ""),
+              description: typeof item.description === "string" ? item.description : "",
+              caution: item.caution ?? null,
+              count: typeof item.count === "number" && Number.isFinite(item.count) ? item.count : 0,
+              sources: Array.isArray(item.sources) ? item.sources : [],
+            },
+      ),
     (e) => {
       wordlistsCache = null;
       throw e;
@@ -975,13 +986,18 @@ function BuiltinPicker(p: { lists: Wordlist[]; value: string; onChange: (name: s
     run<{ entries?: string[] }>(["wordlists", "show", p.value])
       .then((d) => p.onEdit((d.entries ?? []).join("\n")))
       .catch((e) => app.toast(e.message, "error"));
+  const sourceText = (w?.sources ?? [])
+    .filter((s) => s?.repo)
+    .map((s) => `${s.repo.replace("https://github.com/", "")}${s.license ? ` (${s.license})` : ""}`)
+    .filter((v, i, a) => a.indexOf(v) === i)
+    .join(", ");
   return (
     <div className="fz-builtin">
       <div className="row gap">
         <select className="input grow" value={p.value} onChange={(e) => p.onChange(e.target.value)}>
           {(p.lists ?? []).map((l) => (
             <option key={l.name} value={l.name}>
-              {l.name} ({l.count.toLocaleString()})
+              {l.count > 0 ? `${l.name} (${l.count.toLocaleString()})` : l.name}
             </option>
           ))}
         </select>
@@ -991,15 +1007,9 @@ function BuiltinPicker(p: { lists: Wordlist[]; value: string; onChange: (name: s
       </div>
       {w && (
         <>
-          <p className="muted small">{w.description}</p>
+          {w.description && <p className="muted small">{w.description}</p>}
           {w.caution && <p className="fz-caution small">⚠ {w.caution}</p>}
-          <p className="muted small">
-            From{" "}
-            {(w.sources ?? [])
-              .map((s) => `${s.repo.replace("https://github.com/", "")} (${s.license})`)
-              .filter((v, i, a) => a.indexOf(v) === i)
-              .join(", ")}
-          </p>
+          {sourceText && <p className="muted small">From {sourceText}</p>}
         </>
       )}
     </div>

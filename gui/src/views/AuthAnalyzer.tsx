@@ -32,6 +32,7 @@ import { usePoll } from "../ui/usePoll";
 import { diff } from "./Comparer";
 import { PocDialog } from "./PocDialog";
 import type { PocKind, PocSource } from "./poc.ts";
+import { recordLoggerEntry } from "./loggerStore";
 import {
   applyLiveSyncUpdates,
   autoDetectParametersFromRequest,
@@ -889,6 +890,20 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
               ? "NA"
               : classifyBypassStatus(origStatus, origBody, sessStatus, sessBody, curSettings);
 
+            recordLoggerEntry({
+              tool: "Auth Analyzer",
+              method: candidate.method,
+              url: candidate.url,
+              status: sessStatus,
+              length: sessLen,
+              durationMs: sendRes.duration_ms ?? 0,
+              inScope: app.isUrlInScope(candidate.url),
+              isSessionHandling: true,
+              comment: `Session "${sess.name}" (${bypassStatus})`,
+              rawRequest: modifiedReq,
+              rawResponse: sessRawResp,
+            });
+
             results[sess.id] = {
               status: sessStatus,
               length: sessLen,
@@ -1278,6 +1293,8 @@ export function AuthAnalyzerView({ active }: { active: boolean }) {
   };
 
   const openRowMenu = (e: React.MouseEvent, row: AuthRequestRow) => {
+    e.preventDefault();
+    e.stopPropagation();
     setSelectedRowId(row.id);
     const effectiveSelectedIds = selectedRowIds.includes(row.id) ? selectedRowIds : [row.id];
     if (!selectedRowIds.includes(row.id)) {

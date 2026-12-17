@@ -2,7 +2,8 @@
 // active request and latest response, using pure semantic CSS classes.
 
 import { useEffect, useState } from "react";
-import { bodyText, run, type HistoryEntry } from "../api";
+import { bodyText, rawResponse, run, type HistoryEntry } from "../api";
+import { recordLoggerEntry } from "./loggerStore";
 import {
   BUILTIN_CUSTOM_ACTIONS,
   SCRIPT_API_HELP,
@@ -52,16 +53,31 @@ export function createScopedCliFetch(project?: string) {
     }
     const body = init?.body ?? "";
     const reqText = `${method} ${path} HTTP/1.1\n${hdrEntries.map(([k, v]) => `${k}: ${v}`).join("\n")}\n\n${body}`;
-    const res = await run<Pick<HistoryEntry, "response">>(
+    const t0 = Date.now();
+    const res = await run<Pick<HistoryEntry, "response" | "duration_ms">>(
       ["send", `--target=${target}`, "--no-store", "-"],
       { stdin: new TextEncoder().encode(reqText), ...(project ? { project } : {}) },
     );
+    const dt = res?.duration_ms ?? (Date.now() - t0);
     const resp = res?.response;
+    const rawRespText = resp ? rawResponse({ response: resp } as HistoryEntry) : "";
     const headers: Record<string, string> = {};
     for (const h of resp?.headers ?? []) {
       const colon = h.indexOf(":");
       if (colon > 0) headers[h.slice(0, colon).trim().toLowerCase()] = h.slice(colon + 1).trim();
     }
+    recordLoggerEntry({
+      tool: "Extensions",
+      method,
+      url: input,
+      status: resp?.status ?? 0,
+      length: resp?.body?.length ?? rawRespText.length,
+      durationMs: dt,
+      mimeType: headers["content-type"] ?? "",
+      rawRequest: reqText,
+      rawResponse: rawRespText,
+      comment: "Custom Action fetch",
+    });
     return {
       ok: (resp?.status ?? 0) >= 200 && (resp?.status ?? 0) < 400,
       status: resp?.status ?? 0,

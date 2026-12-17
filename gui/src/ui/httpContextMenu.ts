@@ -4,6 +4,7 @@
 // with right-aligned keyboard shortcuts and clean deduplicated merging.
 
 import { cleanMenuEntries, isMenuSection, type MenuEntry, type MenuItem } from "./menuHelpers.ts";
+import { PARAM_MINER_MODES, type ParamMinerMode } from "../views/paramMinerEngine.ts";
 
 export interface ContextCollection {
   id: string;
@@ -23,6 +24,7 @@ export interface MessageContextMenuOptions {
   organiserCollections?: ContextCollection[];
   onSendToFuzzer?: () => void;
   onSendToAuthAnalyzer?: () => void;
+  onSendToParamMiner?: (mode: ParamMinerMode) => void;
   onSendToAccess?: () => void;
   accessDisabled?: boolean;
   accessHint?: string;
@@ -172,6 +174,16 @@ export function buildMessageContextMenu(opts: MessageContextMenuOptions): MenuEn
   }
   if (!isResponse && opts.onAnalyzeJs) {
     topSendItems.push({ label: "Analyze in JS Recon", tag: "JS", action: opts.onAnalyzeJs });
+  }
+  if (!isResponse && opts.onSendToParamMiner) {
+    const sendPm = opts.onSendToParamMiner;
+    topSendItems.push({
+      label: "Param Miner",
+      children: PARAM_MINER_MODES.map((mode) => ({
+        label: mode,
+        action: () => sendPm(mode),
+      })),
+    });
   }
 
   const bottomSendItems: MenuEntry[] = [];

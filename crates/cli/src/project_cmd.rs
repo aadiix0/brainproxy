@@ -46,7 +46,7 @@ pub enum ProjectCmd {
         #[arg(long)]
         set: bool,
     },
-    /// Show or save per-project GUI workspace state (feed_events, replay_history, comparer, target_import_job, sitemap_prefs, ui_prefs).
+    /// Show or save per-project GUI workspace state (feed_events, replay_history, comparer, target_import_job, sitemap_prefs, ui_prefs, param_miner_custom).
     State {
         /// Workspace state key.
         #[arg(value_name = "KEY")]
@@ -60,7 +60,7 @@ pub enum ProjectCmd {
 const BACKUP_CONFIG_KEY: &str = "project.backup_config";
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 const ALLOWED_STATE_KEYS: &[&str] =
-    &["feed_events", "replay_history", "comparer", "target_import_job", "sitemap_prefs", "ui_prefs"];
+    &["feed_events", "replay_history", "comparer", "target_import_job", "sitemap_prefs", "ui_prefs", "param_miner_custom"];
 
 fn backup_file_for(project: &Path) -> Result<PathBuf, Error> {
     let canonical = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());

@@ -27,6 +27,7 @@ import { beginCall, closeQuestion, endCall, failureText, forgetTab, replayCalls,
 import { EnvironmentPicker, useEnvironments } from "./Environments.tsx";
 import { find as findEnvironment, firstVariable, groupTargetProblem, NEW_VARIABLE, previewNote, setArgs, targetToSend } from "./environments.ts";
 import { activeLabels, chosenEnvironment, curlOptions, optionsProblem, requestToSend, sendArgs, sendsAsTyped, sentWithNote } from "./replayOptions";
+import { recordLoggerEntry } from "./loggerStore";
 import { PocDialog } from "./PocDialog";
 import type { PocKind, PocSource } from "./poc.ts";
 import {
@@ -1971,6 +1972,18 @@ function RepeaterTabView({
     try {
       const result = await run<SendResult>(sendArgs(effTarget, options), { stdin: textBytes(sentText, tab.binary), call: id, project });
       entry = { timestamp: Date.now(), raw: effRaw, target: effTarget, sent: sentText, encoded, labels, result, error: null };
+      recordLoggerEntry({
+        historyId: result?.id ?? null,
+        tool: "Repeater",
+        url: result?.url || effTarget,
+        status: result?.response?.status ?? 0,
+        length: result?.response ? bodyText(result.response.body).length : 0,
+        durationMs: result?.duration_ms ?? 0,
+        inScope: app.isUrlInScope(result?.url || effTarget),
+        comment: tab.title ? `Tab: ${tab.title}` : "",
+        rawRequest: sentText,
+        rawResponse: responseText(result),
+      });
       for (const note of result?.http3_notes ?? []) app.toast(`HTTP/3: ${note}`, "info");
     } catch (e: any) {
       entry = { timestamp: Date.now(), raw: effRaw, target: effTarget, sent: sentText, encoded, labels, result: null, error: failureText(e, "http") };
@@ -2396,6 +2409,7 @@ function RepeaterTabView({
         }),
       organiserCollections: app.organiser.collections,
       onSendToFuzzer: () => app.sendToFuzzer({ raw, binary: tab.binary, target: effTarget }),
+      onSendToParamMiner: (mode) => app.sendToParamMiner(mode, { raw, binary: tab.binary, target: reqUrl || effTarget }),
       onSendToAuthAnalyzer: () => {
         if (hid) app.sendToAuthAnalyzer(hid);
         else app.toast("Send the request first to test with Auth Analyzer", "error");

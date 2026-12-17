@@ -261,3 +261,23 @@ test("mergeCategoryMenus merges Send to (with divider before Codec/Diff) and Cop
     "Copy as fetch()",
   ]);
 });
+
+test("buildMessageContextMenu includes Param Miner cascading submenu with all 16 modes", () => {
+  const chosenModes: string[] = [];
+  const items = buildMessageContextMenu({
+    isResponse: false,
+    onSendToReplay: () => {},
+    onSendToParamMiner: (mode) => chosenModes.push(mode),
+  });
+
+  const sendTo = findItem(items, "Send to");
+  assert.ok(sendTo?.children);
+  const paramMiner = findItem(sendTo.children, "Param Miner");
+  assert.ok(paramMiner?.children);
+  assert.equal(paramMiner.children.length, 16);
+  assert.equal((paramMiner.children[0] as MenuItem).label, "Guess headers");
+  assert.equal((paramMiner.children[1] as MenuItem).label, "Guess query params");
+
+  (paramMiner.children[0] as MenuItem).action?.();
+  assert.deepEqual(chosenModes, ["Guess headers"]);
+});
