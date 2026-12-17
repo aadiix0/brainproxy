@@ -58,6 +58,7 @@ pub enum ProjectCmd {
 }
 
 const BACKUP_CONFIG_KEY: &str = "project.backup_config";
+const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 const ALLOWED_STATE_KEYS: &[&str] = &[
     "feed_events",
     "replay_history",
