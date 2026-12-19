@@ -1276,6 +1276,8 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
     Ok(())
 }
 
+type RedirectOutcome = (Option<i64>, Target, brainproxy_core::http::Exchange, Vec<Value>, usize);
+
 #[allow(clippy::too_many_arguments)]
 fn follow_send_redirects(
     mut log: Option<&mut sent::SentLog>,
@@ -1291,7 +1293,7 @@ fn follow_send_redirects(
     policy: FollowRedirectsArg,
     keep_cookies: bool,
     base_send_opts: &brainproxy_core::http::SendOptions,
-) -> Result<(Option<i64>, Target, brainproxy_core::http::Exchange, Vec<Value>, usize), Error> {
+) -> Result<RedirectOutcome, Error> {
     const MAX_REDIRECTS: usize = 10;
     let origin_target = initial_target.clone();
     let mut current_target = initial_target;
