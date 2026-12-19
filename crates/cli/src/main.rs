@@ -1180,7 +1180,7 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
     });
     // An event stream's events are listed with its row (`sse events`); without the row's
     // content there is nothing to list them with.
-    let stream_id = match (&ex.stream, log.as_ref(), id) {
+    let stream_id = match (&ex.stream, log.as_mut(), id) {
         (Some(read), Some(log), Some(row_id)) if !args.no_store => {
             let url = exchange_url(&target, &ex.request);
             Some(log.store.sse_record_read(row_id, "send", &url, &target.host, read)?)
