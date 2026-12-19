@@ -1079,16 +1079,17 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
     let result = {
         let (log, rows, open) = (&mut log, &mut rows, &mut open);
         let sending = async {
-            let sending = |log: &mut Option<sent::SentLog>, rows: &mut Vec<i64>, open: &mut Option<_>, r: &RawRequest| {
-                let Some(log) = log.as_mut() else {
-                    return Ok::<_, Error>(());
+            let sending =
+                |log: &mut Option<sent::SentLog>, rows: &mut Vec<i64>, open: &mut Option<_>, r: &RawRequest| {
+                    let Some(log) = log.as_mut() else {
+                        return Ok::<_, Error>(());
+                    };
+                    let recorded = client.recorded_request(r, &target)?;
+                    let id = log.pending(&target, &recorded)?;
+                    rows.push(id);
+                    *open = Some((id, recorded));
+                    Ok::<_, Error>(())
                 };
-                let recorded = client.recorded_request(r, &target)?;
-                let id = log.pending(&target, &recorded)?;
-                rows.push(id);
-                *open = Some((id, recorded));
-                Ok::<_, Error>(())
-            };
             if let Some(stopped) = &stopped {
                 sending(log, rows, open, &req)?;
                 let recorded = match open.as_ref() {
