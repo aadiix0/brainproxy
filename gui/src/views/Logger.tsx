@@ -27,8 +27,10 @@ import {
   deleteLoggerScriptFromLibrary,
   exportLoggerEntriesCsv,
   extractCustomColumnValue,
+  extractMaxHistoryId,
   filterLoggerEntries,
   getLoggerSnapshot,
+  isSkippableNoStoreHistoryItem,
   LOGGER_HIGHLIGHT_COLORS,
   recordHistoryItemSnapshot,
   saveLoggerScriptToLibrary,
@@ -139,18 +141,22 @@ export function LoggerView({ active }: { active: boolean }) {
   const [tableScrollTop, setTableScrollTop] = useState(0);
   const [tableHeight, setTableHeight] = useState(280);
 
-  // Live project history sync (runs while logging is enabled, including pending in-flight updates)
-  const lastHistoryIdRef = useRef<number>(0);
+  // Live project history sync (anchors at current tail id so only new live traffic is captured while idle)
+  const lastHistoryIdRef = useRef<number | null>(null);
   const pendingHistoryIdsRef = useRef<Set<number>>(new Set());
   const pollingBusyRef = useRef<boolean>(false);
 
   useEffect(() => {
-    lastHistoryIdRef.current = 0;
+    lastHistoryIdRef.current = null;
     pendingHistoryIdsRef.current.clear();
   }, [app.project]);
 
   useEffect(() => {
-    if (!app.project || !logger.loggingEnabled) return;
+    if (!app.project || !logger.loggingEnabled) {
+      lastHistoryIdRef.current = null;
+      pendingHistoryIdsRef.current.clear();
+      return;
+    }
     let cancelled = false;
 
     const recordOneHistory = async (item: HistoryItem) => {
@@ -201,13 +207,24 @@ export function LoggerView({ active }: { active: boolean }) {
       if (pollingBusyRef.current || cancelled) return;
       pollingBusyRef.current = true;
       try {
-        // 1. Pull new history rows incrementally via --after
+        // Initialize cursor at current max history ID so existing history is never backfilled on idle
+        let afterId: number | null = lastHistoryIdRef.current;
+        if (afterId === null) {
+          const tailRes = await run<{ rows?: { max_id?: unknown }[] }>(
+            ["query", "SELECT coalesce(max(id), 0) AS max_id FROM history", "--shape", "objects"],
+            { project: app.project },
+          );
+          if (cancelled) return;
+          lastHistoryIdRef.current = extractMaxHistoryId(tailRes?.rows);
+          return;
+        }
+
+        // 1. Pull only newly arriving live history rows incrementally via --after <tail>
         for (let page = 0; page < 4 && !cancelled; page++) {
-          const args =
-            lastHistoryIdRef.current > 0
-              ? ["history", "list", "--after", String(lastHistoryIdRef.current), "--limit", "500"]
-              : ["history", "list", "--after", "0", "--limit", "200"];
-          const listRes = await run<{ items?: HistoryItem[] }>(args, { project: app.project });
+          const listRes: { items?: HistoryItem[] } = await run<{ items?: HistoryItem[] }>(
+            ["history", "list", "--after", String(afterId), "--limit", "500"],
+            { project: app.project },
+          );
           if (cancelled) break;
           const items = [...(listRes?.items ?? [])].sort((a, b) => a.id - b.id);
           if (!items.length) break;
@@ -215,15 +232,17 @@ export function LoggerView({ active }: { active: boolean }) {
           const snap = getLoggerSnapshot();
           for (const item of items) {
             if (cancelled) break;
-            if (item.id <= lastHistoryIdRef.current) continue;
-            lastHistoryIdRef.current = item.id;
+            if (item.id <= afterId) continue;
+            afterId = item.id;
+            lastHistoryIdRef.current = afterId;
+            if (isSkippableNoStoreHistoryItem(item)) continue;
             if (snap.seenHistoryIds.has(item.id) && !pendingHistoryIdsRef.current.has(item.id)) continue;
             await recordOneHistory(item);
           }
-          if (items.length < (lastHistoryIdRef.current > 0 ? 500 : 200)) break;
+          if (items.length < 500) break;
         }
 
-        // 2. Re-check any previously pending entries so their responses appear once completed
+        // 2. Re-check any previously pending in-flight live entries so their responses appear once completed
         if (!cancelled && pendingHistoryIdsRef.current.size > 0) {
           const idsToCheck = Array.from(pendingHistoryIdsRef.current).slice(0, 20);
           for (const pid of idsToCheck) {
@@ -260,7 +279,7 @@ export function LoggerView({ active }: { active: boolean }) {
     };
 
     void syncHistory();
-    const timer = setInterval(syncHistory, active ? 1600 : 3200);
+    const timer = setInterval(syncHistory, active ? 1800 : 5000);
     return () => {
       cancelled = true;
       clearInterval(timer);

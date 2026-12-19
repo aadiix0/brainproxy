@@ -18,10 +18,12 @@ import {
   exportLoggerEntriesMarkdown,
   exportLoggerSessionJson,
   extractCustomColumnValue,
+  extractMaxHistoryId,
   filterLoggerEntries,
   formatHexDump,
   getLoggerSnapshot,
   importLoggerSessionJson,
+  isSkippableNoStoreHistoryItem,
   parseLoggerRequest,
   parseLoggerResponse,
   reapplyHighlightRulesToAll,
@@ -371,4 +373,11 @@ test("Logger++ Highlight Rules, Custom Columns, Grep, Analytics, Dedupe, Elastic
   assert.equal(imp.importedRules, 3);
   assert.equal(imp.importedColumns, 1);
   assert.equal(getLoggerSnapshot().entries.length, 2);
+
+  assert.equal(extractMaxHistoryId([{ max_id: 17495 }]), 17495);
+  assert.equal(extractMaxHistoryId([{ max_id: null }]), 0);
+  assert.equal(extractMaxHistoryId(undefined), 0);
+  assert.equal(isSkippableNoStoreHistoryItem({ error: "not stored (--no-store): content omitted" }), true);
+  assert.equal(isSkippableNoStoreHistoryItem({ error: "connection refused" }), false);
+  assert.equal(isSkippableNoStoreHistoryItem({ error: null }), false);
 });

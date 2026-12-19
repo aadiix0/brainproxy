@@ -319,6 +319,10 @@ struct SendArgs {
     /// time, and the target; its error starts "not stored (--no-store)".
     #[arg(long)]
     no_store: bool,
+    /// Do not write a row into project history; still enforces scope, runs rules, and prints the
+    /// exchange.
+    #[arg(long, conflicts_with_all = ["no_store", "race", "also", "sequence"])]
+    no_history: bool,
     /// Maximum response body bytes to include in output.
     #[arg(long, default_value_t = 65536)]
     max_body: usize,
@@ -901,6 +905,7 @@ fn read_input(arg: Option<&str>) -> Result<Vec<u8>, Error> {
 
 fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
     mcp::check_no_store(args.no_store)?;
+    mcp::check_no_history(args.no_history)?;
     mcp::check_request_files(&args.also)?;
     args.req.resolve_file(project)?;
     let stdin_count = usize::from(args.req.reads_stdin()) + args.also.iter().filter(|f| *f == "-").count();
@@ -1056,8 +1061,12 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
         };
     }
     let req = group.remove(0).0;
-    let mut log = sent::SentLog::open(project, "send", args.no_store)?.sent_by(&client);
-    if let Some(r) = ruled.first() {
+    let mut log = if args.no_history {
+        None
+    } else {
+        Some(sent::SentLog::open(project, "send", args.no_store)?.sent_by(&client))
+    };
+    if let (Some(log), Some(r)) = (log.as_mut(), ruled.first()) {
         log.ruled(r);
     }
     // A request the script stopped has a row that says what it did; an answer is taken as the
@@ -1070,7 +1079,10 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
     let result = {
         let (log, rows, open) = (&mut log, &mut rows, &mut open);
         let sending = async {
-            let sending = |log: &mut sent::SentLog, rows: &mut Vec<i64>, open: &mut Option<_>, r: &RawRequest| {
+            let sending = |log: &mut Option<sent::SentLog>, rows: &mut Vec<i64>, open: &mut Option<_>, r: &RawRequest| {
+                let Some(log) = log.as_mut() else {
+                    return Ok::<_, Error>(());
+                };
                 let recorded = client.recorded_request(r, &target)?;
                 let id = log.pending(&target, &recorded)?;
                 rows.push(id);
@@ -1079,9 +1091,12 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
             };
             if let Some(stopped) = &stopped {
                 sending(log, rows, open, &req)?;
-                let recorded = open.as_ref().map(|(_, r)| r.clone()).unwrap_or_default();
+                let recorded = match open.as_ref() {
+                    Some((_, r)) => r.clone(),
+                    None => client.recorded_request(&req, &target)?,
+                };
                 let ex = stopped.exchange(&target, recorded).ok_or_else(|| Error::Blocked(stopped.message()))?;
-                if let Some((id, _)) = open.take() {
+                if let (Some(log), Some((id, _))) = (log.as_mut(), open.take()) {
                     log.answered(id, &ex)?;
                 }
                 return Ok(ex);
@@ -1090,9 +1105,9 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
                 Some(s) => {
                     let watch = |a: Attempt<'_>| match a {
                         Attempt::Sending(r) => sending(log, rows, open, r),
-                        Attempt::Answered(ex) => match open.take() {
-                            Some((id, _)) => log.answered(id, ex),
-                            None => Ok(()),
+                        Attempt::Answered(ex) => match (log.as_mut(), open.take()) {
+                            (Some(log), Some((id, _))) => log.answered(id, ex),
+                            _ => Ok(()),
                         },
                     };
                     s.send_as_watched(brainproxy_core::session::Tool::Send, &req, &target, watch).await
@@ -1100,7 +1115,7 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
                 None => {
                     sending(log, rows, open, &req)?;
                     let ex = client.send(&req, &target).await?;
-                    if let Some((id, _)) = open.take() {
+                    if let (Some(log), Some((id, _))) = (log.as_mut(), open.take()) {
                         log.answered(id, &ex)?;
                     }
                     Ok(ex)
@@ -1117,12 +1132,22 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
     // Rows first: a failure saving the session mustn't leave one pending.
     // An answered request's row is complete already.
     let outcome = match (result, open) {
-        (Some(Ok(ex)), None) => Ok((*rows.last().expect("every request is recorded before it is sent"), ex)),
+        (Some(Ok(ex)), None) => Ok((rows.last().copied(), ex)),
         (Some(Ok(_)), Some(_)) => unreachable!("an answer completes its row"),
-        (Some(Err(e)), Some((id, recorded))) => log.failed(id, &target, &recorded, &e.to_string()).and(Err(e)),
+        (Some(Err(e)), Some((id, recorded))) => {
+            if let Some(log) = log.as_mut() {
+                log.failed(id, &target, &recorded, &e.to_string()).and(Err(e))
+            } else {
+                Err(e)
+            }
+        }
         (Some(Err(e)), None) => Err(e),
         (None, Some((id, recorded))) => {
-            log.failed(id, &target, &recorded, sent::CANCELLED).and(Err(sent::cancelled(&rows)))
+            if let Some(log) = log.as_mut() {
+                log.failed(id, &target, &recorded, sent::CANCELLED).and(Err(sent::cancelled(&rows)))
+            } else {
+                Err(sent::cancelled(&rows))
+            }
         }
         (None, None) => Err(sent::cancelled(&rows)),
     };
@@ -1140,28 +1165,35 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
             None => rules.response(&target, &ex.request, received),
         };
         // The request went out and its row is complete: failing now would hide the answer.
-        unkept = log.ruled_response(id, &r).err();
+        if let (Some(log), Some(id)) = (log.as_ref(), id) {
+            unkept = log.ruled_response(id, &r).err();
+        }
         response_rules = r.ids();
         rule_errors.extend(r.failed);
         ex.response = r.bytes;
     }
     let request_rules = ruled.first().map(|r| r.ids()).unwrap_or_default();
-    let unkept =
-        unkept.map(|e| format!("history #{id} keeps the response as received, but not what the rules made of it: {e}"));
+    let unkept = unkept.map(|e| {
+        let row = id.unwrap_or(0);
+        format!("history #{row} keeps the response as received, but not what the rules made of it: {e}")
+    });
     // An event stream's events are listed with its row (`sse events`); without the row's
     // content there is nothing to list them with.
-    let stream_id = match &ex.stream {
-        Some(read) if !args.no_store => {
+    let stream_id = match (&ex.stream, log.as_ref(), id) {
+        (Some(read), Some(log), Some(row_id)) if !args.no_store => {
             let url = exchange_url(&target, &ex.request);
-            Some(log.store.sse_record_read(id, "send", &url, &target.host, read)?)
+            Some(log.store.sse_record_read(row_id, "send", &url, &target.host, read)?)
         }
         _ => None,
     };
-    let new_findings = log.scan(&rows)?;
+    let new_findings = match log.as_mut() {
+        Some(log) if !rows.is_empty() => log.scan(&rows)?,
+        _ => 0,
+    };
     let (id, target, ex, redirect_hops, extra_findings) =
         if stopped.is_none() && ex.stream.is_none() && args.follow_redirects != FollowRedirectsArg::Never {
             follow_send_redirects(
-                &mut log,
+                log.as_mut(),
                 &rt,
                 &client,
                 &guard,
@@ -1179,7 +1211,6 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
             (id, target, ex, Vec::new(), 0)
         };
     let new_findings = new_findings + extra_findings;
-    let id = Some(id);
     let host_warning =
         mcp::sent_host_warning([&client].into_iter().chain(session.as_deref().map(|s| s.client())), host_warning, out);
     let http3_notes = mcp::h3_notes([&client].into_iter().chain(session.as_deref().map(|s| s.client())), out);
@@ -1246,7 +1277,7 @@ fn send(project: &Path, mut args: SendArgs, out: &Out) -> Result<(), Error> {
 
 #[allow(clippy::too_many_arguments)]
 fn follow_send_redirects(
-    log: &mut sent::SentLog,
+    mut log: Option<&mut sent::SentLog>,
     rt: &tokio::runtime::Runtime,
     client: &Client,
     guard: &brainproxy_core::guard::Guard,
@@ -1254,12 +1285,12 @@ fn follow_send_redirects(
     session: Option<&brainproxy_core::auth::AuthSession>,
     initial_target: Target,
     initial_req: RawRequest,
-    initial_id: i64,
+    initial_id: Option<i64>,
     initial_ex: brainproxy_core::http::Exchange,
     policy: FollowRedirectsArg,
     keep_cookies: bool,
     base_send_opts: &brainproxy_core::http::SendOptions,
-) -> Result<(i64, Target, brainproxy_core::http::Exchange, Vec<Value>, usize), Error> {
+) -> Result<(Option<i64>, Target, brainproxy_core::http::Exchange, Vec<Value>, usize), Error> {
     const MAX_REDIRECTS: usize = 10;
     let origin_target = initial_target.clone();
     let mut current_target = initial_target;
@@ -1363,7 +1394,10 @@ fn follow_send_redirects(
             next_req = RawRequest::from_bytes(ruled.bytes);
         }
         let recorded = client.recorded_request(&next_req, &next_target)?;
-        let hop_id = log.pending(&next_target, &recorded)?;
+        let hop_id = match log.as_mut() {
+            Some(l) => Some(l.pending(&next_target, &recorded)?),
+            None => None,
+        };
         let send_res = match session {
             Some(s) => rt.block_on(s.send_as_watched(
                 brainproxy_core::session::Tool::Send,
@@ -1375,21 +1409,29 @@ fn follow_send_redirects(
         };
         let mut hop_ex = match send_res {
             Ok(ex) => {
-                log.answered(hop_id, &ex)?;
+                if let (Some(l), Some(hid)) = (log.as_mut(), hop_id) {
+                    l.answered(hid, &ex)?;
+                }
                 ex
             }
             Err(e) => {
-                log.failed(hop_id, &next_target, &recorded, &e.to_string())?;
+                if let (Some(l), Some(hid)) = (log.as_mut(), hop_id) {
+                    l.failed(hid, &next_target, &recorded, &e.to_string())?;
+                }
                 return Err(e);
             }
         };
         if let Some(rules) = rules {
             let received = std::mem::take(&mut hop_ex.response);
             let r = rules.response(&next_target, &hop_ex.request, received);
-            let _ = log.ruled_response(hop_id, &r);
+            if let (Some(l), Some(hid)) = (log.as_ref(), hop_id) {
+                let _ = l.ruled_response(hid, &r);
+            }
             hop_ex.response = r.bytes;
         }
-        extra_findings += log.scan(&[hop_id])?;
+        if let (Some(l), Some(hid)) = (log.as_mut(), hop_id) {
+            extra_findings += l.scan(&[hid])?;
+        }
         hops.push(json!({
             "id": current_id,
             "status": resp_head.status,

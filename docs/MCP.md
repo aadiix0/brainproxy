@@ -358,11 +358,10 @@ Some arguments need a person, so a command run for a tool call (the server sets
 - `findings_add` with `replace_text`: the description and solution findings of the same title
   share may be a person's. A different one is refused (`conflict`) without it, so an agent
   leaves them out or uses another title.
-- `send` and `ws_send` with `no_store` (races and sequences too), and `fuzz_run` with `store` `none` or
+- `send` (`no_store` and `no_history`), `ws_send` with `no_store` (races and sequences too), and `fuzz_run` with `store` `none` or
   `matches`: what an agent sends is always recorded in full, so a person can see what was sent
-  on their behalf. A person can keep a send's content out of history from the app or a
-  terminal; it still gets a row. These are the only options of a sending command that keep
-  requests out of history. (Every request a `scan_active` check template sends, and the
+  on their behalf. A person can keep a send's content or history row out of the database from the
+  app or a terminal. These are the only options of a sending command that keep requests out of history. (Every request a `scan_active` check template sends, and the
   document fetches of `import_api` and `scan_active` with `api`, are recorded whoever runs
   them.)
 - `scan_active` with `prune`, and `scan_prune` with `on`: pruning deletes a scan's attack

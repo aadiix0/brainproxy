@@ -19,6 +19,8 @@ export interface BaselineProfile {
   status: number;
   length: number;
   maxJitter: number;
+  lineCount: number;
+  lineJitter: number;
   body: string;
   headers: string[];
   rawSample: string;
@@ -41,6 +43,15 @@ export function getEffectiveBucketSize(config: ParamMinerConfig, mode: ParamMine
   const configured = config.maxBucketsize > 0 ? config.maxBucketsize : 100;
   const isHeaderMode = mode === "Guess headers" || mode === "identify header smuggling mutations" || mode === "port-DoS";
   return isHeaderMode ? Math.min(configured, 64) : Math.min(configured, 100);
+}
+
+export function getEffectiveWorkerCount(config: ParamMinerConfig): number {
+  const raw = typeof config.threadPoolSize === "number" && Number.isFinite(config.threadPoolSize) ? config.threadPoolSize : 10;
+  return Math.max(1, Math.min(Math.round(raw), 16));
+}
+
+export function shouldAttachCachebuster(config: ParamMinerConfig): boolean {
+  return Boolean(config.includeQueryParamInCachebusters || config.customHeaderCachebuster.trim());
 }
 
 export function makeCanaryToken(baseCanary: string, index: number): string {
@@ -229,12 +240,27 @@ export function decodeSendResponse(data: any): ProbeHttpResponse {
   return { status, reason, headers, body, length, durationMs, rawText };
 }
 
+function countLines(text: string): number {
+  if (!text) return 0;
+  return text.split(/\r?\n/).length;
+}
+
 export function buildBaselineProfile(
   samples: readonly { response: ProbeHttpResponse; cachebusterToken: string }[],
 ): BaselineProfile {
   const first = samples[0]?.response;
   if (!first) {
-    return { status: 200, length: 0, maxJitter: 0, body: "", headers: [], rawSample: "", echoesQuery: false };
+    return {
+      status: 200,
+      length: 0,
+      maxJitter: 0,
+      lineCount: 0,
+      lineJitter: 0,
+      body: "",
+      headers: [],
+      rawSample: "",
+      echoesQuery: false,
+    };
   }
   const lengths = samples.map((s) => s.response.length).sort((a, b) => a - b);
   const medianLen = lengths[Math.floor(lengths.length / 2)] ?? first.length;
@@ -243,13 +269,24 @@ export function buildBaselineProfile(
     const diff = Math.abs(s.response.length - medianLen);
     if (diff > maxJitter) maxJitter = diff;
   }
+
+  const lineCounts = samples.map((s) => countLines(s.response.body)).sort((a, b) => a - b);
+  const medianLines = lineCounts[Math.floor(lineCounts.length / 2)] ?? countLines(first.body);
+  let lineJitter = 0;
+  for (const s of samples) {
+    const ldiff = Math.abs(countLines(s.response.body) - medianLines);
+    if (ldiff > lineJitter) lineJitter = ldiff;
+  }
+
   const echoesQuery = samples.some(
-    (s) => s.cachebusterToken.length > 0 && s.response.body.includes(s.cachebusterToken),
+    (s) => s.cachebusterToken.length > 0 && s.response.body.toLowerCase().includes(s.cachebusterToken.toLowerCase()),
   );
   return {
     status: first.status,
     length: medianLen,
     maxJitter,
+    lineCount: medianLines,
+    lineJitter,
     body: first.body,
     headers: first.headers,
     rawSample: first.rawText,
@@ -279,12 +316,16 @@ export function analyzeProbeAgainstBaseline(
     };
   }
 
-  // Check if specific parameter canaries reflected in response body or headers (when baseline isn't a raw URL echoer)
+  // Check if specific parameter canaries reflected in response body or headers (exact or case-folded)
   const reflectedNames: string[] = [];
   if (!baseline.echoesQuery) {
     const respHaystack = `${probe.headers.join("\n")}\n${probe.body}`;
+    const respLower = respHaystack.toLowerCase();
+    const baseLower = baseline.rawSample.toLowerCase();
     for (const entry of entries) {
-      if (entry.value && respHaystack.includes(entry.value) && !baseline.rawSample.includes(entry.value)) {
+      if (!entry.value) continue;
+      const needle = entry.value.toLowerCase();
+      if (respLower.includes(needle) && !baseLower.includes(needle)) {
         reflectedNames.push(entry.name);
       }
     }
@@ -331,13 +372,26 @@ export function analyzeProbeAgainstBaseline(
     };
   }
 
-  // Significant length variance outside baseline jitter (ignore pure echo length growth when echoesQuery is true)
+  // Significant length or line-count variance outside baseline jitter
   const varianceThreshold = Math.max(24, baseline.maxJitter * 2 + 12);
   if (!baseline.echoesQuery && Math.abs(lengthDelta) > varianceThreshold) {
     return {
       kind: "anomaly",
       confidence: Math.abs(lengthDelta) > 120 ? "Medium" : "Low",
       evidence: `Response length variance (${lengthDelta > 0 ? "+" : ""}${lengthDelta}B vs baseline ${baseline.length}B)`,
+      reflected: false,
+      reflectedNames: [],
+      lengthDelta,
+    };
+  }
+
+  const lineDelta = countLines(probe.body) - baseline.lineCount;
+  const lineThreshold = Math.max(3, baseline.lineJitter * 2 + 2);
+  if (!baseline.echoesQuery && Math.abs(lineDelta) > lineThreshold) {
+    return {
+      kind: "anomaly",
+      confidence: "Medium",
+      evidence: `Response line count changed (${lineDelta > 0 ? "+" : ""}${lineDelta} lines vs baseline ${baseline.lineCount})`,
       reflected: false,
       reflectedNames: [],
       lengthDelta,

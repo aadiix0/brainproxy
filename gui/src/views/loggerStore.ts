@@ -1805,6 +1805,15 @@ export function recordHistoryItemSnapshot(opts: {
   });
 }
 
+export function extractMaxHistoryId(rows: readonly { max_id?: unknown }[] | null | undefined): number {
+  const raw = rows?.[0]?.max_id;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : 0;
+}
+
+export function isSkippableNoStoreHistoryItem(item: Pick<HistoryItem, "error">): boolean {
+  return typeof item.error === "string" && item.error.trim().toLowerCase().startsWith("not stored (--no-store)");
+}
+
 export function setLoggingEnabled(enabled: boolean): void {
   if (storeState.loggingEnabled === enabled) return;
   safeWriteJson(KEY_ENABLED, enabled);

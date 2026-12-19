@@ -46,7 +46,7 @@ import { usePoll } from "./ui/usePoll";
 import { leaveProject, leaver } from "./views/leave";
 import { EngageHost, useEngage } from "./ui/Engage";
 import { FeedOverlay } from "./views/FeedOverlay";
-import { computeFeedBadge, type FeedWatermark } from "./views/feedEvents.ts";
+import { computeFeedBadge, mapHistoryErrorToFeedEvent, type FeedWatermark } from "./views/feedEvents.ts";
 
 /** Mod is ⌘ here, Ctrl on Linux and Windows. */
 const MAC = isMac();
@@ -177,7 +177,13 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
     app.feedOpen ? 5000 : 15000,
   );
   const [trafficErrors] = usePoll<{ rows?: { id: number; time: string; method: string; url: string; error: string }[] }>(
-    () => run(["query", "SELECT id, time, method, url, error FROM history WHERE error IS NOT NULL ORDER BY id DESC LIMIT 40", "--shape", "objects"]),
+    () =>
+      run([
+        "query",
+        "SELECT id, time, method, url, error FROM history WHERE error IS NOT NULL AND error NOT LIKE 'not stored (--no-store)%' ORDER BY id DESC LIMIT 40",
+        "--shape",
+        "objects",
+      ]),
     app.feedOpen ? 5000 : 15000,
   );
 
@@ -206,17 +212,8 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
 
   useEffect(() => {
     for (const r of trafficErrors?.rows ?? []) {
-      if (!r.error) continue;
-      const refused = /scope|refused/i.test(r.error);
-      recordFeedEvent({
-        id: `traffic-err-${r.id}`,
-        time: r.time || new Date().toISOString(),
-        level: refused ? "warning" : "error",
-        source: "Traffic",
-        title: `${r.method} ${r.url} — ${r.error.split("\n")[0]}`,
-        detail: `Traffic #${r.id}\n${r.method} ${r.url}\n\n${r.error}`,
-        historyId: r.id,
-      });
+      const ev = mapHistoryErrorToFeedEvent(r);
+      if (ev) recordFeedEvent(ev);
     }
   }, [trafficErrors, recordFeedEvent]);
 

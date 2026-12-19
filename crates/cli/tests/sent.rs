@@ -204,6 +204,19 @@ fn no_store_keeps_a_row_without_content() {
 }
 
 #[test]
+fn no_history_leaves_no_row() {
+    let p = project("nohistory");
+    let port = answering();
+    let url = format!("http://127.0.0.1:{port}/probe?canary=abc");
+    let (code, v) = run(&p, &["send", "--url", &url, "--no-history"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["id"], Value::Null);
+    assert_eq!(v["data"]["response"]["status"], 200);
+    let r = rows(&p, "SELECT count(*) FROM history");
+    assert_eq!(r[0][0], 0);
+}
+
+#[test]
 fn a_failed_http2_race_records_every_copy() {
     let p = project("h2race");
     // Not an HTTP/2 server: the single-packet race fails after connecting, as a whole.

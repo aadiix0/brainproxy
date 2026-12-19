@@ -37,7 +37,9 @@ import {
   buildMultiParamProbeRequest,
   decodeSendResponse,
   getEffectiveBucketSize,
+  getEffectiveWorkerCount,
   makeCanaryToken,
+  shouldAttachCachebuster,
   type ProbeHttpResponse,
   type ProbeParamEntry,
 } from "./paramMinerProber";
@@ -318,7 +320,7 @@ export function ParamMinerView() {
       const callId = `pm-${myToken}-${++reqSeq}`;
       activeCallIdsRef.current.add(callId);
       try {
-        const data = await run<any>(["send", "--no-store", `--target=${targetOrigin}`], {
+        const data = await run<any>(["send", "--no-history", `--target=${targetOrigin}`], {
           stdin: rawReq,
           call: callId,
         });
@@ -473,7 +475,7 @@ export function ParamMinerView() {
           mode,
           entries: [freshEntry],
           config: cfg,
-          cachebuster: cfg.includeQueryParamInCachebusters ? makeCanaryToken(baseCanary, ++canarySeq) : undefined,
+          cachebuster: shouldAttachCachebuster(cfg) ? makeCanaryToken(baseCanary, ++canarySeq) : undefined,
         });
         const confirmResp = await sendRealProbe(
           confirmReq,
@@ -532,7 +534,7 @@ export function ParamMinerView() {
           mode,
           entries: freshEntries,
           config: cfg,
-          cachebuster: cfg.includeQueryParamInCachebusters ? makeCanaryToken(baseCanary, ++canarySeq) : undefined,
+          cachebuster: shouldAttachCachebuster(cfg) ? makeCanaryToken(baseCanary, ++canarySeq) : undefined,
         });
         const halfResp = await sendRealProbe(
           halfReq,
@@ -559,81 +561,94 @@ export function ParamMinerView() {
       }
     };
 
-    // Step 2: Iterate enabled catalog stages sequentially (batched up to 100 params per HTTP request)
+    const workerCount = getEffectiveWorkerCount(cfg);
+    const useCachebuster = shouldAttachCachebuster(cfg);
+
+    // Step 2: Iterate enabled catalog stages concurrently per stage (batched up to 100 params per HTTP request)
     for (let stageIdx = 0; stageIdx < stages.length; stageIdx++) {
       if (isStopped()) break;
       const stage = stages[stageIdx];
       setActiveStageLabel(stage.label);
 
       let index = 0;
-      while (index < stage.words.length) {
-        if (isStopped()) break;
-        await waitWhilePaused(stage.label);
-        if (isStopped()) break;
+      const runWorker = async () => {
+        while (!isStopped()) {
+          await waitWhilePaused(stage.label);
+          if (isStopped()) break;
 
-        const chunkWords = stage.words.slice(index, index + dynamicBucketSize);
-        const entries: ProbeParamEntry[] = chunkWords.map((name) => ({
-          name,
-          value: makeCanaryToken(baseCanary, ++canarySeq),
-        }));
+          // Claim next bucket synchronously so concurrent workers never overlap chunks
+          const start = index;
+          if (start >= stage.words.length) break;
+          const bucketSize = Math.max(1, dynamicBucketSize);
+          const chunkWords = stage.words.slice(start, start + bucketSize);
+          index = start + chunkWords.length;
+          if (chunkWords.length === 0) break;
 
-        const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.1);
-        const reqPerSec = Math.round((requestsCount / elapsedSec) * 10) / 10;
+          const entries: ProbeParamEntry[] = chunkWords.map((name) => ({
+            name,
+            value: makeCanaryToken(baseCanary, ++canarySeq),
+          }));
 
-        setStatusText(
-          `Mining [${stage.label}] (Source ${stageIdx + 1}/${stages.length} · ${entries.length} params/req)…`,
-        );
-        setProgress({
-          current: Math.min(evaluatedTotal, totalWords),
-          total: totalWords,
-          activeBucket: entries.length,
-          speedReqPerSec: reqPerSec,
-        });
+          const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.1);
+          const reqPerSec = Math.round((requestsCount / elapsedSec) * 10) / 10;
 
-        const bucketReq = buildMultiParamProbeRequest({
-          rawRequest: reqRaw,
-          targetUrl,
-          method: targetMethod,
-          host: targetHost,
-          mode,
-          entries,
-          config: cfg,
-          cachebuster: cfg.includeQueryParamInCachebusters ? makeCanaryToken(baseCanary, ++canarySeq) : undefined,
-        });
-
-        const resp = await sendRealProbe(
-          bucketReq,
-          `[${stage.label}] Bucket probe (${entries.length} params: ${entries[0]?.name}..${entries[entries.length - 1]?.name})`,
-          stage.label,
-        );
-
-        index += chunkWords.length;
-        evaluatedTotal += chunkWords.length;
-
-        if (!resp || isStopped()) continue;
-
-        const check = analyzeProbeAgainstBaseline(baseline, resp, entries);
-        if (check.kind === "too_large" && entries.length > 1) {
-          dynamicBucketSize = Math.max(1, Math.floor(dynamicBucketSize / 2));
           setStatusText(
-            `[${stage.label}] Target returned HTTP ${resp.status} for ${entries.length} params — shrinking bucket to ${dynamicBucketSize} & bisecting…`,
+            `Mining [${stage.label}] (${workerCount} workers · ${entries.length} params/req)…`,
           );
-          await bisectChunk(entries, stage.label);
-        } else if (check.kind === "anomaly") {
-          setStatusText(`[${stage.label}] ${check.evidence} — isolating in ${entries.length}-param bucket…`);
-          if (check.reflectedNames.length >= 1 && check.reflectedNames.length <= 4 && entries.length > 2) {
-            let confirmedAny = false;
-            for (const rName of check.reflectedNames) {
-              if (await verifySingleCandidate(rName, stage.label)) confirmedAny = true;
-            }
-            if (!confirmedAny) {
+          setProgress({
+            current: Math.min(evaluatedTotal, totalWords),
+            total: totalWords,
+            activeBucket: entries.length,
+            speedReqPerSec: reqPerSec,
+          });
+
+          const bucketReq = buildMultiParamProbeRequest({
+            rawRequest: reqRaw,
+            targetUrl,
+            method: targetMethod,
+            host: targetHost,
+            mode,
+            entries,
+            config: cfg,
+            cachebuster: useCachebuster ? makeCanaryToken(baseCanary, ++canarySeq) : undefined,
+          });
+
+          const resp = await sendRealProbe(
+            bucketReq,
+            `[${stage.label}] Bucket probe (${entries.length} params: ${entries[0]?.name}..${entries[entries.length - 1]?.name})`,
+            stage.label,
+          );
+
+          evaluatedTotal += chunkWords.length;
+
+          if (!resp || isStopped()) continue;
+
+          const check = analyzeProbeAgainstBaseline(baseline, resp, entries);
+          if (check.kind === "too_large" && entries.length > 1) {
+            dynamicBucketSize = Math.min(dynamicBucketSize, Math.max(1, Math.floor(entries.length / 2)));
+            setStatusText(
+              `[${stage.label}] Target returned HTTP ${resp.status} for ${entries.length} params — shrinking bucket to ${dynamicBucketSize} & bisecting…`,
+            );
+            await bisectChunk(entries, stage.label);
+          } else if (check.kind === "anomaly") {
+            setStatusText(`[${stage.label}] ${check.evidence} — isolating in ${entries.length}-param bucket…`);
+            if (check.reflectedNames.length >= 1 && check.reflectedNames.length <= 4 && entries.length > 2) {
+              let confirmedAny = false;
+              for (const rName of check.reflectedNames) {
+                if (await verifySingleCandidate(rName, stage.label)) confirmedAny = true;
+              }
+              if (!confirmedAny) {
+                await bisectChunk(entries, stage.label);
+              }
+            } else {
               await bisectChunk(entries, stage.label);
             }
-          } else {
-            await bisectChunk(entries, stage.label);
           }
         }
-      }
+      };
+
+      const activeWorkers = Math.min(workerCount, Math.max(1, Math.ceil(stage.words.length / Math.max(1, dynamicBucketSize))));
+      await Promise.all(Array.from({ length: activeWorkers }, () => runWorker()));
     }
 
     if (myToken !== runTokenRef.current) return;

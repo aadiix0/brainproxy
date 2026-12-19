@@ -206,6 +206,19 @@ pub(crate) fn check_no_store(no_store: bool) -> Result<(), brainproxy_core::Erro
     Ok(())
 }
 
+/// Under a tool call, refuses `--no-history`: whatever an agent sends goes into the project's
+/// history, so a person can see what was sent on their behalf.
+pub(crate) fn check_no_history(no_history: bool) -> Result<(), brainproxy_core::Error> {
+    if no_history && in_tool_call() {
+        return Err(brainproxy_core::Error::InvalidInput(
+            "--no-history: through MCP everything sent is recorded in full; a person can skip history on automated \
+             probes in the app or a terminal"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Under a tool call, refuses a `send --also` request file other than `-`: its bytes go on the
 /// wire and into history as they are (and a parse error quotes them), so an agent could send any
 /// file the server can read to the target and read it back. The request goes in the call's stdin.

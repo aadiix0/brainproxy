@@ -684,14 +684,15 @@ fn an_agent_cannot_send_unrecorded_or_open_the_proxy_to_the_network() {
     let (err, e) = m.call("engagement_start", json!({"targets": ["127.0.0.1"]}));
     assert!(!err, "{e}");
     let url = "http://127.0.0.1:9/";
-    for (tool, args) in [
-        ("send", json!({"url": url, "no_store": true})),
-        ("send", json!({"url": url, "no_store": true, "race": 2})),
-        ("ws_send", json!({"url": "ws://127.0.0.1:9/", "no_store": true})),
+    for (tool, args, expected) in [
+        ("send", json!({"url": url, "no_store": true}), "--no-store"),
+        ("send", json!({"url": url, "no_store": true, "race": 2}), "--no-store"),
+        ("send", json!({"url": url, "no_history": true}), "--no-history"),
+        ("ws_send", json!({"url": "ws://127.0.0.1:9/", "no_store": true}), "--no-store"),
     ] {
         let (err, e) = m.call(tool, args);
         assert!(err, "{tool}: {e}");
-        assert!(e["error"]["message"].as_str().unwrap().contains("--no-store"), "{tool}: {e}");
+        assert!(e["error"]["message"].as_str().unwrap().contains(expected), "{tool}: {e}");
     }
     // Fuzzing with fewer exchanges in history: refused before anything is sent.
     let port = serve(0);
@@ -1636,6 +1637,7 @@ fn a_modern_request_is_refused_what_a_handshake_one_is() {
         ("report", json!({"output": kept_s, "force": true}), "--force is refused through MCP"),
         ("ca_export", json!({"out": kept_s, "force": true}), "--force is refused through MCP"),
         ("send", json!({"url": url, "no_store": true}), "--no-store"),
+        ("send", json!({"url": url, "no_history": true}), "--no-history"),
         ("fuzz_run", json!({"url": fuzz_url, "payloads": ["list:1,2"], "store": "none"}), "--store none"),
         ("scan_prune", json!({"state": "on"}), "scan prune on"),
         ("scan_active", json!({"history_ids": [1], "prune": true}), "--prune"),

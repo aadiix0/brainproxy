@@ -60,6 +60,31 @@ export function inferEventSource(message: string): FeedEventSource {
   return "System";
 }
 
+export function isIntentionalNoStoreNotice(error: string | null | undefined): boolean {
+  if (!error) return false;
+  return error.trim().toLowerCase().startsWith("not stored (--no-store)");
+}
+
+export function mapHistoryErrorToFeedEvent(row: {
+  id: number;
+  time?: string | null;
+  method: string;
+  url: string;
+  error?: string | null;
+}): FeedEvent | null {
+  if (!row.error || isIntentionalNoStoreNotice(row.error)) return null;
+  const refused = /scope|refused/i.test(row.error);
+  return {
+    id: `traffic-err-${row.id}`,
+    time: row.time || new Date().toISOString(),
+    level: refused ? "warning" : "error",
+    source: "Traffic",
+    title: `${row.method} ${row.url} — ${row.error.split("\n")[0]}`,
+    detail: `Traffic #${row.id}\n${row.method} ${row.url}\n\n${row.error}`,
+    historyId: row.id,
+  };
+}
+
 export function normalizeConfidence(raw: string | null | undefined): ConfidenceBucket {
   const c = (raw ?? "").toLowerCase().trim();
   if (c === "certain" || c === "high" || c === "confirmed" || c === "user_confirmed") return "certain";

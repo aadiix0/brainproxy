@@ -7,6 +7,8 @@ import {
   filterFeedEvents,
   filterFeedIssues,
   inferEventSource,
+  isIntentionalNoStoreNotice,
+  mapHistoryErrorToFeedEvent,
   normalizeConfidence,
   type FeedEvent,
 } from "./feedEvents.ts";
@@ -99,5 +101,38 @@ describe("feedEvents", () => {
     assert.equal(normalizeConfidence("high"), "certain");
     assert.equal(normalizeConfidence("low"), "tentative");
     assert.equal(normalizeConfidence("medium"), "firm");
+  });
+
+  it("excludes intentional --no-store notices from Event Log traffic errors", () => {
+    assert.equal(
+      isIntentionalNoStoreNotice("not stored (--no-store): content omitted; query string omitted; response status 200"),
+      true,
+    );
+    assert.equal(
+      mapHistoryErrorToFeedEvent({
+        id: 17495,
+        time: "2026-12-19T00:00:00.000Z",
+        method: "GET",
+        url: "https://api.example.test/search",
+        error: "not stored (--no-store): content omitted; query string omitted; response status 200",
+      }),
+      null,
+    );
+    const realErr = mapHistoryErrorToFeedEvent({
+      id: 17496,
+      time: "2026-12-19T00:00:01.000Z",
+      method: "GET",
+      url: "https://api.example.test/fail",
+      error: "tls handshake failed",
+    });
+    assert.equal(realErr?.level, "error");
+    const scopeWarn = mapHistoryErrorToFeedEvent({
+      id: 17497,
+      time: "2026-12-19T00:00:02.000Z",
+      method: "GET",
+      url: "https://other.test/",
+      error: "connection refused (out of scope)",
+    });
+    assert.equal(scopeWarn?.level, "warning");
   });
 });

@@ -3400,6 +3400,9 @@ Every request brainproxy puts on the wire leaves a history row, whatever happens
   same way. Find these rows with `SELECT * FROM history WHERE error LIKE 'not stored%'`.
   `ws send --no-store` records the handshake that way and nothing of the connection or its
   messages.
+- `--no-history` (`send`) runs a single exchange through engagement scope, rules, and output
+  as usual without writing any row to `history` (used by Param Miner so batched probes appear
+  only in Logger rather than cluttering Proxy Traffic or Event Log). Refused through MCP.
 - The proxy forwards traffic outside its proxy (recording) scope and keeps it the same way,
   unless out-of-scope traffic is recorded too (`scope set --record-out-of-scope`): a row with
   only the request line, `error` starting `outside the recording scope: content omitted`,
@@ -4163,8 +4166,9 @@ Everything its tool calls record (history, findings, finding state changes) is m
 origin `mcp`, including what a proxy or job it started records; see
 [Who recorded what](#who-recorded-what).
 
-A tool call can't leave what it sends out of history: `send` and `ws send` with `--no-store`
-and `fuzz run --store none` or `--store matches` are refused, and so are `scan active --prune`
+A tool call can't leave what it sends out of history: `send` (`--no-store`, `--no-history`),
+`ws send` with `--no-store` and `fuzz run --store none` or `--store matches` are refused, and so
+are `scan active --prune`
 and `scan prune on`; an agent's scans keep every request whatever the project's prune setting. An agent can change the proxy
 scope and the TLS pass-through list, but traffic left out still leaves rows, and a change
 that narrows recording is flagged until a person changes that setting or the agent puts it

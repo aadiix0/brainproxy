@@ -6,7 +6,9 @@ import {
   buildBaselineProfile,
   buildMultiParamProbeRequest,
   getEffectiveBucketSize,
+  getEffectiveWorkerCount,
   makeCanaryToken,
+  shouldAttachCachebuster,
   type ProbeHttpResponse,
 } from "./paramMinerProber.ts";
 
@@ -118,4 +120,32 @@ test("analyzeProbeAgainstBaseline detects reflected canary, status shift, length
 
   const shrinkRes = analyzeProbeAgainstBaseline(baseline, makeResp({ status: 414, body: "uri too long", length: 12 }), entries);
   assert.equal(shrinkRes.kind, "too_large");
+
+  // Case-folded reflection check
+  const upperRef = analyzeProbeAgainstBaseline(
+    baseline,
+    makeResp({ status: 200, body: "VAL=ZWRTXQVAP1", length: 14 }),
+    entries,
+  );
+  assert.equal(upperRef.kind, "anomaly");
+  assert.deepEqual(upperRef.reflectedNames, ["debug"]);
+
+  // Line-count anomaly when byte length stays within jitter threshold
+  const lineRes = analyzeProbeAgainstBaseline(
+    baseline,
+    makeResp({ status: 200, body: "a\nb\nc\nd\ne\nf", length: 11 }),
+    entries,
+  );
+  assert.equal(lineRes.kind, "anomaly");
+  assert.match(lineRes.evidence, /line count/i);
+});
+
+test("getEffectiveWorkerCount and shouldAttachCachebuster respect bounds and header/query flags", () => {
+  assert.equal(getEffectiveWorkerCount({ ...DEFAULT_PARAM_MINER_CONFIG, threadPoolSize: 10 }), 10);
+  assert.equal(getEffectiveWorkerCount({ ...DEFAULT_PARAM_MINER_CONFIG, threadPoolSize: 0 }), 1);
+  assert.equal(getEffectiveWorkerCount({ ...DEFAULT_PARAM_MINER_CONFIG, threadPoolSize: 50 }), 16);
+
+  assert.equal(shouldAttachCachebuster(DEFAULT_PARAM_MINER_CONFIG), false);
+  assert.equal(shouldAttachCachebuster({ ...DEFAULT_PARAM_MINER_CONFIG, includeQueryParamInCachebusters: true }), true);
+  assert.equal(shouldAttachCachebuster({ ...DEFAULT_PARAM_MINER_CONFIG, customHeaderCachebuster: "X-CB" }), true);
 });
