@@ -890,7 +890,7 @@ fn redact_inbox_text(raw: &str) -> String {
     static JWT_RE: OnceLock<regex::Regex> = OnceLock::new();
     let header_re = HEADER_RE.get_or_init(|| {
         regex::Regex::new(
-            r"(?im)^((?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-session-token|api-key)(\s*:\s*)(.+)$",
+            r"(?im)^((?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-session-token|api-key)([ \t]*:[ \t]*)([^\r\n]+)",
         )
         .expect("static inbox header redaction regex is valid")
     });
