@@ -858,9 +858,17 @@ pub enum McpCmd {
         (notifications/cancelled); use --background and job_wait for long work. See docs/MCP.md.")]
     Serve(ServeArgs),
     /// List requests/responses and prompt draft queued in the MCP Inbox.
-    InboxList,
+    InboxList {
+        /// Optional source project path or filename substring to filter shared inbox items.
+        #[arg(long)]
+        source_project: Option<String>,
+    },
     /// Clear queued items from the MCP Inbox while preserving saved prompt templates.
-    InboxClear,
+    InboxClear {
+        /// Optional source project path or filename substring; clears only matching items.
+        #[arg(long)]
+        source_project: Option<String>,
+    },
 }
 
 const INBOX_META_KEY: &str = "workspace.mcp_inbox";
@@ -996,6 +1004,36 @@ fn normalize_inbox_item(item: &Value, redact: bool) -> Value {
         format!("{} B", res_body.len())
     };
 
+    let source_project = item
+        .get("source_project")
+        .or_else(|| item.get("sourceProject"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let source_project_name = item
+        .get("source_project_name")
+        .or_else(|| item.get("sourceProjectName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| source_project.map(project_base_name));
+    let history_id = item.get("historyId").and_then(Value::as_u64);
+    let open_hint = item
+        .get("open_hint")
+        .or_else(|| item.get("openHint"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| source_project.map(|p| build_origin_open_hint(p, history_id)));
+    let inbox_target_mode = item
+        .get("inbox_target_mode")
+        .or_else(|| item.get("inboxTargetMode"))
+        .and_then(Value::as_str)
+        .filter(|s| *s == "shared" || *s == "project")
+        .map(String::from);
+
     json!({
         "id": id,
         "fingerprint": fingerprint,
@@ -1012,6 +1050,10 @@ fn normalize_inbox_item(item: &Value, redact: bool) -> Value {
         "trimBody": item.get("trimBody").and_then(Value::as_bool).unwrap_or(false),
         "note": item.get("note").cloned().unwrap_or(Value::Null),
         "publishedToAgent": item.get("publishedToAgent").and_then(Value::as_bool).unwrap_or(false),
+        "source_project": source_project,
+        "source_project_name": source_project_name,
+        "open_hint": open_hint,
+        "inbox_target_mode": inbox_target_mode,
         "request": {
             "method": method,
             "url": url,
@@ -1029,33 +1071,91 @@ fn normalize_inbox_item(item: &Value, redact: bool) -> Value {
     })
 }
 
-pub fn inbox(project: &Path, clear: bool, out: &crate::output::Out) -> Result<(), Error> {
+fn project_base_name(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    trimmed.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or("brainproxy.bpdb").to_string()
+}
+
+fn build_origin_open_hint(source_project: &str, history_id: Option<u64>) -> String {
+    let escaped = source_project.replace('"', "\\\"");
+    if let Some(id) = history_id {
+        format!("brainproxy --format json --project \"{escaped}\" history show {id}")
+    } else {
+        format!("brainproxy mcp serve --project \"{escaped}\"")
+    }
+}
+
+fn matches_source_project(item: &Value, filter: Option<&str>) -> bool {
+    let needle = filter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
+    let Some(needle) = needle else { return true };
+    let src = item
+        .get("source_project")
+        .or_else(|| item.get("sourceProject"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name = item
+        .get("source_project_name")
+        .or_else(|| item.get("sourceProjectName"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    src.contains(&needle) || name.contains(&needle)
+}
+
+pub fn inbox(
+    project: &Path,
+    clear: bool,
+    source_project: Option<&str>,
+    out: &crate::output::Out,
+) -> Result<(), Error> {
     let store = brainproxy_core::store::Store::open(project)?;
     let mut state: Value = store
         .meta_get(INBOX_META_KEY)?
         .and_then(|s| serde_json::from_str(&s).ok())
         .filter(|v: &Value| v.is_object())
         .unwrap_or_else(|| json!({ "items": [], "draft": {}, "batches": [] }));
+    let filter_clean = source_project.map(str::trim).filter(|s| !s.is_empty());
     if clear {
-        let cleared = state.get("items").and_then(Value::as_array).map_or(0, Vec::len);
+        let mut kept = Vec::new();
+        let mut cleared = 0usize;
+        if let Some(arr) = state.get("items").and_then(Value::as_array) {
+            for it in arr {
+                if matches_source_project(it, filter_clean) {
+                    cleared += 1;
+                } else {
+                    kept.push(it.clone());
+                }
+            }
+        }
         if let Some(obj) = state.as_object_mut() {
-            obj.insert("items".into(), json!([]));
+            obj.insert("items".into(), Value::Array(kept));
         }
         let encoded = serde_json::to_string(&state).map_err(|e| Error::InvalidInput(format!("mcp inbox: {e}")))?;
         store.meta_set(INBOX_META_KEY, Some(&encoded))?;
-        out.ok(json!({ "cleared": cleared }), || format!("cleared {cleared} MCP Inbox item(s)"));
+        out.ok(json!({ "cleared": cleared, "source_project": filter_clean }), || {
+            format!("cleared {cleared} MCP Inbox item(s)")
+        });
         return Ok(());
     }
     let draft = state.get("draft").cloned().unwrap_or_else(|| json!({}));
     let redact = draft.get("redactSecrets").and_then(Value::as_bool).unwrap_or(true);
     let raw_items = state.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-    let items: Vec<Value> = raw_items.iter().map(|it| normalize_inbox_item(it, redact)).collect();
+    let items: Vec<Value> = raw_items
+        .iter()
+        .filter(|it| matches_source_project(it, filter_clean))
+        .map(|it| normalize_inbox_item(it, redact))
+        .collect();
+    let inbox_mode =
+        if items.iter().any(|it| it["inbox_target_mode"] == "shared") { "shared" } else { "project" };
     let count = items.len();
     let project_path = project.canonicalize().unwrap_or_else(|_| project.to_path_buf()).display().to_string();
     out.ok(
         json!({
+            "inbox_mode": inbox_mode,
             "project": project_path,
             "project_path": project_path,
+            "source_project_filter": filter_clean,
             "count": count,
             "redacted": redact,
             "draft": draft,
@@ -2149,5 +2249,20 @@ mod tests {
 
         let unredacted = normalize_inbox_item(&raw_item, false);
         assert!(unredacted["request"]["raw"].as_str().unwrap().contains("secret123456"));
+
+        let shared_item = json!({
+            "id": "shared-1",
+            "method": "GET",
+            "url": "https://example.test/api/me",
+            "source_project": r"D:\target\BrainProxy\lovable-bbp.bpdb",
+            "historyId": 42,
+            "inbox_target_mode": "shared",
+        });
+        let norm = normalize_inbox_item(&shared_item, true);
+        assert_eq!(norm["source_project_name"], "lovable-bbp.bpdb");
+        assert!(norm["open_hint"].as_str().unwrap().contains("history show 42"));
+        assert_eq!(norm["inbox_target_mode"], "shared");
+        assert!(matches_source_project(&norm, Some("lovable")));
+        assert!(!matches_source_project(&norm, Some("other")));
     }
 }

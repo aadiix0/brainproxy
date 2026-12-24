@@ -2042,12 +2042,17 @@ fn mcp_inbox_list_and_resource_return_normalized_items_without_clearing() {
                 "url": "https://example.test/api/profile",
                 "rawRequest": "GET /api/profile HTTP/1.1\r\nHost: example.test\r\nAuthorization: Bearer topsecret999\r\n\r\n",
                 "rawResponse": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"user\":\"alice\"}",
+                "source_project": r"D:\targets\alpha.bpdb",
+                "source_project_name": "alpha.bpdb",
+                "inbox_target_mode": "shared",
             },
             {
                 "method": "POST",
                 "url": "https://example.test/api/transfer",
                 "rawRequest": "POST /api/transfer HTTP/1.1\r\nHost: example.test\r\n\r\n{\"amount\":10}",
                 "rawResponse": "HTTP/1.1 403 Forbidden\r\n\r\ndenied",
+                "source_project": r"D:\targets\beta.bpdb",
+                "inbox_target_mode": "shared",
             }
         ],
         "draft": {
@@ -2081,20 +2086,34 @@ fn mcp_inbox_list_and_resource_return_normalized_items_without_clearing() {
     let (err1, first) = m.call("mcp_inbox_list", json!({}));
     let (err2, second) = m.call("mcp_inbox_list", json!({}));
     assert!(!err1 && !err2, "{first} {second}");
+    assert_eq!(first["data"]["inbox_mode"], "shared");
     assert_eq!(first["data"]["count"], 2);
     assert_eq!(second["data"]["count"], 2);
     assert_eq!(first["data"]["items"][0]["id"], "mcp-in-1");
     assert_eq!(first["data"]["items"][0]["created_at"], "2026-12-24T10:00:00Z");
+    assert_eq!(first["data"]["items"][0]["source_project_name"], "alpha.bpdb");
+    assert!(first["data"]["items"][0]["open_hint"].as_str().unwrap().contains("alpha.bpdb"));
     assert!(first["data"]["items"][0]["request"]["raw"].as_str().unwrap().contains("<REDACTED>"));
     assert_eq!(first["data"]["items"][0]["response"]["status"], 200);
     assert_eq!(first["data"]["items"][1]["id"], second["data"]["items"][1]["id"]);
     assert!(first["data"]["items"][1]["id"].as_str().unwrap().starts_with("fp-"));
     assert_eq!(first["data"]["items"][1]["fingerprint"], second["data"]["items"][1]["fingerprint"]);
+    assert_eq!(first["data"]["items"][1]["source_project_name"], "beta.bpdb");
     assert_eq!(first["data"]["prompt_draft"]["text"], "Check IDOR on these requests.");
     assert!(first["data"]["project_path"].as_str().unwrap().ends_with(".bpdb"));
+
+    let (err_f, filtered) = m.call("mcp_inbox_list", json!({"source_project": "beta"}));
+    assert!(!err_f && filtered["data"]["count"] == 1, "{filtered}");
+    assert_eq!(filtered["data"]["items"][0]["source_project_name"], "beta.bpdb");
 
     let res = m.request("resources/read", json!({"uri": "brainproxy://inbox"}));
     let env: Value = serde_json::from_str(res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(env["data"]["count"], 2);
     assert_eq!(env["data"]["items"][0]["id"], "mcp-in-1");
+
+    let (err_c, cleared) = m.call("mcp_inbox_clear", json!({"source_project": "alpha"}));
+    assert!(!err_c && cleared["data"]["cleared"] == 1, "{cleared}");
+    let (err_r, rem) = m.call("mcp_inbox_list", json!({}));
+    assert!(!err_r && rem["data"]["count"] == 1, "{rem}");
+    assert_eq!(rem["data"]["items"][0]["source_project_name"], "beta.bpdb");
 }

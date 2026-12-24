@@ -798,8 +798,8 @@ fn command_name(cmd: &Cmd) -> String {
         Cmd::Hash(_) => "hash",
         Cmd::Mcp(c) => match c {
             mcp::McpCmd::Serve(_) => "mcp serve",
-            mcp::McpCmd::InboxList => "mcp inbox-list",
-            mcp::McpCmd::InboxClear => "mcp inbox-clear",
+            mcp::McpCmd::InboxList { .. } => "mcp inbox-list",
+            mcp::McpCmd::InboxClear { .. } => "mcp inbox-clear",
         },
         Cmd::Engage => "engage",
     }
@@ -880,8 +880,12 @@ fn run(cli: Cli, out: &Out) -> Result<(), Error> {
         Cmd::Decode(a) => decode_cmd(a, out)?,
         Cmd::Hash(a) => codec_cmd(a, out, |k, b| codec::hash(k, b).map(String::into_bytes))?,
         Cmd::Mcp(mcp::McpCmd::Serve(args)) => mcp::serve(Cli::command(), &cli.project, cli.home.as_deref(), args)?,
-        Cmd::Mcp(mcp::McpCmd::InboxList) => mcp::inbox(&cli.project, false, out)?,
-        Cmd::Mcp(mcp::McpCmd::InboxClear) => mcp::inbox(&cli.project, true, out)?,
+        Cmd::Mcp(mcp::McpCmd::InboxList { source_project }) => {
+            mcp::inbox(&cli.project, false, source_project.as_deref(), out)?
+        }
+        Cmd::Mcp(mcp::McpCmd::InboxClear { source_project }) => {
+            mcp::inbox(&cli.project, true, source_project.as_deref(), out)?
+        }
         // For Jean-Luc Picard.
         Cmd::Engage => out.ok(json!({"order": "Make it so."}), || "Make it so.".into()),
     }

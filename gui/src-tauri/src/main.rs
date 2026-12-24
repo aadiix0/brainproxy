@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod delete;
+mod mcp_http;
 mod race_files;
 mod temp;
 
@@ -352,6 +353,40 @@ async fn project_delete(project: String, force: Option<bool>) -> Result<Value, S
     Ok(json!({"state": "deleted", "removed": done.removed, "left": left}))
 }
 
+#[tauri::command]
+fn mcp_http_start(
+    port: Option<u16>,
+    active_project: Option<String>,
+    state: tauri::State<'_, mcp_http::McpHttpState>,
+) -> Result<Value, String> {
+    state.start(port, active_project)
+}
+
+#[tauri::command]
+fn mcp_http_stop(state: tauri::State<'_, mcp_http::McpHttpState>) -> Value {
+    state.stop()
+}
+
+#[tauri::command]
+fn mcp_http_status(state: tauri::State<'_, mcp_http::McpHttpState>) -> Value {
+    state.status()
+}
+
+#[tauri::command]
+fn mcp_http_set_project(project: String, state: tauri::State<'_, mcp_http::McpHttpState>) -> Value {
+    state.set_project(project)
+}
+
+#[tauri::command]
+fn mcp_http_rotate_token(state: tauri::State<'_, mcp_http::McpHttpState>) -> Value {
+    state.rotate_token()
+}
+
+#[tauri::command]
+fn mcp_http_calls(since_seq: Option<u64>, state: tauri::State<'_, mcp_http::McpHttpState>) -> Value {
+    state.calls_since(since_seq.unwrap_or(0))
+}
+
 fn main() {
     // Clear any race-request staging directory a previous hard exit left behind.
     race_files::sweep_orphans();
@@ -365,6 +400,7 @@ fn main() {
         .manage(TempLocks::default())
         .manage(Cancellable::default())
         .manage(CliLimiter::default())
+        .manage(mcp_http::McpHttpState::default())
         .invoke_handler(tauri::generate_handler![
             cli,
             cli_cancel,
@@ -373,7 +409,13 @@ fn main() {
             temp_leftovers,
             temp_is_inside,
             temp_discard,
-            project_delete
+            project_delete,
+            mcp_http_start,
+            mcp_http_stop,
+            mcp_http_status,
+            mcp_http_set_project,
+            mcp_http_rotate_token,
+            mcp_http_calls
         ])
         .run(context)
         .expect("error while running brainproxy");

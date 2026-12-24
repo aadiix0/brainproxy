@@ -77,6 +77,68 @@ test("buildClientConfig generates schema-accurate snippets for OpenCode, VS Code
   assert.ok(parsedOrch.agents.includes("hackbot"));
   assert.ok(parsedOrch.agents.includes("huntbot"));
   assert.ok(parsedOrch.disabledTools.includes("race_run"));
+
+  const liveUrl = "http://127.0.0.1:9876/mcp";
+  const liveToken = "tok_test_bearer_123";
+  const expectedAuth = `Bearer ${liveToken}`;
+
+  const orchLive = JSON.parse(
+    buildClientConfig({
+      client: "orchestrator",
+      mode: "remote",
+      config: DEFAULT_MCP_CONFIG,
+      projectPath: "/tmp/demo.bpdb",
+      disabledTools: [],
+      httpUrl: liveUrl,
+      httpAuthToken: liveToken,
+    }).content,
+  );
+  assert.equal(orchLive.mcp.transport, "http");
+  assert.equal(orchLive.mcp.url, liveUrl);
+  assert.equal(orchLive.mcp.headers.Authorization, expectedAuth);
+  assert.equal(orchLive.mcp.routing, "active_open_project");
+
+  const opencodeLive = JSON.parse(
+    buildClientConfig({
+      client: "opencode",
+      mode: "remote",
+      config: DEFAULT_MCP_CONFIG,
+      projectPath: "/tmp/demo.bpdb",
+      disabledTools: [],
+      httpUrl: liveUrl,
+      httpAuthToken: liveToken,
+    }).content,
+  );
+  assert.equal(opencodeLive.mcp.servers.brainproxy.url, liveUrl);
+  assert.equal(opencodeLive.mcp.servers.brainproxy.headers.Authorization, expectedAuth);
+
+  const vscodeLive = JSON.parse(
+    buildClientConfig({
+      client: "vscode",
+      mode: "remote",
+      config: DEFAULT_MCP_CONFIG,
+      projectPath: "/tmp/demo.bpdb",
+      disabledTools: [],
+      httpUrl: liveUrl,
+      httpAuthToken: liveToken,
+    }).content,
+  );
+  assert.equal(vscodeLive.servers.brainproxy.type, "http");
+  assert.equal(vscodeLive.servers.brainproxy.url, liveUrl);
+  assert.equal(vscodeLive.servers.brainproxy.headers.Authorization, expectedAuth);
+
+  const codexLive = buildClientConfig({
+    client: "codex",
+    mode: "remote",
+    config: DEFAULT_MCP_CONFIG,
+    projectPath: "/tmp/demo.bpdb",
+    disabledTools: [],
+    httpUrl: liveUrl,
+    httpAuthToken: liveToken,
+  });
+  assert.equal(codexLive.language, "toml");
+  assert.match(codexLive.content, /url = "http:\/\/127\.0\.0\.1:9876\/mcp"/);
+  assert.match(codexLive.content, /Authorization = "Bearer tok_test_bearer_123"/);
 });
 
 test("evaluateApproval enforces exclusions, scope, read-only, overrides, and auto-approve toggle", () => {

@@ -114,6 +114,62 @@ async function shell<T>(command: string, args?: Record<string, unknown>): Promis
   return invoke<T>(command, args);
 }
 
+export interface McpHttpStatus {
+  running: boolean;
+  port: number;
+  url: string;
+  token: string;
+  active_project: string;
+  call_count?: number;
+}
+
+export interface McpHttpCallEntry {
+  seq: number;
+  time_ms: number;
+  client: string;
+  method: string;
+  tool_or_uri: string;
+  project: string;
+  status: "ok" | "error";
+  duration_ms: number;
+}
+
+async function bridgeMcpHttp<T>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+  const res = await fetch(`/api/mcp-http/${action}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-brainproxy": bridgeToken },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error || `HTTP MCP error (${res.status})`);
+  return data as T;
+}
+
+export const mcpHttp = {
+  status: (): Promise<McpHttpStatus> =>
+    inTauri ? shell<McpHttpStatus>("mcp_http_status") : bridgeMcpHttp<McpHttpStatus>("status"),
+  start: (port?: number, activeProject?: string): Promise<McpHttpStatus> =>
+    inTauri
+      ? shell<McpHttpStatus>("mcp_http_start", { port: port ?? null, activeProject: activeProject ?? project })
+      : bridgeMcpHttp<McpHttpStatus>("start", { port, active_project: activeProject ?? project }),
+  stop: (): Promise<{ running: boolean; port: number; url: string }> =>
+    inTauri
+      ? shell("mcp_http_stop")
+      : bridgeMcpHttp("stop"),
+  setProject: (proj: string): Promise<{ active_project: string }> =>
+    inTauri
+      ? shell("mcp_http_set_project", { project: proj })
+      : bridgeMcpHttp("set-project", { project: proj }),
+  rotateToken: (): Promise<{ token: string }> =>
+    inTauri
+      ? shell("mcp_http_rotate_token")
+      : bridgeMcpHttp("rotate-token"),
+  calls: (sinceSeq = 0): Promise<{ seq: number; calls: McpHttpCallEntry[] }> =>
+    inTauri
+      ? shell("mcp_http_calls", { sinceSeq })
+      : bridgeMcpHttp("calls", { since_seq: sinceSeq }),
+};
+
 /**
  * Temporary engagements (desktop app only). The shell creates and deletes their folders: no CLI
  * command can, so a project an agent or script starts always stays until a person removes it.

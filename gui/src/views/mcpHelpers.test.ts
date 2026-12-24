@@ -310,3 +310,90 @@ test("buildInboxListPayload returns stable ids, fingerprints, masked request/res
   );
   assert.equal(items.length, 2);
 });
+
+import {
+  buildEngagementStartCommand,
+  buildOriginOpenHint,
+  buildSharedServeCommand,
+  matchesInboxSourceProject,
+  projectBaseName,
+  resolveEffectiveMcpProject,
+  validateSharedDbPath,
+} from "./mcpHelpers.ts";
+
+test("shared MCP DB helpers resolve target paths, origin hints, commands, and program filters", () => {
+  assert.equal(projectBaseName("D:\\target\\BrainProxy\\lovable-bbp.bpdb"), "lovable-bbp.bpdb");
+  assert.equal(projectBaseName("/home/user/targets/acme.bpdb"), "acme.bpdb");
+  assert.equal(validateSharedDbPath("   "), validateSharedDbPath(""));
+  assert.equal(validateSharedDbPath("C:\\Users\\AADII\\bb-huntbot\\shared.bpdb"), null);
+
+  assert.equal(
+    resolveEffectiveMcpProject("D:\\active.bpdb", { mode: "project", sharedProjectPath: "C:\\shared.bpdb" }),
+    "D:\\active.bpdb",
+  );
+  assert.equal(
+    resolveEffectiveMcpProject("D:\\active.bpdb", { mode: "shared", sharedProjectPath: "C:\\shared.bpdb" }),
+    "C:\\shared.bpdb",
+  );
+  assert.equal(
+    resolveEffectiveMcpProject("D:\\active.bpdb", { mode: "shared", sharedProjectPath: "   " }),
+    "D:\\active.bpdb",
+  );
+
+  assert.ok(buildOriginOpenHint("D:\\lovable.bpdb", 42).includes("history show 42"));
+  assert.ok(buildOriginOpenHint("D:\\lovable.bpdb", null).includes("mcp serve --project"));
+  assert.equal(
+    buildSharedServeCommand("C:\\shared.bpdb"),
+    'brainproxy mcp serve --project "C:\\shared.bpdb"',
+  );
+  assert.equal(
+    buildEngagementStartCommand("C:\\shared.bpdb", ["api.example.com", "*.example.com"], "acme"),
+    'brainproxy --project "C:\\shared.bpdb" engagement start --target api.example.com --target *.example.com --name "acme"',
+  );
+
+  const items: McpInboxItem[] = [
+    {
+      id: "a1",
+      time: "2026-12-24T10:00:00.000Z",
+      sourceView: "Proxy",
+      payloadMode: "request",
+      method: "GET",
+      url: "https://a.test/",
+      selected: true,
+      trimBody: false,
+      publishedToAgent: true,
+      source_project: "D:\\targets\\alpha.bpdb",
+      source_project_name: "alpha.bpdb",
+      inbox_target_mode: "shared",
+    },
+    {
+      id: "b1",
+      time: "2026-12-24T10:01:00.000Z",
+      sourceView: "Proxy",
+      payloadMode: "request",
+      method: "GET",
+      url: "https://b.test/",
+      selected: true,
+      trimBody: false,
+      publishedToAgent: true,
+      source_project: "D:\\targets\\beta.bpdb",
+      source_project_name: "beta.bpdb",
+      inbox_target_mode: "shared",
+    },
+  ];
+  assert.equal(matchesInboxSourceProject(items[0], "alpha"), true);
+  assert.equal(matchesInboxSourceProject(items[1], "alpha"), false);
+
+  const filtered = buildInboxListPayload({
+    items,
+    draft: DEFAULT_MCP_PROMPT_DRAFT,
+    project: "C:\\shared.bpdb",
+    inboxMode: "shared",
+    sourceProjectFilter: "beta",
+  });
+  assert.equal(filtered.inbox_mode, "shared");
+  assert.equal(filtered.count, 1);
+  assert.equal(filtered.items[0].id, "b1");
+  assert.equal(filtered.items[0].source_project_name, "beta.bpdb");
+  assert.ok((filtered.items[0].open_hint ?? "").includes("beta.bpdb"));
+});

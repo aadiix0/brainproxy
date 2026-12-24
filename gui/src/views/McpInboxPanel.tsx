@@ -10,6 +10,8 @@ import {
   DEFAULT_MCP_TEMPLATES,
   buildPromptBundle,
   formatInboxItemPayload,
+  matchesInboxSourceProject,
+  projectBaseName,
   type McpPromptTemplate,
 } from "./mcpHelpers";
 
@@ -33,6 +35,16 @@ export function McpInboxPanel(props: {
   const [copied, setCopied] = useState(false);
   const [newTplLabel, setNewTplLabel] = useState("");
   const [showSaveTpl, setShowSaveTpl] = useState(false);
+  const [programFilter, setProgramFilter] = useState<"all" | "current">("all");
+
+  const isSharedMode = app.mcpTargetSettings.mode === "shared";
+  const targetDbName = projectBaseName(app.effectiveMcpProject);
+  const currentProjectName = projectBaseName(app.project);
+
+  const visibleItems = useMemo(() => {
+    if (!isSharedMode || programFilter === "all") return app.mcpInbox;
+    return app.mcpInbox.filter((it) => matchesInboxSourceProject(it, app.project));
+  }, [app.mcpInbox, app.project, isSharedMode, programFilter]);
 
   const allTemplates = useMemo<McpPromptTemplate[]>(
     () => [...DEFAULT_MCP_TEMPLATES, ...(app.mcpPromptDraft.customTemplates ?? [])],
@@ -43,19 +55,25 @@ export function McpInboxPanel(props: {
     () =>
       buildPromptBundle({
         prompt: app.mcpPromptDraft.text,
-        items: app.mcpInbox,
+        items: visibleItems,
         redactSecrets: app.mcpPromptDraft.redactSecrets,
-        projectName: app.project,
+        projectName: app.effectiveMcpProject,
       }),
-    [app.mcpInbox, app.mcpPromptDraft.redactSecrets, app.mcpPromptDraft.text, app.project],
+    [app.effectiveMcpProject, app.mcpPromptDraft.redactSecrets, app.mcpPromptDraft.text, visibleItems],
   );
 
   const previewItem = app.mcpInbox.find((i) => i.id === previewId) ?? null;
-  const selectedCount = app.mcpInbox.filter((i) => i.selected).length;
+  const selectedCount = visibleItems.filter((i) => i.selected).length;
+  const currentProjectItemCount = useMemo(
+    () => app.mcpInbox.filter((it) => matchesInboxSourceProject(it, app.project)).length,
+    [app.mcpInbox, app.project],
+  );
   const tokenWarn = bundle.tokens > 24_000;
 
-  const toggleAll = (selected: boolean) =>
-    app.setMcpInbox((cur) => cur.map((item) => ({ ...item, selected })));
+  const toggleAll = (selected: boolean) => {
+    const visibleIds = new Set(visibleItems.map((i) => i.id));
+    app.setMcpInbox((cur) => cur.map((item) => (visibleIds.has(item.id) ? { ...item, selected } : item)));
+  };
 
   const handleSaveTemplate = () => {
     const label = newTplLabel.trim();
@@ -110,6 +128,12 @@ export function McpInboxPanel(props: {
               ? "Send to MCP / AI is active across right-click menus"
               : "MCP is stopped — Send to MCP / AI is disabled"}
           </strong>
+          <span
+            className={`mcp-tag ${isSharedMode ? "net" : "ro"}`}
+            title={`Active MCP Inbox destination: ${app.effectiveMcpProject}`}
+          >
+            {isSharedMode ? `Shared: ${targetDbName}` : `Project: ${targetDbName}`}
+          </span>
         </div>
         <span className="grow" />
         <button
@@ -120,16 +144,30 @@ export function McpInboxPanel(props: {
         >
           {props.demoRunning ? "Running Demo…" : "Run AI Folder + Send Demo"}
         </button>
+        {isSharedMode && (
+          <button
+            className="btn small"
+            disabled={currentProjectItemCount === 0}
+            onClick={() => {
+              app.setMcpInbox((cur) => cur.filter((it) => !matchesInboxSourceProject(it, app.project)));
+              setPreviewId(null);
+              app.toast(`Cleared ${currentProjectItemCount} item(s) from ${currentProjectName}`);
+            }}
+            title={`Remove only items tagged with ${currentProjectName} from ${targetDbName}`}
+          >
+            Clear {currentProjectName} ({currentProjectItemCount})
+          </button>
+        )}
         <button
           className="btn small"
           disabled={app.mcpInbox.length === 0}
           onClick={() => {
             app.setMcpInbox(() => []);
             setPreviewId(null);
-            app.toast("Cleared MCP Inbox");
+            app.toast(`Cleared MCP Inbox (${targetDbName})`);
           }}
         >
-          Clear Inbox
+          {isSharedMode ? "Clear All" : "Clear Inbox"}
         </button>
       </div>
 
@@ -139,31 +177,57 @@ export function McpInboxPanel(props: {
           <div className="mcp-card mcp-card-fill">
             <div className="mcp-card-head">
               <div>
-                <strong>Inbox Queue ({app.mcpInbox.length})</strong>
+                <strong>Inbox Queue ({visibleItems.length}{isSharedMode && programFilter === "current" ? ` / ${app.mcpInbox.length}` : ""})</strong>
                 <div className="muted small">
                   Right-click traffic in Proxy, Logger, Replay, Organiser, Site Map, Findings, or Auth Analyzer
                 </div>
               </div>
-              {app.mcpInbox.length > 0 && (
-                <div className="row gap">
-                  <button className="btn small" onClick={() => toggleAll(true)}>All</button>
-                  <button className="btn small" onClick={() => toggleAll(false)}>None</button>
-                </div>
-              )}
+              <div className="row gap">
+                {isSharedMode && (
+                  <>
+                    <button
+                      type="button"
+                      className={`mcp-pill-btn${programFilter === "all" ? " active" : ""}`}
+                      onClick={() => setProgramFilter("all")}
+                    >
+                      All Programs
+                    </button>
+                    <button
+                      type="button"
+                      className={`mcp-pill-btn${programFilter === "current" ? " active" : ""}`}
+                      onClick={() => setProgramFilter("current")}
+                    >
+                      This Project
+                    </button>
+                  </>
+                )}
+                {visibleItems.length > 0 && (
+                  <>
+                    <button className="btn small" onClick={() => toggleAll(true)}>All</button>
+                    <button className="btn small" onClick={() => toggleAll(false)}>None</button>
+                  </>
+                )}
+              </div>
             </div>
 
-            {app.mcpInbox.length === 0 ? (
+            {visibleItems.length === 0 ? (
               <div className="mcp-empty">
                 <Icon name="mcp" size={28} />
-                <strong>MCP Inbox is empty</strong>
+                <strong>{app.mcpInbox.length === 0 ? "MCP Inbox is empty" : "No items for this project"}</strong>
                 <div className="muted small">
-                  Right-click any request (or multi-select rows in Proxy) and pick{" "}
-                  <strong>Send to › Send to MCP / AI</strong> to attach Request, Response, or both.
+                  {app.mcpInbox.length === 0 ? (
+                    <>
+                      Right-click any request (or multi-select rows in Proxy) and pick{" "}
+                      <strong>Send to › Send to MCP / AI</strong> to attach Request, Response, or both.
+                    </>
+                  ) : (
+                    <>Switch back to <strong>All Programs</strong> to see items queued from other projects.</>
+                  )}
                 </div>
               </div>
             ) : (
               <div className="mcp-inbox-list">
-                {app.mcpInbox.map((item) => {
+                {visibleItems.map((item) => {
                   const modeTag =
                     item.payloadMode === "both" ? "REQ+RES" : item.payloadMode === "request" ? "REQ" : "RES";
                   return (
@@ -196,6 +260,21 @@ export function McpInboxPanel(props: {
                           <span>{item.sourceView}</span>
                           <span>·</span>
                           <span>{new Date(item.time).toLocaleTimeString()}</span>
+                          {item.source_project_name && isSharedMode && (
+                            <button
+                              type="button"
+                              className="mcp-chip mono"
+                              title={item.open_hint ? `Click to copy open hint: ${item.open_hint}` : item.source_project ?? item.source_project_name}
+                              onClick={() => {
+                                const text = item.open_hint || item.source_project || item.source_project_name || "";
+                                void copyText(text).then((ok) => {
+                                  if (ok) app.toast(`Copied origin hint for ${item.source_project_name}`);
+                                });
+                              }}
+                            >
+                              {item.source_project_name}
+                            </button>
+                          )}
                           {item.publishedToAgent && <span className="mcp-tag net">published</span>}
                         </div>
                         <div className="row gap">
@@ -367,9 +446,9 @@ export function McpInboxPanel(props: {
                 className="btn primary small"
                 disabled={selectedCount === 0 && !app.mcpPromptDraft.text.trim()}
                 onClick={handlePublish}
-                title="Saves checked items and prompt into project state (workspace.mcp_inbox) so an agent can pull them with mcp inbox-list. Does not push over HTTP."
+                title={`Saves checked items and prompt into ${targetDbName} (workspace.mcp_inbox) so an agent can pull them with mcp inbox-list. Does not push over HTTP.`}
               >
-                Publish to Inbox Queue ({selectedCount})
+                Publish to {isSharedMode ? "Shared DB" : "Inbox Queue"} ({selectedCount})
               </button>
               <button
                 className="btn small"

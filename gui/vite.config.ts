@@ -9,7 +9,7 @@ import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { requestFileArg, withRequestFile } from "./src/requestFiles.ts";
 import { handleBridgeJsCli } from "./src/jsBridgeStore.ts";
-import { DEFAULT_MCP_PROMPT_DRAFT, buildInboxListPayload } from "./src/views/mcpHelpers.ts";
+import { DEFAULT_MCP_PROMPT_DRAFT, buildInboxListPayload, matchesInboxSourceProject } from "./src/views/mcpHelpers.ts";
 
 // Dev-only bridge so the UI also runs in a plain browser (`npm run dev`): POST /api/cli runs
 // the brainproxy CLI the same way the Tauri `cli` command does. It answers only requests
@@ -46,6 +46,69 @@ function cliBridge(): Plugin {
         const local = server.resolvedUrls?.local[0] ?? "http://127.0.0.1:5173/";
         server.config.logger.info(`  brainproxy dev bridge: open ${local}#bridge=${token}`);
       };
+      const mcpHttpState = {
+        running: false,
+        port: 9876,
+        token: randomBytes(32).toString("hex"),
+        active_project: "",
+        nextSeq: 1,
+        calls: [] as Array<Record<string, unknown>>,
+      };
+      server.middlewares.use("/api/mcp-http/", (req, res) => {
+        if (!allowed(req)) {
+          refuse(res);
+          return;
+        }
+        const action = (req.url ?? "").replace(/^\/+/, "").split("?")[0];
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          let payload: Record<string, unknown> = {};
+          try { payload = body ? JSON.parse(body) : {}; } catch {}
+          res.setHeader("content-type", "application/json");
+          const url = `http://127.0.0.1:${mcpHttpState.port}/mcp`;
+          if (action === "status") {
+            res.end(JSON.stringify({ running: mcpHttpState.running, port: mcpHttpState.port, url, token: mcpHttpState.token, active_project: mcpHttpState.active_project, call_count: mcpHttpState.calls.length }));
+            return;
+          }
+          if (action === "start") {
+            const pNum = typeof payload.port === "number" ? payload.port : mcpHttpState.port;
+            if (!Number.isInteger(pNum) || pNum < 1024 || pNum > 65535) {
+              res.statusCode = 400;
+              res.end(JSON.stringify({ error: "port must be between 1024 and 65535" }));
+              return;
+            }
+            mcpHttpState.port = pNum;
+            if (typeof payload.active_project === "string") mcpHttpState.active_project = payload.active_project;
+            mcpHttpState.running = true;
+            res.end(JSON.stringify({ running: true, port: pNum, url: `http://127.0.0.1:${pNum}/mcp`, token: mcpHttpState.token, active_project: mcpHttpState.active_project }));
+            return;
+          }
+          if (action === "stop") {
+            mcpHttpState.running = false;
+            res.end(JSON.stringify({ running: false, port: mcpHttpState.port, url }));
+            return;
+          }
+          if (action === "set-project") {
+            if (typeof payload.project === "string") mcpHttpState.active_project = payload.project;
+            res.end(JSON.stringify({ active_project: mcpHttpState.active_project }));
+            return;
+          }
+          if (action === "rotate-token") {
+            mcpHttpState.token = randomBytes(32).toString("hex");
+            res.end(JSON.stringify({ token: mcpHttpState.token }));
+            return;
+          }
+          if (action === "calls") {
+            const since = typeof payload.since_seq === "number" ? payload.since_seq : 0;
+            const calls = mcpHttpState.calls.filter((e) => Number(e.seq ?? 0) > since);
+            res.end(JSON.stringify({ seq: mcpHttpState.nextSeq - 1, calls }));
+            return;
+          }
+          res.statusCode = 404;
+          res.end(JSON.stringify({ error: "not found" }));
+        });
+      });
       server.middlewares.use("/api/cli-cancel", (req, res) => {
         if (!allowed(req)) {
           refuse(res);
@@ -696,14 +759,18 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
         mockProjectState.set(project, map);
       }
       const cur = (map.get("mcp_inbox") as { items?: any[]; draft?: Record<string, unknown>; batches?: any[] } | undefined) ?? { items: [], draft: {}, batches: [] };
+      const spIdx = args.indexOf("--source-project");
+      const sourceProjectFilter = spIdx >= 0 ? args[spIdx + 1] : undefined;
       if (sub2 === "inbox-clear") {
-        const cleared = Array.isArray(cur.items) ? cur.items.length : 0;
-        map.set("mcp_inbox", { ...cur, items: [] });
-        return { ok: true, command: cmd, data: { cleared } };
+        const allItems = Array.isArray(cur.items) ? cur.items : [];
+        const kept = sourceProjectFilter ? allItems.filter((it: any) => !matchesInboxSourceProject(it, sourceProjectFilter)) : [];
+        const cleared = allItems.length - kept.length;
+        map.set("mcp_inbox", { ...cur, items: kept });
+        return { ok: true, command: cmd, data: { cleared, source_project: sourceProjectFilter ?? null } };
       }
       const items = Array.isArray(cur.items) ? cur.items : [];
       const draft = { ...DEFAULT_MCP_PROMPT_DRAFT, ...(cur.draft ?? {}) };
-      return { ok: true, command: cmd, data: buildInboxListPayload({ items, draft, project }) };
+      return { ok: true, command: cmd, data: buildInboxListPayload({ items, draft, project, sourceProjectFilter }) };
     }
     const running = sub2 !== "stop";
     return {

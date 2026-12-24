@@ -48,12 +48,18 @@ import {
 } from "./views/scopeMatcher";
 import {
   DEFAULT_MCP_PROMPT_DRAFT,
+  DEFAULT_MCP_TARGET_SETTINGS,
+  MCP_TARGET_STORAGE_KEY,
+  buildOriginOpenHint,
   computeInboxItemFingerprint,
+  projectBaseName,
+  resolveEffectiveMcpProject,
   slugFolderId,
   type McpAgentBatch,
   type McpInboxInput,
   type McpInboxItem,
   type McpPromptDraft,
+  type McpTargetSettings,
 } from "./views/mcpHelpers.ts";
 
 export interface BackupConfig {
@@ -293,6 +299,13 @@ interface State {
   /** Name of the most recently active connected AI client, if any. */
   mcpActiveClient: string | null;
   setMcpActiveClient: (name: string | null) => void;
+  /** Global MCP Inbox target DB preference ("project" or "shared") persisted across project switches. */
+  mcpTargetSettings: McpTargetSettings;
+  setMcpTargetSettings: (next: McpTargetSettings) => void;
+  /** The single effective DB path used for MCP Inbox persistence and client config snippets. */
+  effectiveMcpProject: string;
+  /** Reloads workspace.mcp_inbox from the currently selected effectiveMcpProject DB. */
+  reloadMcpInbox: () => Promise<void>;
   /** Shared MCP Inbox queue fed by right-click "Send to MCP / AI" across all views. */
   mcpInbox: McpInboxItem[];
   setMcpInbox: (f: (cur: McpInboxItem[]) => McpInboxItem[]) => void;
@@ -436,7 +449,36 @@ export function AppProvider({
   mcpConnectedRef.current = mcpConnected;
   const [mcpConnectionStatus, setMcpConnectionStatus] = useState<"stopped" | "waiting" | "connected">("waiting");
   const [mcpActiveClient, setMcpActiveClient] = useState<string | null>(null);
-  const mcpInboxStorageKey = `brainproxy.mcp_inbox.v1:${project || "_default"}`;
+  const [mcpTargetSettings, setMcpTargetSettingsState] = useState<McpTargetSettings>(() => {
+    try {
+      const raw = localStorage.getItem(MCP_TARGET_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<McpTargetSettings>;
+        return {
+          mode: parsed.mode === "shared" ? "shared" : "project",
+          sharedProjectPath: typeof parsed.sharedProjectPath === "string" ? parsed.sharedProjectPath : "",
+        };
+      }
+    } catch {}
+    return DEFAULT_MCP_TARGET_SETTINGS;
+  });
+  const mcpTargetSettingsRef = useRef<McpTargetSettings>(mcpTargetSettings);
+  const setMcpTargetSettings = useCallback((next: McpTargetSettings) => {
+    const clean: McpTargetSettings = {
+      mode: next.mode === "shared" && next.sharedProjectPath.trim() ? "shared" : "project",
+      sharedProjectPath: next.sharedProjectPath.trim(),
+    };
+    mcpTargetSettingsRef.current = clean;
+    setMcpTargetSettingsState(clean);
+    try {
+      localStorage.setItem(MCP_TARGET_STORAGE_KEY, JSON.stringify(clean));
+    } catch {}
+  }, []);
+  const effectiveMcpProject = useMemo(
+    () => resolveEffectiveMcpProject(project, mcpTargetSettings),
+    [mcpTargetSettings, project],
+  );
+  const mcpInboxStorageKey = `brainproxy.mcp_inbox.v1:${effectiveMcpProject || "_default"}`;
   const [mcpInbox, setMcpInboxState] = useState<McpInboxItem[]>([]);
   const mcpInboxRef = useRef<McpInboxItem[]>([]);
   const [mcpPromptDraft, setMcpPromptDraftState] = useState<McpPromptDraft>(DEFAULT_MCP_PROMPT_DRAFT);
@@ -1199,56 +1241,105 @@ export function AppProvider({
       try {
         localStorage.setItem(mcpInboxStorageKey, JSON.stringify(payload));
       } catch {}
-      return run(["project", "state", "mcp_inbox", "--set"], { project, stdin: JSON.stringify(payload) }).catch(() => {});
+      return run(["project", "state", "mcp_inbox", "--set"], {
+        project: effectiveMcpProject,
+        stdin: JSON.stringify(payload),
+      }).catch(() => {});
     },
-    [mcpInboxStorageKey, project],
+    [effectiveMcpProject, mcpInboxStorageKey],
   );
+
+  const applyMcpInboxSnapshot = useCallback((data: { items?: unknown; draft?: unknown; batches?: unknown }) => {
+    const nextItems = Array.isArray(data.items) ? (data.items as McpInboxItem[]) : [];
+    mcpInboxRef.current = nextItems;
+    setMcpInboxState(nextItems);
+    const nextDraft =
+      data.draft && typeof data.draft === "object"
+        ? { ...DEFAULT_MCP_PROMPT_DRAFT, ...(data.draft as Partial<McpPromptDraft>) }
+        : DEFAULT_MCP_PROMPT_DRAFT;
+    mcpPromptDraftRef.current = nextDraft;
+    setMcpPromptDraftState(nextDraft);
+    const nextBatches = Array.isArray(data.batches) ? (data.batches as McpAgentBatch[]) : [];
+    mcpBatchesRef.current = nextBatches;
+    setMcpBatchesState(nextBatches);
+  }, []);
+
+  const reloadMcpInbox = useCallback(async () => {
+    mcpInboxLoadedRef.current = false;
+    try {
+      const res = await run<{ present?: boolean; data?: { items?: unknown; draft?: unknown; batches?: unknown } }>(
+        ["project", "state", "mcp_inbox"],
+        { project: effectiveMcpProject },
+      );
+      if (res?.present && res.data) {
+        applyMcpInboxSnapshot(res.data);
+      } else {
+        let loaded = false;
+        try {
+          const raw = localStorage.getItem(mcpInboxStorageKey);
+          if (raw) {
+            applyMcpInboxSnapshot(JSON.parse(raw));
+            loaded = true;
+          }
+        } catch {}
+        if (!loaded) applyMcpInboxSnapshot({ items: [], draft: DEFAULT_MCP_PROMPT_DRAFT, batches: [] });
+      }
+    } catch {
+      let loaded = false;
+      try {
+        const raw = localStorage.getItem(mcpInboxStorageKey);
+        if (raw) {
+          applyMcpInboxSnapshot(JSON.parse(raw));
+          loaded = true;
+        }
+      } catch {}
+      if (!loaded) applyMcpInboxSnapshot({ items: [], draft: DEFAULT_MCP_PROMPT_DRAFT, batches: [] });
+    } finally {
+      mcpInboxLoadedRef.current = true;
+    }
+  }, [applyMcpInboxSnapshot, effectiveMcpProject, mcpInboxStorageKey]);
 
   useEffect(() => {
     let cancelled = false;
     mcpInboxLoadedRef.current = false;
-    const apply = (data: { items?: unknown; draft?: unknown; batches?: unknown }) => {
-      if (Array.isArray(data.items)) {
-        mcpInboxRef.current = data.items as McpInboxItem[];
-        setMcpInboxState(mcpInboxRef.current);
-      }
-      if (data.draft && typeof data.draft === "object") {
-        mcpPromptDraftRef.current = { ...DEFAULT_MCP_PROMPT_DRAFT, ...(data.draft as Partial<McpPromptDraft>) };
-        setMcpPromptDraftState(mcpPromptDraftRef.current);
-      }
-      if (Array.isArray(data.batches)) {
-        mcpBatchesRef.current = data.batches as McpAgentBatch[];
-        setMcpBatchesState(mcpBatchesRef.current);
-      }
-    };
     run<{ present?: boolean; data?: { items?: unknown; draft?: unknown; batches?: unknown } }>(
       ["project", "state", "mcp_inbox"],
-      { project },
+      { project: effectiveMcpProject },
     )
       .then((res) => {
         if (cancelled) return;
         if (res?.present && res.data) {
-          apply(res.data);
+          applyMcpInboxSnapshot(res.data);
         } else {
+          let loaded = false;
           try {
             const raw = localStorage.getItem(mcpInboxStorageKey);
-            if (raw) apply(JSON.parse(raw));
+            if (raw) {
+              applyMcpInboxSnapshot(JSON.parse(raw));
+              loaded = true;
+            }
           } catch {}
+          if (!loaded) applyMcpInboxSnapshot({ items: [], draft: DEFAULT_MCP_PROMPT_DRAFT, batches: [] });
         }
         mcpInboxLoadedRef.current = true;
       })
       .catch(() => {
         if (cancelled) return;
+        let loaded = false;
         try {
           const raw = localStorage.getItem(mcpInboxStorageKey);
-          if (raw) apply(JSON.parse(raw));
+          if (raw) {
+            applyMcpInboxSnapshot(JSON.parse(raw));
+            loaded = true;
+          }
         } catch {}
+        if (!loaded) applyMcpInboxSnapshot({ items: [], draft: DEFAULT_MCP_PROMPT_DRAFT, batches: [] });
         mcpInboxLoadedRef.current = true;
       });
     return () => {
       cancelled = true;
     };
-  }, [mcpInboxStorageKey, project]);
+  }, [applyMcpInboxSnapshot, effectiveMcpProject, mcpInboxStorageKey]);
 
   const setMcpInbox = useCallback(
     (f: (cur: McpInboxItem[]) => McpInboxItem[]) => {
@@ -1294,8 +1385,13 @@ export function AppProvider({
       const list = Array.isArray(input) ? input : [input];
       if (list.length === 0) return;
       const now = new Date().toISOString();
+      const targetSettings = mcpTargetSettingsRef.current;
+      const isShared = targetSettings.mode === "shared" && targetSettings.sharedProjectPath.trim().length > 0;
       const created: McpInboxItem[] = list.map((item) => {
         const method = item.method || (item.rawRequest?.split(/\s+/)[0]?.toUpperCase() || "GET");
+        const srcProject = item.source_project ?? project;
+        const srcName = item.source_project_name ?? projectBaseName(srcProject);
+        const openHint = item.open_hint ?? buildOriginOpenHint(srcProject, item.historyId ?? null);
         return {
           id: `mcp-in-${Date.now()}-${newKey()}`,
           fingerprint: computeInboxItemFingerprint({
@@ -1320,6 +1416,10 @@ export function AppProvider({
           trimBody: false,
           note: item.note,
           publishedToAgent: false,
+          source_project: srcProject,
+          source_project_name: srcName,
+          open_hint: openHint,
+          inbox_target_mode: isShared ? "shared" : "project",
         };
       });
       setMcpInbox((cur) => [...created, ...cur]);
@@ -1656,6 +1756,10 @@ export function AppProvider({
       setMcpConnectionStatus,
       mcpActiveClient,
       setMcpActiveClient,
+      mcpTargetSettings,
+      setMcpTargetSettings,
+      effectiveMcpProject,
+      reloadMcpInbox,
       mcpInbox,
       setMcpInbox,
       sendToMcp,
@@ -1672,7 +1776,7 @@ export function AppProvider({
     }),
     [project, temp, saveAsWithTabs, flushReplayTabs, flushAllProjectData, cleanupBackupOnQuit, tab, setTab, glowingTabs, pulseTab, dashboardSub,
        repeater, setRepeater, replayFolders, setReplayFolders, replayActiveFolder, setReplayActiveFolder, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, setComparer, decoderInput, sendToDecoder, authAnalyzerInput, sendToAuthAnalyzer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, focusFinding, openFinding, feedOpen, feedTab, openFeed, feedEvents, recordFeedEvent, clearFeedEvents, backupConfig, backupPath, backupExists, backupRunning, backupProgressVisible, updateBackupConfig, runBackupNow, proxy, uiPrefs, uiPrefsLoaded, getTablePref, setTablePref, resetTablePref, getViewPref, setViewPref, targetScope, hasScopeRules, refreshTargetScope, isUrlInScope,
-       paramMinerModal, openParamMinerModal, closeParamMinerModal, paramMinerShowDialog, setParamMinerShowDialog, sendToParamMiner, paramMinerLaunchTrigger, triggerParamMinerLaunch, mcpPendingCount, mcpConnected, mcpConnectionStatus, mcpActiveClient, mcpInbox, setMcpInbox, sendToMcp, mcpPromptDraft, setMcpPromptDraft, mcpFocusInboxKey, openMcpInbox, mcpBatches, recordMcpBatch, undoMcpBatch, addReplayTabsInFolder, replayTabResponses, recordReplayTabResponse],
+       paramMinerModal, openParamMinerModal, closeParamMinerModal, paramMinerShowDialog, setParamMinerShowDialog, sendToParamMiner, paramMinerLaunchTrigger, triggerParamMinerLaunch, mcpPendingCount, mcpConnected, mcpConnectionStatus, mcpActiveClient, mcpTargetSettings, setMcpTargetSettings, effectiveMcpProject, reloadMcpInbox, mcpInbox, setMcpInbox, sendToMcp, mcpPromptDraft, setMcpPromptDraft, mcpFocusInboxKey, openMcpInbox, mcpBatches, recordMcpBatch, undoMcpBatch, addReplayTabsInFolder, replayTabResponses, recordReplayTabResponse],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

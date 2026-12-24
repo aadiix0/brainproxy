@@ -582,18 +582,32 @@ export const MCP_TOOLS: readonly McpToolDef[] = [
     annotations: RO_UNTRUSTED,
     riskLevel: "low",
     untrustedContent: true,
-    params: [],
+    params: [
+      {
+        name: "source_project",
+        type: "string",
+        flag: "--source-project",
+        description: "Optional project path or filename substring to filter shared inbox items.",
+      },
+    ],
     exampleArgs: {},
   },
   {
     name: "mcp_inbox_clear",
     group: "proxy_replay",
     cliPath: ["mcp", "inbox-clear"],
-    summary: "Clear items currently queued in the MCP Inbox.",
+    summary: "Clear items currently queued in the MCP Inbox (or only one source project when filtered).",
     annotations: DESTRUCT,
     riskLevel: "low",
     untrustedContent: false,
-    params: [],
+    params: [
+      {
+        name: "source_project",
+        type: "string",
+        flag: "--source-project",
+        description: "Optional project path or filename substring; clears only matching items.",
+      },
+    ],
     exampleArgs: {},
   },
   {
@@ -1569,10 +1583,14 @@ export function buildClientConfig(params: {
   config: McpServerConfig;
   projectPath: string;
   disabledTools: readonly string[];
+  httpUrl?: string;
+  httpAuthToken?: string;
 }): { content: string; language: "json" | "toml"; fileName: string; cliCommand: string } {
-  const { client, mode, config, projectPath, disabledTools } = params;
+  const { client, mode, config, projectPath, disabledTools, httpUrl: overrideUrl, httpAuthToken } = params;
   const proj = projectPath || "engagement.bpdb";
   const endpoints = buildMcpEndpoints(config);
+  const effectiveHttpUrl = overrideUrl || endpoints.httpUrl;
+  const authHeaderValue = httpAuthToken ? `Bearer ${httpAuthToken}` : "Bearer <BRAINPROXY_MCP_TOKEN>";
   const stdioArgs = [
     "--project",
     proj,
@@ -1599,9 +1617,12 @@ export function buildClientConfig(params: {
       mode === "remote"
         ? [
             "[mcp_servers.brainproxy]",
-            `url = "${endpoints.httpUrl}"`,
+            `url = "${effectiveHttpUrl}"`,
             `startup_timeout_sec = 20`,
             `tool_timeout_sec = ${config.timeoutSecs}`,
+            "",
+            "[mcp_servers.brainproxy.http_headers]",
+            `Authorization = "${authHeaderValue}"`,
             "",
             "[mcp_servers.brainproxy.env]",
             ...Object.keys(envMap).map((k) => `${k} = "$${k}"`),
@@ -1624,7 +1645,10 @@ export function buildClientConfig(params: {
       mode === "remote"
         ? {
             type: "remote",
-            url: endpoints.httpUrl,
+            url: effectiveHttpUrl,
+            headers: {
+              Authorization: authHeaderValue,
+            },
             disabled: !config.running,
           }
         : {
@@ -1654,7 +1678,10 @@ export function buildClientConfig(params: {
       mode === "remote"
         ? {
             type: "http",
-            url: endpoints.httpUrl,
+            url: effectiveHttpUrl,
+            headers: {
+              Authorization: authHeaderValue,
+            },
           }
         : {
             type: "stdio",
@@ -1676,12 +1703,18 @@ export function buildClientConfig(params: {
       protocolVersion: config.protocolVersion,
       agents: ["huntbot", "hackbot", "opencode"],
       mcp: {
-        transport: mode === "remote" ? "http-sse" : "stdio",
+        transport: mode === "remote" ? "http" : "stdio",
         ...(mode === "remote"
-          ? { url: endpoints.httpUrl, sseUrl: endpoints.sseUrl }
+          ? {
+              url: effectiveHttpUrl,
+              headers: {
+                Authorization: authHeaderValue,
+              },
+              routing: "active_open_project",
+            }
           : { command: "brainproxy", args: stdioArgs }),
       },
-      project: proj,
+      ...(mode === "remote" ? { activeProjectHint: proj } : { project: proj }),
       safety: {
         requireScope: config.requireScope,
         readOnlyMode: config.readOnlyMode,

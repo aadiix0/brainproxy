@@ -4,7 +4,7 @@
 // live JSON-RPC call log inspector, and an interactive tool/resource tester.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { cli } from "../api";
+import { cli, mcpHttp, type McpHttpStatus } from "../api";
 import { subTabActions } from "../nav";
 import { useApp } from "../store";
 import { Icon } from "../ui/Icons";
@@ -13,14 +13,19 @@ import { useActions } from "../ui/useActions";
 import { McpInboxPanel } from "./McpInboxPanel";
 import {
   applyReplayEdit,
+  buildEngagementStartCommand,
   buildInboxListPayload,
+  buildSharedServeCommand,
   deriveMcpConnectionState,
   formatRelativeAge,
   matchesHistoryFilter,
+  matchesInboxSourceProject,
   parseRawRequestMeta,
   parseSendResponseData,
+  projectBaseName,
   slugFolderId,
   summarizeResponseDiff,
+  validateSharedDbPath,
 } from "./mcpHelpers";
 import {
   INBOX_COLLECTION_ID,
@@ -128,11 +133,37 @@ export function McpView({ active: _active }: { active: boolean }) {
   const [draftConfig, setDraftConfig] = useState<McpServerConfig>(DEFAULT_MCP_CONFIG);
   const [boundsError, setBoundsError] = useState<string | null>(null);
   const [serverBusy, setServerBusy] = useState(false);
-  const [clientId, setClientId] = useState<McpClientId>("opencode");
-  const [snippetMode, setSnippetMode] = useState<"local" | "remote">("local");
+  const [clientId, setClientId] = useState<McpClientId>("orchestrator");
+  const [snippetMode, setSnippetMode] = useState<"local" | "remote">("remote");
   const [copiedTag, setCopiedTag] = useState<string | null>(null);
+  const [httpStatus, setHttpStatus] = useState<McpHttpStatus>({
+    running: false,
+    port: 9876,
+    url: "http://127.0.0.1:9876/mcp",
+    token: "",
+    active_project: "",
+  });
+  const [httpPortDraft, setHttpPortDraft] = useState("9876");
+  const [httpBusy, setHttpBusy] = useState(false);
+  const [httpErr, setHttpErr] = useState<string | null>(null);
+  const [showHttpToken, setShowHttpToken] = useState(false);
+  const lastHttpSeqRef = useRef(0);
   const [newSecretName, setNewSecretName] = useState("");
   const [secretErr, setSecretErr] = useState<string | null>(null);
+  const [sharedPathDraft, setSharedPathDraft] = useState(app.mcpTargetSettings.sharedProjectPath);
+  const [sharedPathErr, setSharedPathErr] = useState<string | null>(null);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyInfo, setVerifyInfo] = useState<{
+    ok: boolean;
+    message: string;
+    scopeText: string;
+    locked: boolean;
+  } | null>(null);
+  const [syncScopeBusy, setSyncScopeBusy] = useState(false);
+
+  useEffect(() => {
+    setSharedPathDraft(app.mcpTargetSettings.sharedProjectPath);
+  }, [app.mcpTargetSettings.sharedProjectPath]);
 
   // Tools tab state
   const [toolSearch, setToolSearch] = useState("");
@@ -892,21 +923,31 @@ export function McpView({ active: _active }: { active: boolean }) {
       }
 
       if (tool.name === "mcp_inbox_list") {
+        const sourceFilter = typeof args.source_project === "string" ? args.source_project : undefined;
         return finish({
           ok: true,
           command: tool.name,
           data: buildInboxListPayload({
             items: app.mcpInbox,
             draft: app.mcpPromptDraft,
-            project: app.project,
+            project: app.effectiveMcpProject,
+            inboxMode: app.mcpTargetSettings.mode,
+            sourceProjectFilter: sourceFilter,
           }),
         });
       }
 
       if (tool.name === "mcp_inbox_clear") {
-        const cleared = app.mcpInbox.length;
-        app.setMcpInbox(() => []);
-        return finish({ ok: true, command: tool.name, data: { cleared } });
+        const sourceFilter = typeof args.source_project === "string" ? args.source_project.trim() : "";
+        let cleared = 0;
+        if (sourceFilter) {
+          cleared = app.mcpInbox.filter((it) => matchesInboxSourceProject(it, sourceFilter)).length;
+          app.setMcpInbox((cur) => cur.filter((it) => !matchesInboxSourceProject(it, sourceFilter)));
+        } else {
+          cleared = app.mcpInbox.length;
+          app.setMcpInbox(() => []);
+        }
+        return finish({ ok: true, command: tool.name, data: { cleared, source_project: sourceFilter || null } });
       }
 
       // --- Standard CLI-backed tools ---
@@ -1145,7 +1186,8 @@ export function McpView({ active: _active }: { active: boolean }) {
                 data: buildInboxListPayload({
                   items: app.mcpInbox,
                   draft: app.mcpPromptDraft,
-                  project: app.project,
+                  project: app.effectiveMcpProject,
+                  inboxMode: app.mcpTargetSettings.mode,
                 }),
               }
             : await cli([...resDef.cliPath], { project: app.project });
@@ -1238,17 +1280,235 @@ export function McpView({ active: _active }: { active: boolean }) {
   // Computed metrics & filtered lists
   const endpoints = useMemo(() => buildMcpEndpoints(state.config), [state.config]);
   const clientMeta = MCP_CLIENT_META.find((c) => c.id === clientId) ?? MCP_CLIENT_META[0];
+  useEffect(() => {
+    let alive = true;
+    mcpHttp
+      .status()
+      .then((s) => {
+        if (!alive) return;
+        setHttpStatus(s);
+        setHttpPortDraft(String(s.port));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!app.project) return;
+    mcpHttp
+      .setProject(app.project)
+      .then((res) => {
+        setHttpStatus((cur) => ({ ...cur, active_project: res.active_project }));
+      })
+      .catch(() => {});
+  }, [app.project]);
+
+  useEffect(() => {
+    if (!httpStatus.running) return;
+    let alive = true;
+    const tick = () => {
+      mcpHttp
+        .calls(lastHttpSeqRef.current)
+        .then((res) => {
+          if (!alive) return;
+          if (res.seq > lastHttpSeqRef.current) lastHttpSeqRef.current = res.seq;
+          for (const entry of res.calls) {
+            appendLog({
+              id: `http-mcp-${entry.seq}-${entry.time_ms}`,
+              time: new Date(entry.time_ms || Date.now()).toISOString(),
+              client: entry.client || "HTTP MCP Client",
+              method: entry.method,
+              toolOrUri: entry.tool_or_uri,
+              origin: "mcp",
+              status: entry.status === "error" ? "error" : "ok",
+              durationMs: entry.duration_ms,
+              untrustedContent: true,
+              scopeStatus: "local",
+              requestPayload: { project: entry.project, via: "localhost-http" },
+              responsePayload: { status: entry.status, routedTo: entry.project },
+            });
+          }
+        })
+        .catch(() => {});
+    };
+    const timer = window.setInterval(tick, 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [appendLog, httpStatus.running]);
+
+  const handleToggleHttpServer = async () => {
+    setHttpErr(null);
+    setHttpBusy(true);
+    try {
+      if (httpStatus.running) {
+        const res = await mcpHttp.stop();
+        setHttpStatus((cur) => ({ ...cur, running: res.running, port: res.port, url: res.url }));
+        app.toast("Stopped localhost HTTP MCP server");
+      } else {
+        const parsed = Number(httpPortDraft.trim());
+        if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+          setHttpErr("Port must be an integer between 1024 and 65535.");
+          return;
+        }
+        const res = await mcpHttp.start(parsed, app.project);
+        setHttpStatus(res);
+        setHttpPortDraft(String(res.port));
+        app.toast(`HTTP MCP server listening on ${res.url}`);
+      }
+    } catch (e) {
+      setHttpErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setHttpBusy(false);
+    }
+  };
+
+  const handleRotateHttpToken = async () => {
+    try {
+      const res = await mcpHttp.rotateToken();
+      setHttpStatus((cur) => ({ ...cur, token: res.token }));
+      app.toast("Rotated HTTP MCP bearer token — update your client header");
+    } catch (e) {
+      app.toast(e instanceof Error ? e.message : "Failed to rotate token", "error");
+    }
+  };
+
   const snippet = useMemo(
     () =>
       buildClientConfig({
         client: clientId,
         mode: snippetMode,
         config: state.config,
-        projectPath: app.project,
+        projectPath: app.effectiveMcpProject,
         disabledTools: state.disabledTools,
+        httpUrl: httpStatus.url,
+        httpAuthToken: httpStatus.token,
       }),
-    [app.project, clientId, snippetMode, state.config, state.disabledTools],
+    [app.effectiveMcpProject, clientId, httpStatus.token, httpStatus.url, snippetMode, state.config, state.disabledTools],
   );
+
+  const sharedServeCmd = useMemo(
+    () => buildSharedServeCommand(app.effectiveMcpProject),
+    [app.effectiveMcpProject],
+  );
+
+  const activeScopeTargets = useMemo(() => {
+    const hosts = new Set<string>();
+    for (const raw of app.targetScope.include) {
+      const h = raw.trim();
+      if (h) hosts.add(h);
+    }
+    return Array.from(hosts);
+  }, [app.targetScope.include]);
+
+  const sharedScopeCmd = useMemo(
+    () =>
+      buildEngagementStartCommand(
+        sharedPathDraft.trim() || app.effectiveMcpProject,
+        activeScopeTargets,
+        projectBaseName(app.project),
+      ),
+    [activeScopeTargets, app.effectiveMcpProject, app.project, sharedPathDraft],
+  );
+
+  const handleSelectTargetMode = (mode: "project" | "shared") => {
+    if (mode === "shared") {
+      const err = validateSharedDbPath(sharedPathDraft);
+      if (err) {
+        setSharedPathErr(err);
+        return;
+      }
+      setSharedPathErr(null);
+      app.setMcpTargetSettings({ mode: "shared", sharedProjectPath: sharedPathDraft.trim() });
+      setVerifyInfo(null);
+      app.toast(`MCP Inbox switched to Shared DB (${projectBaseName(sharedPathDraft)})`);
+    } else {
+      setSharedPathErr(null);
+      app.setMcpTargetSettings({ mode: "project", sharedProjectPath: sharedPathDraft.trim() });
+      setVerifyInfo(null);
+      app.toast(`MCP Inbox switched to Active Project (${projectBaseName(app.project)})`);
+    }
+  };
+
+  const handleSaveSharedPath = () => {
+    const err = validateSharedDbPath(sharedPathDraft);
+    if (err) {
+      setSharedPathErr(err);
+      return;
+    }
+    setSharedPathErr(null);
+    app.setMcpTargetSettings({ mode: "shared", sharedProjectPath: sharedPathDraft.trim() });
+    setVerifyInfo(null);
+    app.toast(`Saved shared MCP DB: ${projectBaseName(sharedPathDraft)}`);
+  };
+
+  const handleVerifyTargetDb = async () => {
+    const target = app.mcpTargetSettings.mode === "shared" ? sharedPathDraft.trim() : app.project;
+    if (app.mcpTargetSettings.mode === "shared") {
+      const err = validateSharedDbPath(target);
+      if (err) {
+        setSharedPathErr(err);
+        return;
+      }
+    }
+    setVerifyBusy(true);
+    try {
+      const [inboxRes, engRes] = await Promise.all([
+        cli<{ count?: number }>(["mcp", "inbox-list"], { project: target }),
+        cli<{ engagement?: { include?: string[]; name?: string } | null }>(["engagement", "show"], { project: target }),
+      ]);
+      const count = inboxRes.ok ? (inboxRes.data?.count ?? 0) : 0;
+      const eng = engRes.ok ? engRes.data?.engagement : null;
+      const scopeTargets = eng?.include ?? [];
+      const scopeText =
+        eng && scopeTargets.length > 0
+          ? `Scope locked: ${scopeTargets.join(", ")}`
+          : "No engagement scope locked yet (inbox polling works without scope)";
+      setVerifyInfo({
+        ok: inboxRes.ok,
+        message: inboxRes.ok
+          ? `${projectBaseName(target)} reachable · ${count} queued item${count === 1 ? "" : "s"}`
+          : inboxRes.error?.message || "DB will be created on first publish when folder exists.",
+        scopeText,
+        locked: Boolean(eng),
+      });
+      if (inboxRes.ok && target === app.effectiveMcpProject) {
+        await app.reloadMcpInbox();
+      }
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const handleSyncActiveScopeToShared = async () => {
+    const target = sharedPathDraft.trim();
+    const err = validateSharedDbPath(target);
+    if (err) {
+      setSharedPathErr(err);
+      return;
+    }
+    if (activeScopeTargets.length === 0) {
+      app.toast("Active project has no enabled Target Scope hosts to sync.", "error");
+      return;
+    }
+    setSyncScopeBusy(true);
+    try {
+      const args = ["engagement", "start", "--name", projectBaseName(app.project)];
+      for (const h of activeScopeTargets) args.push("--target", h);
+      const res = await cli(args, { project: target });
+      if (res.ok) {
+        app.toast(`Applied ${activeScopeTargets.length} scope target(s) to ${projectBaseName(target)}`);
+        await handleVerifyTargetDb();
+      } else {
+        app.toast(res.error?.message || "Failed to apply engagement scope to shared DB", "error");
+      }
+    } finally {
+      setSyncScopeBusy(false);
+    }
+  };
 
   const exposedCount = MCP_TOOLS.length - state.disabledTools.length;
   const errorLogCount = state.logs.filter((l) => l.status === "error" || l.status === "denied").length;
@@ -1493,6 +1753,195 @@ export function McpView({ active: _active }: { active: boolean }) {
                   </button>
                   <span className="muted small">Active window: 5 min</span>
                 </div>
+              </div>
+
+              <div className="mcp-card">
+                <div className="mcp-card-head">
+                  <div>
+                    <strong>Localhost HTTP MCP Server (Burp-Style)</strong>
+                    <div className="muted small">
+                      Connect Huntbot once — all allowed tools route automatically to the open project
+                    </div>
+                  </div>
+                  <div className="row gap">
+                    <span className={`mcp-tag ${httpStatus.running ? "ro" : "off"}`}>
+                      {httpStatus.running ? `Listening :${httpStatus.port}` : "Stopped"}
+                    </span>
+                    <button
+                      type="button"
+                      className={`btn small${httpStatus.running ? "" : " primary"}`}
+                      disabled={httpBusy}
+                      onClick={() => void handleToggleHttpServer()}
+                    >
+                      {httpBusy ? "…" : httpStatus.running ? "Stop HTTP" : "Start HTTP"}
+                    </button>
+                  </div>
+                </div>
+                {httpErr && <div className="error small">{httpErr}</div>}
+                <div className="mcp-endpoint-row">
+                  <span className="muted small">URL</span>
+                  <code className="mono grow ellipsis" title={httpStatus.url}>
+                    {httpStatus.url}
+                  </code>
+                  <input
+                    className="input mono small"
+                    style={{ width: 78 }}
+                    value={httpPortDraft}
+                    disabled={httpStatus.running}
+                    onChange={(e) => setHttpPortDraft(e.target.value)}
+                    title="Loopback port (1024-65535)"
+                  />
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => void copyText(httpStatus.url).then(() => flashCopied("http-live", "Copied localhost HTTP MCP URL"))}
+                  >
+                    {copiedTag === "http-live" ? "Copied" : "Copy"}
+                  </button>
+                </div>
+                <div className="mcp-endpoint-row">
+                  <span className="muted small">Token</span>
+                  <code className="mono grow ellipsis">
+                    {httpStatus.token
+                      ? showHttpToken
+                        ? httpStatus.token
+                        : `${httpStatus.token.slice(0, 8)}••••••••••••${httpStatus.token.slice(-6)}`
+                      : "(starts on launch)"}
+                  </code>
+                  <button type="button" className="btn small" onClick={() => setShowHttpToken((v) => !v)}>
+                    {showHttpToken ? "Hide" : "Show"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={!httpStatus.token}
+                    onClick={() => void copyText(httpStatus.token).then(() => flashCopied("http-tok", "Copied Bearer token"))}
+                  >
+                    {copiedTag === "http-tok" ? "Copied" : "Copy"}
+                  </button>
+                  <button type="button" className="btn small" onClick={() => void handleRotateHttpToken()}>
+                    Rotate
+                  </button>
+                </div>
+                <div className="mcp-endpoint-row">
+                  <span className="muted small">Routing</span>
+                  <code className="mono grow ellipsis" title={app.project}>
+                    {projectBaseName(app.project)}
+                  </code>
+                  <span className={`mcp-tag ${app.hasScopeRules ? "ro" : "net"}`}>
+                    {app.hasScopeRules ? "Scope configured" : "No scope locked"}
+                  </span>
+                </div>
+                <div className="muted small">
+                  Binds strictly to <code className="mono">127.0.0.1</code> with Bearer auth. Every outbound request still passes through <code className="mono">guard.rs</code> using the currently open project&apos;s engagement scope.
+                </div>
+              </div>
+
+              <div className="mcp-card">
+                <div className="mcp-card-head">
+                  <div>
+                    <strong>MCP Target Database</strong>
+                    <div className="muted small">Pick one destination for Publish to Inbox Queue &amp; client configs</div>
+                  </div>
+                  <div className="row gap">
+                    <button
+                      type="button"
+                      className={`mcp-pill-btn${app.mcpTargetSettings.mode === "project" ? " active" : ""}`}
+                      onClick={() => handleSelectTargetMode("project")}
+                    >
+                      Active Project DB
+                    </button>
+                    <button
+                      type="button"
+                      className={`mcp-pill-btn${app.mcpTargetSettings.mode === "shared" ? " active" : ""}`}
+                      onClick={() => handleSelectTargetMode("shared")}
+                    >
+                      Shared Universal DB
+                    </button>
+                  </div>
+                </div>
+                <div className="mcp-endpoint-row">
+                  <span className="muted small">Active</span>
+                  <code className="mono grow ellipsis" title={app.effectiveMcpProject}>
+                    {app.effectiveMcpProject}
+                  </code>
+                  <span className={`mcp-tag ${app.mcpTargetSettings.mode === "shared" ? "net" : "ro"}`}>
+                    {app.mcpTargetSettings.mode === "shared" ? "Shared" : "Project"}
+                  </span>
+                </div>
+                <div className="row gap">
+                  <input
+                    className="input grow mono small"
+                    placeholder="C:\Users\AADII\bb-huntbot\sensitive\brainproxy\shared.bpdb"
+                    value={sharedPathDraft}
+                    onChange={(e) => {
+                      setSharedPathDraft(e.target.value);
+                      if (sharedPathErr) setSharedPathErr(null);
+                    }}
+                  />
+                  <button type="button" className="btn primary small" onClick={handleSaveSharedPath}>
+                    Save Shared
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={verifyBusy}
+                    onClick={() => void handleVerifyTargetDb()}
+                  >
+                    {verifyBusy ? "Checking…" : "Verify DB"}
+                  </button>
+                </div>
+                {sharedPathErr && <div className="error small">{sharedPathErr}</div>}
+                {app.mcpTargetSettings.mode === "shared" && (
+                  <>
+                    <div className="mcp-endpoint-row">
+                      <span className="muted small">Huntbot</span>
+                      <code className="mono grow ellipsis" title={sharedServeCmd}>
+                        {sharedServeCmd}
+                      </code>
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={() => void copyText(sharedServeCmd).then(() => flashCopied("huntbot-cmd", "Copied Huntbot shared MCP command"))}
+                      >
+                        {copiedTag === "huntbot-cmd" ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                    <div className="muted small">
+                      Inbox queuing &amp; polling work across <strong>all hosts</strong> with no scope restriction. Outbound sending still passes through <code className="mono">guard.rs</code>; use explicit scope below if Huntbot needs to send requests.
+                    </div>
+                    <div className="row gap wrap">
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={() => void copyText(sharedScopeCmd).then(() => flashCopied("scope-cmd", "Copied engagement start command"))}
+                      >
+                        {copiedTag === "scope-cmd" ? "Copied Scope Cmd" : "Copy Scope Command"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn small"
+                        disabled={syncScopeBusy || activeScopeTargets.length === 0 || verifyInfo?.locked === true}
+                        onClick={() => void handleSyncActiveScopeToShared()}
+                        title={
+                          verifyInfo?.locked
+                            ? "Shared DB engagement scope is write-once and already locked"
+                            : activeScopeTargets.length === 0
+                              ? "Add enabled hosts under Target › Scope first"
+                              : "Lock active project's enabled hosts onto the shared DB"
+                        }
+                      >
+                        {syncScopeBusy ? "Syncing…" : "Sync Active Scope"}
+                      </button>
+                    </div>
+                  </>
+                )}
+                {verifyInfo && (
+                  <div className={`small ${verifyInfo.ok ? "muted" : "error"}`}>
+                    <div>{verifyInfo.message}</div>
+                    <div>{verifyInfo.scopeText}</div>
+                  </div>
+                )}
               </div>
 
               <div className="mcp-card">
@@ -1778,7 +2227,9 @@ export function McpView({ active: _active }: { active: boolean }) {
               requestPayload: { itemCount: b.itemCount, tokens: b.tokens, redacted: b.redacted },
               responsePayload: { exposed_via: ["brainproxy://inbox", "mcp_inbox_list"] },
             });
-            app.toast(`Published ${b.itemCount} item${b.itemCount === 1 ? "" : "s"} to MCP Inbox (~${b.tokens} tok)`);
+            app.toast(
+              `Published ${b.itemCount} item${b.itemCount === 1 ? "" : "s"} to ${projectBaseName(app.effectiveMcpProject)} (~${b.tokens} tok)`,
+            );
           }}
           onRunDemoWorkflow={async () => {
             setDemoRunning(true);

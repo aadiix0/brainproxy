@@ -218,7 +218,7 @@ pub fn project(path: &Path, cmd: ProjectCmd, out: &Out) -> Result<(), Error> {
                 )));
             }
             let meta_key = format!("workspace.{key}");
-            let store = Store::open(path)?;
+            let store = if set && key == "mcp_inbox" { Store::create(path)? } else { Store::open(path)? };
             if set {
                 let val = read_stdin_json(MAX_STATE_BYTES, &meta_key)?;
                 let text = serde_json::to_string(&val).map_err(|e| Error::InvalidInput(format!("{meta_key}: {e}")))?;

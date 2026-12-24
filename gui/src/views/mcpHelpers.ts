@@ -2,6 +2,78 @@
 // prompt bundle generation, baseline-vs-live response diffing, and agent batch tracking.
 
 export type McpPayloadMode = "request" | "response" | "both";
+export type McpTargetMode = "project" | "shared";
+
+export interface McpTargetSettings {
+  mode: McpTargetMode;
+  sharedProjectPath: string;
+}
+
+export const MCP_TARGET_STORAGE_KEY = "brainproxy.mcp_target.v1";
+
+export const DEFAULT_MCP_TARGET_SETTINGS: McpTargetSettings = {
+  mode: "project",
+  sharedProjectPath: "",
+};
+
+/** Returns the filename portion of a POSIX or Windows project path. */
+export function projectBaseName(projectPath: string): string {
+  const cleaned = projectPath.trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "brainproxy.bpdb";
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned;
+}
+
+export function validateSharedDbPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return "Enter a path for the shared .bpdb file (e.g. C:\\Users\\you\\brainproxy\\shared.bpdb).";
+  if (trimmed.includes("\0") || trimmed.includes("\n") || trimmed.includes("\r")) {
+    return "Path cannot contain newlines or null characters.";
+  }
+  return null;
+}
+
+export function resolveEffectiveMcpProject(activeProject: string, settings: McpTargetSettings): string {
+  if (settings.mode === "shared") {
+    const shared = settings.sharedProjectPath.trim();
+    if (shared) return shared;
+  }
+  return activeProject;
+}
+
+export function buildOriginOpenHint(sourceProject: string, historyId?: number | null): string {
+  const quoted = `"${sourceProject.replace(/"/g, '\\"')}"`;
+  if (historyId != null && Number.isFinite(historyId)) {
+    return `brainproxy --format json --project ${quoted} history show ${historyId}`;
+  }
+  return `brainproxy mcp serve --project ${quoted}`;
+}
+
+export function buildSharedServeCommand(targetPath: string): string {
+  const quoted = `"${targetPath.trim().replace(/"/g, '\\"')}"`;
+  return `brainproxy mcp serve --project ${quoted}`;
+}
+
+export function buildEngagementStartCommand(sharedPath: string, targets: string[], name?: string): string {
+  const quoted = `"${sharedPath.trim().replace(/"/g, '\\"')}"`;
+  const cleanTargets = targets.map((t) => t.trim()).filter(Boolean);
+  const targetFlags = (cleanTargets.length > 0 ? cleanTargets : ["example.com"])
+    .map((t) => `--target ${t}`)
+    .join(" ");
+  const nameFlag = name?.trim() ? ` --name "${name.trim().replace(/"/g, '\\"')}"` : "";
+  return `brainproxy --project ${quoted} engagement start ${targetFlags}${nameFlag}`;
+}
+
+export function matchesInboxSourceProject(
+  item: { source_project?: string | null; source_project_name?: string | null },
+  filter?: string | null,
+): boolean {
+  const f = (filter ?? "").trim().toLowerCase();
+  if (!f) return true;
+  const src = (item.source_project ?? "").trim().toLowerCase();
+  const name = (item.source_project_name ?? "").trim().toLowerCase();
+  return src === f || name === f || src.includes(f) || name.includes(f);
+}
 
 export interface McpInboxItem {
   id: string;
@@ -20,6 +92,10 @@ export interface McpInboxItem {
   trimBody: boolean;
   note?: string;
   publishedToAgent: boolean;
+  source_project?: string | null;
+  source_project_name?: string | null;
+  open_hint?: string | null;
+  inbox_target_mode?: McpTargetMode | null;
 }
 
 export interface McpInboxInput {
@@ -33,6 +109,10 @@ export interface McpInboxInput {
   targetOrigin?: string;
   historyId?: number | null;
   note?: string;
+  source_project?: string | null;
+  source_project_name?: string | null;
+  open_hint?: string | null;
+  inbox_target_mode?: McpTargetMode | null;
 }
 
 export interface McpPromptTemplate {
@@ -244,6 +324,11 @@ export function normalizeInboxListItem(item: Partial<McpInboxItem> & { created_a
           ? `${status} · ${res.body.length} B`
           : `${res.body.length} B`;
 
+  const sourceProject = item.source_project ?? null;
+  const sourceProjectName = item.source_project_name ?? (sourceProject ? projectBaseName(sourceProject) : null);
+  const openHint = item.open_hint ?? (sourceProject ? buildOriginOpenHint(sourceProject, item.historyId ?? null) : null);
+  const inboxTargetMode = item.inbox_target_mode ?? null;
+
   return {
     id,
     fingerprint,
@@ -260,6 +345,10 @@ export function normalizeInboxListItem(item: Partial<McpInboxItem> & { created_a
     trimBody: item.trimBody ?? false,
     note: item.note ?? null,
     publishedToAgent: item.publishedToAgent ?? false,
+    source_project: sourceProject,
+    source_project_name: sourceProjectName,
+    open_hint: openHint,
+    inbox_target_mode: inboxTargetMode,
     request: {
       method,
       url,
@@ -281,16 +370,22 @@ export function buildInboxListPayload(params: {
   items: readonly McpInboxItem[];
   draft: McpPromptDraft;
   project: string;
+  inboxMode?: McpTargetMode;
+  sourceProjectFilter?: string;
 }) {
   const redact = params.draft.redactSecrets !== false;
-  const items = params.items.map((it) => normalizeInboxListItem(it, redact));
+  const filtered = params.items.filter((it) => matchesInboxSourceProject(it, params.sourceProjectFilter));
+  const items = filtered.map((it) => normalizeInboxListItem(it, redact));
+  const inferredMode: McpTargetMode =
+    params.inboxMode ?? (items.some((it) => it.inbox_target_mode === "shared") ? "shared" : "project");
   const bundle = buildPromptBundle({
     prompt: params.draft.text,
-    items: params.items,
+    items: filtered,
     redactSecrets: redact,
     projectName: params.project,
   });
   return {
+    inbox_mode: inferredMode,
     project: params.project,
     project_path: params.project,
     count: items.length,

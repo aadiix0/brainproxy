@@ -1,0 +1,491 @@
+//! Burp-style localhost HTTP MCP server for the desktop app.
+//!
+//! Binds strictly to `127.0.0.1:<port>`, validates `Host` against localhost (blocking DNS
+//! rebinding), and requires a random per-session Bearer token on `POST /mcp`. Every valid
+//! JSON-RPC 2.0 request is forwarded to `brainproxy --project <active_project> mcp serve`,
+//! where `active_project` is updated live whenever the user opens or switches a project in
+//! the GUI. This reuses 100% of the CLI's MCP implementation, exclusions, secret checks,
+//! and `guard.rs` scope enforcement without duplicating protocol logic or weakening guards.
+
+use std::collections::hash_map::RandomState;
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+pub const DEFAULT_PORT: u16 = 9876;
+const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+const MAX_LOG_ENTRIES: usize = 100;
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Shared state for the embedded localhost HTTP MCP server.
+pub struct McpHttpState {
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    running: bool,
+    port: u16,
+    token: Arc<Mutex<String>>,
+    active_project: Arc<Mutex<String>>,
+    stop: Option<Arc<AtomicBool>>,
+    calls: Arc<Mutex<CallLog>>,
+}
+
+struct CallLog {
+    next_seq: u64,
+    entries: VecDeque<Value>,
+}
+
+impl Default for McpHttpState {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                running: false,
+                port: DEFAULT_PORT,
+                token: Arc::new(Mutex::new(random_token())),
+                active_project: Arc::new(Mutex::new(String::new())),
+                stop: None,
+                calls: Arc::new(Mutex::new(CallLog { next_seq: 1, entries: VecDeque::new() })),
+            }),
+        }
+    }
+}
+
+/// 256 random bits as hex using OS-seeded `RandomState` (matching `temp.rs`).
+fn random_token() -> String {
+    let mut out = String::with_capacity(64);
+    for _ in 0..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(0)),
+        );
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let len = ab.len().max(bb.len());
+    let mut diff: u8 = u8::from(ab.len() != bb.len());
+    for i in 0..len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0 && !ab.is_empty()
+}
+
+fn is_localhost_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok());
+    }
+    let name = match h.rsplit_once(':') {
+        Some((n, p)) if p.parse::<u16>().is_ok() => n,
+        _ => h.as_str(),
+    };
+    name == "127.0.0.1" || name == "localhost"
+}
+
+fn url_for(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/mcp")
+}
+
+fn iso_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn push_call(calls: &Arc<Mutex<CallLog>>, mut entry: Value) {
+    let mut log = calls.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = log.next_seq;
+    log.next_seq += 1;
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert("seq".into(), json!(seq));
+    }
+    log.entries.push_back(entry);
+    while log.entries.len() > MAX_LOG_ENTRIES {
+        log.entries.pop_front();
+    }
+}
+
+impl McpHttpState {
+    pub fn start(&self, port: Option<u16>, active_project: Option<String>) -> Result<Value, String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = active_project {
+            let mut ap = inner.active_project.lock().unwrap_or_else(|e| e.into_inner());
+            *ap = p;
+        }
+        if inner.running {
+            let token = inner.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let ap = inner.active_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            return Ok(json!({
+                "running": true,
+                "port": inner.port,
+                "url": url_for(inner.port),
+                "token": token,
+                "active_project": ap,
+            }));
+        }
+        let chosen = port.unwrap_or(inner.port);
+        if chosen < 1024 {
+            return Err("port must be between 1024 and 65535".into());
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], chosen));
+        let listener = TcpListener::bind(addr)
+            .map_err(|e| format!("cannot bind 127.0.0.1:{chosen}: {e}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let token_bg = Arc::clone(&inner.token);
+        let project_bg = Arc::clone(&inner.active_project);
+        let calls_bg = Arc::clone(&inner.calls);
+
+        std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = incoming else { continue };
+                let token_c = Arc::clone(&token_bg);
+                let project_c = Arc::clone(&project_bg);
+                let calls_c = Arc::clone(&calls_bg);
+                std::thread::spawn(move || {
+                    let _ = handle_connection(stream, &token_c, &project_c, &calls_c);
+                });
+            }
+        });
+
+        inner.running = true;
+        inner.port = chosen;
+        inner.stop = Some(stop);
+        let token = inner.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ap = inner.active_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Ok(json!({
+            "running": true,
+            "port": chosen,
+            "url": url_for(chosen),
+            "token": token,
+            "active_project": ap,
+        }))
+    }
+
+    pub fn stop(&self) -> Value {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stop) = inner.stop.take() {
+            stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect_timeout(
+                &SocketAddr::from(([127, 0, 0, 1], inner.port)),
+                Duration::from_millis(200),
+            );
+        }
+        inner.running = false;
+        json!({ "running": false, "port": inner.port, "url": url_for(inner.port) })
+    }
+
+    pub fn status(&self) -> Value {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let token = inner.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ap = inner.active_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let call_count = inner.calls.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
+        json!({
+            "running": inner.running,
+            "port": inner.port,
+            "url": url_for(inner.port),
+            "token": token,
+            "active_project": ap,
+            "call_count": call_count,
+        })
+    }
+
+    pub fn set_project(&self, project: String) -> Value {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ap = inner.active_project.lock().unwrap_or_else(|e| e.into_inner());
+        *ap = project.clone();
+        json!({ "active_project": project })
+    }
+
+    pub fn rotate_token(&self) -> Value {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next = random_token();
+        let mut tok = inner.token.lock().unwrap_or_else(|e| e.into_inner());
+        *tok = next.clone();
+        json!({ "token": next })
+    }
+
+    pub fn calls_since(&self, since_seq: u64) -> Value {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let log = inner.calls.lock().unwrap_or_else(|e| e.into_inner());
+        let calls: Vec<Value> = log
+            .entries
+            .iter()
+            .filter(|e| e.get("seq").and_then(Value::as_u64).unwrap_or(0) > since_seq)
+            .cloned()
+            .collect();
+        let latest_seq = log.next_seq.saturating_sub(1);
+        json!({ "seq": latest_seq, "calls": calls })
+    }
+}
+
+fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         Cache-Control: no-store\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    token: &Arc<Mutex<String>>,
+    active_project: &Arc<Mutex<String>>,
+    calls: &Arc<Mutex<CallLog>>,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line)? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = req_line.trim_end().split_whitespace().collect();
+    if parts.len() < 2 {
+        return send_http(&mut stream, "400 Bad Request", "application/json", r#"{"error":"bad request"}"#);
+    }
+    let (method, path) = (parts[0], parts[1]);
+
+    let mut host = String::new();
+    let mut auth = String::new();
+    let mut content_length: usize = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim();
+            if kl == "host" {
+                host = vt.to_string();
+            } else if kl == "authorization" {
+                auth = vt.to_string();
+            } else if kl == "content-length" {
+                content_length = vt.parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+
+    if !is_localhost_host(&host) {
+        return send_http(&mut stream, "403 Forbidden", "application/json", r#"{"error":"localhost host required"}"#);
+    }
+
+    let clean_path = path.split('?').next().unwrap_or(path);
+    if method == "GET" && clean_path == "/health" {
+        return send_http(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            r#"{"ok":true,"running":true,"protocol":"mcp-http"}"#,
+        );
+    }
+
+    if method != "POST" || clean_path != "/mcp" {
+        return send_http(&mut stream, "404 Not Found", "application/json", r#"{"error":"not found"}"#);
+    }
+
+    let expected = token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let given = auth
+        .trim()
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("bearer "))
+        .and_then(|_| auth.trim().get(7..))
+        .unwrap_or("")
+        .trim();
+    if !constant_time_eq(given, &expected) {
+        return send_http(&mut stream, "401 Unauthorized", "application/json", r#"{"error":"invalid bearer token"}"#);
+    }
+
+    if content_length > MAX_BODY_BYTES {
+        return send_http(&mut stream, "413 Payload Too Large", "application/json", r#"{"error":"body too large"}"#);
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body)?;
+    }
+    let rpc: Value = match serde_json::from_slice(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return send_http(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"invalid json"}}"#,
+            );
+        }
+    };
+
+    let project = active_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if project.trim().is_empty() {
+        let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32000, "message": "No active project is open in Brainproxy." }
+        });
+        return send_http(&mut stream, "200 OK", "application/json", &msg.to_string());
+    }
+
+    let rpc_method = rpc.get("method").and_then(Value::as_str).unwrap_or("unknown").to_string();
+    let tool_or_uri = rpc
+        .get("params")
+        .and_then(|p| p.get("name").or_else(|| p.get("uri")))
+        .and_then(Value::as_str)
+        .unwrap_or(rpc_method.as_str())
+        .to_string();
+    let client_name = rpc
+        .get("params")
+        .and_then(|p| {
+            p.get("clientInfo")
+                .or_else(|| p.get("_meta").and_then(|m| m.get("io.modelcontextprotocol/clientInfo")))
+        })
+        .and_then(|c| c.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("HTTP MCP Client")
+        .to_string();
+    let is_notification = rpc.get("id").is_none();
+
+    let started = Instant::now();
+    let response_json = forward_to_cli_mcp(&project, &rpc);
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let is_err = response_json.get("error").is_some()
+        || response_json.get("result").and_then(|r| r.get("isError")).and_then(Value::as_bool).unwrap_or(false);
+    push_call(
+        calls,
+        json!({
+            "time_ms": iso_now_ms(),
+            "client": client_name,
+            "method": rpc_method,
+            "tool_or_uri": tool_or_uri,
+            "project": project,
+            "status": if is_err { "error" } else { "ok" },
+            "duration_ms": duration_ms,
+        }),
+    );
+
+    if is_notification {
+        return send_http(&mut stream, "202 Accepted", "application/json", "");
+    }
+    send_http(&mut stream, "200 OK", "application/json", &response_json.to_string())
+}
+
+fn forward_to_cli_mcp(project: &str, rpc: &Value) -> Value {
+    let mut cmd = Command::new(crate::binary());
+    cmd.args(["--project", project, "mcp", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // CREATE_NO_WINDOW on Windows avoids flashing a console window per HTTP MCP request.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": rpc.get("id").cloned().unwrap_or(Value::Null),
+                "error": { "code": -32603, "message": format!("failed to launch brainproxy mcp serve: {e}") }
+            });
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let line = format!("{}\n", rpc);
+        let _ = stdin.write_all(line.as_bytes());
+        drop(stdin);
+    }
+
+    let out = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": rpc.get("id").cloned().unwrap_or(Value::Null),
+                "error": { "code": -32603, "message": format!("mcp serve failed: {e}") }
+            });
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if v.get("jsonrpc").is_some() {
+                return v;
+            }
+        }
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    json!({
+        "jsonrpc": "2.0",
+        "id": rpc.get("id").cloned().unwrap_or(Value::Null),
+        "error": {
+            "code": -32603,
+            "message": if stderr.trim().is_empty() {
+                "empty response from mcp serve".into()
+            } else {
+                stderr.trim().to_string()
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_validation_accepts_only_loopback() {
+        assert!(is_localhost_host("127.0.0.1"));
+        assert!(is_localhost_host("127.0.0.1:9876"));
+        assert!(is_localhost_host("localhost:9876"));
+        assert!(is_localhost_host("[::1]:9876"));
+        assert!(!is_localhost_host("evil.com"));
+        assert!(!is_localhost_host("127.0.0.1.evil.com:9876"));
+        assert!(!is_localhost_host(""));
+    }
+
+    #[test]
+    fn token_comparison_and_generation_work() {
+        let t1 = random_token();
+        let t2 = random_token();
+        assert_eq!(t1.len(), 64);
+        assert_ne!(t1, t2);
+        assert!(constant_time_eq(&t1, &t1));
+        assert!(!constant_time_eq(&t1, &t2));
+        assert!(!constant_time_eq("", ""));
+    }
+}
