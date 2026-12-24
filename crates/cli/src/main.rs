@@ -569,7 +569,8 @@ fn cli_main(argv: Vec<String>) {
         }
     };
     // `mcp serve` owns stdout for JSON-RPC: its own error goes to stderr, never as an envelope.
-    let format = if matches!(cli.command, Cmd::Mcp(_)) { Format::Text } else { cli.format.resolve() };
+    let format =
+        if matches!(cli.command, Cmd::Mcp(mcp::McpCmd::Serve(_))) { Format::Text } else { cli.format.resolve() };
     let out = Out::new(format, command_name(&cli.command));
     if let Err(e) = run(cli, &out) {
         out.error(e.kind(), &e.to_string());
@@ -734,6 +735,10 @@ fn command_name(cmd: &Cmd) -> String {
         Cmd::Organiser(c) => match c {
             organiser_cmd::OrganiserCmd::Show => "organiser show",
             organiser_cmd::OrganiserCmd::Save => "organiser save",
+            organiser_cmd::OrganiserCmd::FolderList => "organiser folder-list",
+            organiser_cmd::OrganiserCmd::FolderCreate { .. } => "organiser folder-create",
+            organiser_cmd::OrganiserCmd::Add { .. } => "organiser add",
+            organiser_cmd::OrganiserCmd::Update { .. } => "organiser update",
         },
         Cmd::Js(c) => match c {
             js_cmd::JsCmd::Scan { .. } => "js scan",
@@ -791,7 +796,11 @@ fn command_name(cmd: &Cmd) -> String {
         Cmd::Encode(_) => "encode",
         Cmd::Decode(_) => "decode",
         Cmd::Hash(_) => "hash",
-        Cmd::Mcp(_) => "mcp serve",
+        Cmd::Mcp(c) => match c {
+            mcp::McpCmd::Serve(_) => "mcp serve",
+            mcp::McpCmd::InboxList => "mcp inbox-list",
+            mcp::McpCmd::InboxClear => "mcp inbox-clear",
+        },
         Cmd::Engage => "engage",
     }
     .to_string()
