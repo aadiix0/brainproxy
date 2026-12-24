@@ -1103,12 +1103,7 @@ fn matches_source_project(item: &Value, filter: Option<&str>) -> bool {
     src.contains(&needle) || name.contains(&needle)
 }
 
-pub fn inbox(
-    project: &Path,
-    clear: bool,
-    source_project: Option<&str>,
-    out: &crate::output::Out,
-) -> Result<(), Error> {
+pub fn inbox(project: &Path, clear: bool, source_project: Option<&str>, out: &crate::output::Out) -> Result<(), Error> {
     let store = brainproxy_core::store::Store::open(project)?;
     let mut state: Value = store
         .meta_get(INBOX_META_KEY)?
@@ -1146,8 +1141,7 @@ pub fn inbox(
         .filter(|it| matches_source_project(it, filter_clean))
         .map(|it| normalize_inbox_item(it, redact))
         .collect();
-    let inbox_mode =
-        if items.iter().any(|it| it["inbox_target_mode"] == "shared") { "shared" } else { "project" };
+    let inbox_mode = if items.iter().any(|it| it["inbox_target_mode"] == "shared") { "shared" } else { "project" };
     let count = items.len();
     let project_path = project.canonicalize().unwrap_or_else(|_| project.to_path_buf()).display().to_string();
     out.ok(
