@@ -334,7 +334,7 @@ fn handle_connection(
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
-    let rpc: Value = match serde_json::from_slice(&body) {
+    let rpc: Value = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
         _ => {
             return send_http(
