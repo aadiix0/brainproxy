@@ -895,8 +895,7 @@ fn redact_inbox_text(raw: &str) -> String {
         .expect("static inbox header redaction regex is valid")
     });
     let bearer_re = BEARER_RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
-            .expect("static bearer redaction regex is valid")
+        regex::Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}").expect("static bearer redaction regex is valid")
     });
     let jwt_re = JWT_RE.get_or_init(|| {
         regex::Regex::new(r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b")
