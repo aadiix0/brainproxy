@@ -871,8 +871,7 @@ pub fn inbox(project: &Path, clear: bool, out: &crate::output::Out) -> Result<()
         if let Some(obj) = state.as_object_mut() {
             obj.insert("items".into(), json!([]));
         }
-        let encoded = serde_json::to_string(&state)
-            .map_err(|e| Error::InvalidInput(format!("mcp inbox: {e}")))?;
+        let encoded = serde_json::to_string(&state).map_err(|e| Error::InvalidInput(format!("mcp inbox: {e}")))?;
         store.meta_set(INBOX_META_KEY, Some(&encoded))?;
         out.ok(json!({ "cleared": cleared }), || format!("cleared {cleared} MCP Inbox item(s)"));
         return Ok(());
@@ -880,9 +879,7 @@ pub fn inbox(project: &Path, clear: bool, out: &crate::output::Out) -> Result<()
     let items = state.get("items").cloned().unwrap_or_else(|| json!([]));
     let draft = state.get("draft").cloned().unwrap_or_else(|| json!({}));
     let count = items.as_array().map_or(0, Vec::len);
-    out.ok(json!({ "count": count, "items": items, "draft": draft }), || {
-        format!("{count} item(s) in MCP Inbox")
-    });
+    out.ok(json!({ "count": count, "items": items, "draft": draft }), || format!("{count} item(s) in MCP Inbox"));
     Ok(())
 }
 

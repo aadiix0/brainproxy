@@ -62,7 +62,7 @@ import {
   type McpToolDef,
   type McpToolGroupId,
   type McpTransport,
-} from "./mcp";
+} from "./mcpCatalog";
 
 function copyText(text: string): Promise<boolean> {
   if (typeof navigator === "undefined" || !navigator.clipboard) return Promise.resolve(false);

@@ -216,24 +216,14 @@ pub fn organiser(project: &Path, cmd: OrganiserCmd, out: &Out) -> Result<(), Err
             let store = Store::open(project)?;
             let mut state = load_organiser_state(&store)?;
             let (folder_id, created) = find_or_create_folder(&mut state, &name);
-            let encoded = serde_json::to_string(&state)
-                .map_err(|e| Error::InvalidInput(format!("organiser data: {e}")))?;
+            let encoded =
+                serde_json::to_string(&state).map_err(|e| Error::InvalidInput(format!("organiser data: {e}")))?;
             store.meta_set(DATA_KEY, Some(&encoded))?;
-            out.ok(
-                json!({ "folder_id": folder_id, "name": name.trim(), "created": created }),
-                || format!("Organiser folder {folder_id} ready"),
-            );
+            out.ok(json!({ "folder_id": folder_id, "name": name.trim(), "created": created }), || {
+                format!("Organiser folder {folder_id} ready")
+            });
         }
-        OrganiserCmd::Add {
-            folder,
-            url,
-            method,
-            raw_request,
-            raw_response,
-            color,
-            status,
-            notes,
-        } => {
+        OrganiserCmd::Add { folder, url, method, raw_request, raw_response, color, status, notes } => {
             let store = Store::open(project)?;
             let mut state = load_organiser_state(&store)?;
             let (folder_id, created_folder) = find_or_create_folder(&mut state, &folder);
@@ -261,8 +251,8 @@ pub fn organiser(project: &Path, cmd: OrganiserCmd, out: &Out) -> Result<(), Err
                     items.push(item);
                 }
             }
-            let encoded = serde_json::to_string(&state)
-                .map_err(|e| Error::InvalidInput(format!("organiser data: {e}")))?;
+            let encoded =
+                serde_json::to_string(&state).map_err(|e| Error::InvalidInput(format!("organiser data: {e}")))?;
             store.meta_set(DATA_KEY, Some(&encoded))?;
             out.ok(
                 json!({
@@ -275,12 +265,7 @@ pub fn organiser(project: &Path, cmd: OrganiserCmd, out: &Out) -> Result<(), Err
                 || format!("added Organiser item #{next_id} to {folder_id}"),
             );
         }
-        OrganiserCmd::Update {
-            item_id,
-            color,
-            status,
-            notes,
-        } => {
+        OrganiserCmd::Update { item_id, color, status, notes } => {
             let store = Store::open(project)?;
             let mut state = load_organiser_state(&store)?;
             let mut updated = false;
@@ -305,12 +290,10 @@ pub fn organiser(project: &Path, cmd: OrganiserCmd, out: &Out) -> Result<(), Err
             if !updated {
                 return Err(Error::NotFound(format!("Organiser item #{item_id} not found")));
             }
-            let encoded = serde_json::to_string(&state)
-                .map_err(|e| Error::InvalidInput(format!("organiser data: {e}")))?;
+            let encoded =
+                serde_json::to_string(&state).map_err(|e| Error::InvalidInput(format!("organiser data: {e}")))?;
             store.meta_set(DATA_KEY, Some(&encoded))?;
-            out.ok(json!({ "item_id": item_id, "updated": true }), || {
-                format!("updated Organiser item #{item_id}")
-            });
+            out.ok(json!({ "item_id": item_id, "updated": true }), || format!("updated Organiser item #{item_id}"));
         }
     }
     Ok(())

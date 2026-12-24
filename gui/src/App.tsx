@@ -19,7 +19,7 @@ import { OrganiserView } from "./views/Organiser.tsx";
 import { LoggerView } from "./views/Logger.tsx";
 import { SequencerView } from "./views/SequencerView";
 import { ParamMinerView } from "./views/ParamMiner";
-import { McpView } from "./views/Mcp";
+import { McpView } from "./views/Mcp.tsx";
 import { ParamMinerDialog } from "./views/ParamMinerDialog";
 import { loadSavedAttackConfig, saveAttackConfig } from "./views/paramMinerCatalog";
 import { PROXY_PORTS, proxyListen, savedProxyPort, startPorts, startProxy, stopOwned, stopProxy } from "./views/proxyPort";

@@ -10,7 +10,7 @@ import {
   normalizeMcpState,
   parseJsonArgs,
   validateServerBounds,
-} from "./mcp.ts";
+} from "./mcpCatalog.ts";
 
 test("MCP catalog covers all four groups with unique tool names", () => {
   const names = new Set(MCP_TOOLS.map((t) => t.name));
