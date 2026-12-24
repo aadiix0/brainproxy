@@ -48,6 +48,7 @@ import {
 } from "./views/scopeMatcher";
 import {
   DEFAULT_MCP_PROMPT_DRAFT,
+  computeInboxItemFingerprint,
   slugFolderId,
   type McpAgentBatch,
   type McpInboxInput,
@@ -286,6 +287,12 @@ interface State {
   /** Whether the MCP server is currently running/connected (gates Send to MCP context menu). */
   mcpConnected: boolean;
   setMcpConnected: (connected: boolean) => void;
+  /** Live client connection state: stopped, waiting (listening with no client), or connected. */
+  mcpConnectionStatus: "stopped" | "waiting" | "connected";
+  setMcpConnectionStatus: (status: "stopped" | "waiting" | "connected") => void;
+  /** Name of the most recently active connected AI client, if any. */
+  mcpActiveClient: string | null;
+  setMcpActiveClient: (name: string | null) => void;
   /** Shared MCP Inbox queue fed by right-click "Send to MCP / AI" across all views. */
   mcpInbox: McpInboxItem[];
   setMcpInbox: (f: (cur: McpInboxItem[]) => McpInboxItem[]) => void;
@@ -427,6 +434,8 @@ export function AppProvider({
   const [mcpConnected, setMcpConnected] = useState(true);
   const mcpConnectedRef = useRef(mcpConnected);
   mcpConnectedRef.current = mcpConnected;
+  const [mcpConnectionStatus, setMcpConnectionStatus] = useState<"stopped" | "waiting" | "connected">("waiting");
+  const [mcpActiveClient, setMcpActiveClient] = useState<string | null>(null);
   const mcpInboxStorageKey = `brainproxy.mcp_inbox.v1:${project || "_default"}`;
   const [mcpInbox, setMcpInboxState] = useState<McpInboxItem[]>([]);
   const mcpInboxRef = useRef<McpInboxItem[]>([]);
@@ -1285,23 +1294,34 @@ export function AppProvider({
       const list = Array.isArray(input) ? input : [input];
       if (list.length === 0) return;
       const now = new Date().toISOString();
-      const created: McpInboxItem[] = list.map((item) => ({
-        id: `mcp-in-${Date.now()}-${newKey()}`,
-        time: now,
-        sourceView: item.sourceView,
-        payloadMode: item.payloadMode,
-        method: item.method || (item.rawRequest?.split(/\s+/)[0]?.toUpperCase() || "GET"),
-        url: item.url,
-        statusCode: item.statusCode ?? null,
-        rawRequest: item.rawRequest,
-        rawResponse: item.rawResponse,
-        targetOrigin: item.targetOrigin,
-        historyId: item.historyId ?? null,
-        selected: true,
-        trimBody: false,
-        note: item.note,
-        publishedToAgent: false,
-      }));
+      const created: McpInboxItem[] = list.map((item) => {
+        const method = item.method || (item.rawRequest?.split(/\s+/)[0]?.toUpperCase() || "GET");
+        return {
+          id: `mcp-in-${Date.now()}-${newKey()}`,
+          fingerprint: computeInboxItemFingerprint({
+            method,
+            url: item.url,
+            rawRequest: item.rawRequest,
+            rawResponse: item.rawResponse,
+            note: item.note,
+            time: now,
+          }),
+          time: now,
+          sourceView: item.sourceView,
+          payloadMode: item.payloadMode,
+          method,
+          url: item.url,
+          statusCode: item.statusCode ?? null,
+          rawRequest: item.rawRequest,
+          rawResponse: item.rawResponse,
+          targetOrigin: item.targetOrigin,
+          historyId: item.historyId ?? null,
+          selected: true,
+          trimBody: false,
+          note: item.note,
+          publishedToAgent: false,
+        };
+      });
       setMcpInbox((cur) => [...created, ...cur]);
       pulseTab("mcp");
       const modeLabel =
@@ -1632,6 +1652,10 @@ export function AppProvider({
       setMcpPendingCount,
       mcpConnected,
       setMcpConnected,
+      mcpConnectionStatus,
+      setMcpConnectionStatus,
+      mcpActiveClient,
+      setMcpActiveClient,
       mcpInbox,
       setMcpInbox,
       sendToMcp,
@@ -1648,7 +1672,7 @@ export function AppProvider({
     }),
     [project, temp, saveAsWithTabs, flushReplayTabs, flushAllProjectData, cleanupBackupOnQuit, tab, setTab, glowingTabs, pulseTab, dashboardSub,
        repeater, setRepeater, replayFolders, setReplayFolders, replayActiveFolder, setReplayActiveFolder, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, setComparer, decoderInput, sendToDecoder, authAnalyzerInput, sendToAuthAnalyzer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, focusFinding, openFinding, feedOpen, feedTab, openFeed, feedEvents, recordFeedEvent, clearFeedEvents, backupConfig, backupPath, backupExists, backupRunning, backupProgressVisible, updateBackupConfig, runBackupNow, proxy, uiPrefs, uiPrefsLoaded, getTablePref, setTablePref, resetTablePref, getViewPref, setViewPref, targetScope, hasScopeRules, refreshTargetScope, isUrlInScope,
-       paramMinerModal, openParamMinerModal, closeParamMinerModal, paramMinerShowDialog, setParamMinerShowDialog, sendToParamMiner, paramMinerLaunchTrigger, triggerParamMinerLaunch, mcpPendingCount, mcpConnected, mcpInbox, setMcpInbox, sendToMcp, mcpPromptDraft, setMcpPromptDraft, mcpFocusInboxKey, openMcpInbox, mcpBatches, recordMcpBatch, undoMcpBatch, addReplayTabsInFolder, replayTabResponses, recordReplayTabResponse],
+       paramMinerModal, openParamMinerModal, closeParamMinerModal, paramMinerShowDialog, setParamMinerShowDialog, sendToParamMiner, paramMinerLaunchTrigger, triggerParamMinerLaunch, mcpPendingCount, mcpConnected, mcpConnectionStatus, mcpActiveClient, mcpInbox, setMcpInbox, sendToMcp, mcpPromptDraft, setMcpPromptDraft, mcpFocusInboxKey, openMcpInbox, mcpBatches, recordMcpBatch, undoMcpBatch, addReplayTabsInFolder, replayTabResponses, recordReplayTabResponse],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

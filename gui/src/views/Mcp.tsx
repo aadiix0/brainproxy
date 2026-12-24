@@ -13,7 +13,9 @@ import { useActions } from "../ui/useActions";
 import { McpInboxPanel } from "./McpInboxPanel";
 import {
   applyReplayEdit,
-  buildPromptBundle,
+  buildInboxListPayload,
+  deriveMcpConnectionState,
+  formatRelativeAge,
   matchesHistoryFilter,
   parseRawRequestMeta,
   parseSendResponseData,
@@ -278,9 +280,27 @@ export function McpView({ active: _active }: { active: boolean }) {
     app.setMcpPendingCount(pendingApprovals.length);
   }, [app, pendingApprovals.length]);
 
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 10_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const connection = useMemo(
+    () =>
+      deriveMcpConnectionState({
+        running: state.config.running,
+        logs: state.logs,
+        nowMs,
+      }),
+    [nowMs, state.config.running, state.logs],
+  );
+
   useEffect(() => {
     app.setMcpConnected(state.config.running);
-  }, [app, state.config.running]);
+    app.setMcpConnectionStatus(connection.status);
+    app.setMcpActiveClient(connection.activeClient?.name ?? null);
+  }, [app, connection.activeClient?.name, connection.status, state.config.running]);
 
   useEffect(() => {
     if (app.mcpFocusInboxKey > 0) setSub("inbox");
@@ -872,22 +892,14 @@ export function McpView({ active: _active }: { active: boolean }) {
       }
 
       if (tool.name === "mcp_inbox_list") {
-        const bundle = buildPromptBundle({
-          prompt: app.mcpPromptDraft.text,
-          items: app.mcpInbox,
-          redactSecrets: app.mcpPromptDraft.redactSecrets,
-          projectName: app.project,
-        });
         return finish({
           ok: true,
           command: tool.name,
-          data: {
-            count: app.mcpInbox.length,
-            redact_secrets: app.mcpPromptDraft.redactSecrets,
-            prompt: app.mcpPromptDraft.text,
-            tokens_est: bundle.tokens,
-            bundle_markdown: bundle.markdown,
-          },
+          data: buildInboxListPayload({
+            items: app.mcpInbox,
+            draft: app.mcpPromptDraft,
+            project: app.project,
+          }),
         });
       }
 
@@ -1129,12 +1141,11 @@ export function McpView({ active: _active }: { active: boolean }) {
           resDef.uri === "brainproxy://inbox"
             ? {
                 ok: true as const,
-                command: "mcp inbox list",
-                data: buildPromptBundle({
-                  prompt: app.mcpPromptDraft.text,
+                command: "mcp inbox-list",
+                data: buildInboxListPayload({
                   items: app.mcpInbox,
-                  redactSecrets: app.mcpPromptDraft.redactSecrets,
-                  projectName: app.project,
+                  draft: app.mcpPromptDraft,
+                  project: app.project,
                 }),
               }
             : await cli([...resDef.cliPath], { project: app.project });
@@ -1305,6 +1316,23 @@ export function McpView({ active: _active }: { active: boolean }) {
           <span className="mcp-chip mono">
             {state.config.running ? `${state.config.host}:${state.config.port}` : "stopped"}
           </span>
+          <span
+            className={`mcp-conn-pill ${connection.status}`}
+            title={
+              connection.status === "connected" && connection.activeClient
+                ? `Connection established with ${connection.activeClient.name} (last activity ${formatRelativeAge(connection.activeClient.lastSeenMs, nowMs)})`
+                : connection.status === "waiting"
+                  ? "Server is running and listening. Waiting for an AI client handshake or tool call."
+                  : "MCP server is stopped."
+            }
+          >
+            <span className={`mcp-conn-dot ${connection.status}`} aria-hidden />
+            <span>
+              {connection.status === "connected" && connection.activeClient
+                ? `Connection established · ${connection.activeClient.name}`
+                : connection.label}
+            </span>
+          </span>
           <span className="mcp-chip">{state.config.transport.toUpperCase()}</span>
           <span className="mcp-chip mono">v{state.config.protocolVersion}</span>
         </div>
@@ -1417,6 +1445,56 @@ export function McpView({ active: _active }: { active: boolean }) {
           <Split id="mcp-connect-split" dir="row" initial={0.42}>
             {/* Left: Server Settings & Endpoints */}
             <div className="mcp-panel-scroll">
+              <div className="mcp-card">
+                <div className="mcp-card-head">
+                  <strong>Active Client Sessions</strong>
+                  <span className={`mcp-conn-pill ${connection.status}`}>
+                    <span className={`mcp-conn-dot ${connection.status}`} aria-hidden />
+                    {connection.status === "connected"
+                      ? `${connection.clients.length} connected`
+                      : connection.status === "waiting"
+                        ? "Waiting for handshake"
+                        : "Server stopped"}
+                  </span>
+                </div>
+                {connection.clients.length === 0 ? (
+                  <div className="muted small">
+                    {state.config.running ? (
+                      <>
+                        No AI client has sent a handshake or tool call in the last 5 minutes. Point your custom bot at the endpoint below (or click <strong>Simulate Call</strong> above to preview how a live connection appears).
+                      </>
+                    ) : (
+                      "Start the MCP server to listen for client connections."
+                    )}
+                  </div>
+                ) : (
+                  <div className="mcp-clients-list">
+                    {connection.clients.map((c) => (
+                      <div key={c.name} className="mcp-client-row">
+                        <span className="mcp-conn-dot connected" aria-hidden />
+                        <strong className="small">{c.name}</strong>
+                        {c.handshakeSeen && <span className="mcp-tag ro">initialized</span>}
+                        <span className="muted small mono ellipsis grow">{c.lastTool}</span>
+                        <span className="muted small">{c.calls} call{c.calls === 1 ? "" : "s"}</span>
+                        <span className="muted small">{formatRelativeAge(c.lastSeenMs, nowMs)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="row gap">
+                  <button
+                    className="btn small"
+                    onClick={() => {
+                      const ping = `curl -sS -X POST ${endpoints.httpUrl} -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"${state.config.protocolVersion}","capabilities":{},"clientInfo":{"name":"custom-aibot","version":"1.0"}}}'`;
+                      void copyText(ping).then(() => flashCopied("ping", "Copied MCP initialize ping"));
+                    }}
+                  >
+                    {copiedTag === "ping" ? "Copied Ping" : "Copy Handshake Ping"}
+                  </button>
+                  <span className="muted small">Active window: 5 min</span>
+                </div>
+              </div>
+
               <div className="mcp-card">
                 <div className="mcp-card-head">
                   <strong>Endpoints</strong>

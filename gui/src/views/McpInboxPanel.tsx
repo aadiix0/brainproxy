@@ -367,8 +367,9 @@ export function McpInboxPanel(props: {
                 className="btn primary small"
                 disabled={selectedCount === 0 && !app.mcpPromptDraft.text.trim()}
                 onClick={handlePublish}
+                title="Saves checked items and prompt into project state (workspace.mcp_inbox) so an agent can pull them with mcp inbox-list. Does not push over HTTP."
               >
-                Publish to Connected Agent ({selectedCount})
+                Publish to Inbox Queue ({selectedCount})
               </button>
               <button
                 className="btn small"

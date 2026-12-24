@@ -433,7 +433,7 @@ fn annotations_resources_and_progress() {
     // Resources: schema and capabilities, read through the same CLI output.
     let list = m.request("resources/list", json!({}))["result"]["resources"].clone();
     let uris: Vec<&str> = list.as_array().unwrap().iter().map(|r| r["uri"].as_str().unwrap()).collect();
-    assert_eq!(uris, ["brainproxy://schema", "brainproxy://capabilities"]);
+    assert_eq!(uris, ["brainproxy://schema", "brainproxy://capabilities", "brainproxy://inbox"]);
     let r = m.request("resources/read", json!({"uri": "brainproxy://schema"}));
     let content = &r["result"]["contents"][0];
     assert_eq!(content["uri"], "brainproxy://schema");
@@ -2028,4 +2028,73 @@ fn an_agent_sends_with_its_own_environment_and_a_secret_the_server_offers() {
     ok(&mut m, "replay_tabs_save", json!({"append": true, "stdin": tab("«auth::env:agent:key»")}));
     let sql = "SELECT count(*) FROM history WHERE req_headers LIKE '%«auth::env:person:key»%'";
     ok(&mut m, "query", json!({"sql": sql}));
+}
+
+#[test]
+fn mcp_inbox_list_and_resource_return_normalized_items_without_clearing() {
+    let project = tmp_project("mcp-inbox");
+    let payload = json!({
+        "items": [
+            {
+                "id": "mcp-in-1",
+                "time": "2026-12-24T10:00:00Z",
+                "method": "GET",
+                "url": "https://example.test/api/profile",
+                "rawRequest": "GET /api/profile HTTP/1.1\r\nHost: example.test\r\nAuthorization: Bearer topsecret999\r\n\r\n",
+                "rawResponse": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"user\":\"alice\"}",
+            },
+            {
+                "method": "POST",
+                "url": "https://example.test/api/transfer",
+                "rawRequest": "POST /api/transfer HTTP/1.1\r\nHost: example.test\r\n\r\n{\"amount\":10}",
+                "rawResponse": "HTTP/1.1 403 Forbidden\r\n\r\ndenied",
+            }
+        ],
+        "draft": {
+            "text": "Check IDOR on these requests.",
+            "redactSecrets": true,
+        },
+        "batches": []
+    });
+    let mut set = std::process::Command::new(env!("CARGO_BIN_EXE_brainproxy"))
+        .args(["--format", "json", "--project"])
+        .arg(&project)
+        .args(["project", "state", "mcp_inbox", "--set"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        set.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+    }
+    let set_out = set.wait_with_output().unwrap();
+    assert!(set_out.status.success(), "{}", String::from_utf8_lossy(&set_out.stderr));
+
+    let mut m = Mcp::start(&project, &[]);
+    let tools = m.request("tools/list", json!({}))["result"]["tools"].clone();
+    let inbox_tool = tools.as_array().unwrap().iter().find(|t| t["name"] == "mcp_inbox_list").unwrap();
+    assert_eq!(inbox_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(inbox_tool["annotations"]["idempotentHint"], true);
+
+    let (err1, first) = m.call("mcp_inbox_list", json!({}));
+    let (err2, second) = m.call("mcp_inbox_list", json!({}));
+    assert!(!err1 && !err2, "{first} {second}");
+    assert_eq!(first["data"]["count"], 2);
+    assert_eq!(second["data"]["count"], 2);
+    assert_eq!(first["data"]["items"][0]["id"], "mcp-in-1");
+    assert_eq!(first["data"]["items"][0]["created_at"], "2026-12-24T10:00:00Z");
+    assert!(first["data"]["items"][0]["request"]["raw"].as_str().unwrap().contains("<REDACTED>"));
+    assert_eq!(first["data"]["items"][0]["response"]["status"], 200);
+    assert_eq!(first["data"]["items"][1]["id"], second["data"]["items"][1]["id"]);
+    assert!(first["data"]["items"][1]["id"].as_str().unwrap().starts_with("fp-"));
+    assert_eq!(first["data"]["items"][1]["fingerprint"], second["data"]["items"][1]["fingerprint"]);
+    assert_eq!(first["data"]["prompt_draft"]["text"], "Check IDOR on these requests.");
+    assert!(first["data"]["project_path"].as_str().unwrap().ends_with(".bpdb"));
+
+    let res = m.request("resources/read", json!({"uri": "brainproxy://inbox"}));
+    let env: Value = serde_json::from_str(res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(env["data"]["count"], 2);
+    assert_eq!(env["data"]["items"][0]["id"], "mcp-in-1");
 }

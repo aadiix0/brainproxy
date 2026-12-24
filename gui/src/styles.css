@@ -12181,3 +12181,90 @@ body.replay-dragging * {
   background: var(--accent);
   color: #fff;
 }
+
+/* MCP Live Client Connection Indicator */
+@keyframes mcpPulse {
+  0%, 100% { box-shadow: 0 0 0 2px oklch(0.72 0.16 160 / 0.28); }
+  50% { box-shadow: 0 0 0 5px oklch(0.72 0.16 160 / 0.08); }
+}
+
+.mcp-conn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.mcp-conn-pill.connected {
+  border-color: oklch(0.72 0.16 160 / 0.45);
+  background: oklch(0.72 0.16 160 / 0.12);
+  color: var(--ok);
+}
+
+.mcp-conn-pill.waiting {
+  border-color: oklch(0.72 0.17 50 / 0.4);
+  background: oklch(0.72 0.17 50 / 0.1);
+  color: var(--medium);
+}
+
+.mcp-conn-pill.stopped {
+  color: var(--muted);
+}
+
+.mcp-conn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--faint);
+}
+
+.mcp-conn-dot.connected {
+  background: var(--ok);
+  animation: mcpPulse 1.8s ease-in-out infinite;
+}
+
+.mcp-conn-dot.waiting {
+  background: var(--medium);
+}
+
+.mcp-nav-conn-dot {
+  margin-left: auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.mcp-nav-conn-dot.connected {
+  background: var(--ok);
+  animation: mcpPulse 1.8s ease-in-out infinite;
+}
+
+.mcp-nav-conn-dot.waiting {
+  background: var(--medium);
+}
+
+.mcp-clients-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mcp-client-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  font-size: 12px;
+}

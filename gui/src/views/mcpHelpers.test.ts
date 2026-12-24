@@ -198,3 +198,115 @@ test("matchesHistoryFilter filters by method, status/class, search, and origin",
   assert.equal(matchesHistoryFilter(entry, { search: "/public/" }), false);
   assert.equal(matchesHistoryFilter(entry, { origin: "gui" }), false);
 });
+
+import { deriveMcpConnectionState, formatRelativeAge } from "./mcpHelpers.ts";
+
+test("deriveMcpConnectionState distinguishes stopped, waiting, and connected clients without counting seed logs", () => {
+  const now = Date.parse("2026-12-24T02:00:00.000Z");
+  const stopped = deriveMcpConnectionState({
+    running: false,
+    logs: [{ id: "live-1", time: new Date(now - 5000).toISOString(), client: "MyBot", method: "initialize", toolOrUri: "mcp/handshake", status: "ok" }],
+    nowMs: now,
+  });
+  assert.equal(stopped.status, "stopped");
+  assert.equal(stopped.activeClient, null);
+
+  const seedOnly = deriveMcpConnectionState({
+    running: true,
+    logs: [
+      { id: "mcp-log-init-1", time: new Date(now - 10_000).toISOString(), client: "OpenCode", method: "initialize", toolOrUri: "mcp/handshake", status: "ok" },
+      { id: "live-tester", time: new Date(now - 5_000).toISOString(), client: "In-App Tester", method: "tools/call", toolOrUri: "proxy_status", status: "ok" },
+      { id: "mcp-pub-1", time: new Date(now - 2_000).toISOString(), client: "Operator", method: "notifications/inbox", toolOrUri: "brainproxy://inbox", status: "ok" },
+    ],
+    nowMs: now,
+  });
+  assert.equal(seedOnly.status, "waiting");
+  assert.equal(seedOnly.clients.length, 0);
+
+  const connected = deriveMcpConnectionState({
+    running: true,
+    logs: [
+      { id: "live-a", time: new Date(now - 60_000).toISOString(), client: "CustomAIBot", method: "initialize", toolOrUri: "mcp/handshake", status: "ok" },
+      { id: "live-b", time: new Date(now - 8_000).toISOString(), client: "CustomAIBot", method: "tools/call", toolOrUri: "history_list", status: "ok" },
+      { id: "live-stale", time: new Date(now - 10 * 60_000).toISOString(), client: "OldBot", method: "tools/call", toolOrUri: "proxy_status", status: "ok" },
+    ],
+    nowMs: now,
+  });
+  assert.equal(connected.status, "connected");
+  assert.equal(connected.activeClient?.name, "CustomAIBot");
+  assert.equal(connected.activeClient?.calls, 2);
+  assert.equal(connected.activeClient?.handshakeSeen, true);
+  assert.equal(connected.clients.length, 1);
+  assert.equal(formatRelativeAge(now - 8_000, now), "just now");
+  assert.equal(formatRelativeAge(now - 125_000, now), "2m ago");
+});
+
+import {
+  DEFAULT_MCP_PROMPT_DRAFT,
+  buildInboxListPayload,
+  computeInboxItemFingerprint,
+} from "./mcpHelpers.ts";
+
+test("buildInboxListPayload returns stable ids, fingerprints, masked request/response, draft, and project path without clearing", () => {
+  const rawReq = "POST /api/orders HTTP/1.1\r\nHost: example.test\r\nAuthorization: Bearer topsecret123\r\nCookie: sid=abc\r\n\r\n{\"id\":9}";
+  const rawRes = "HTTP/1.1 200 OK\r\nSet-Cookie: sid=xyz; HttpOnly\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
+  const items: McpInboxItem[] = [
+    {
+      id: "mcp-in-explicit",
+      time: "2026-12-24T10:00:00.000Z",
+      sourceView: "Proxy",
+      payloadMode: "both",
+      method: "POST",
+      url: "https://example.test/api/orders",
+      rawRequest: rawReq,
+      rawResponse: rawRes,
+      selected: true,
+      trimBody: false,
+      publishedToAgent: true,
+    },
+    {
+      id: "",
+      time: "2026-12-24T10:01:00.000Z",
+      sourceView: "Replay",
+      payloadMode: "both",
+      method: "GET",
+      url: "https://example.test/api/me",
+      rawRequest: "GET /api/me HTTP/1.1\r\nHost: example.test\r\n\r\n",
+      rawResponse: "HTTP/1.1 403 Forbidden\r\n\r\ndenied",
+      selected: true,
+      trimBody: false,
+      publishedToAgent: true,
+    },
+  ];
+  const draft = { ...DEFAULT_MCP_PROMPT_DRAFT, text: "Check IDOR", redactSecrets: true };
+  const first = buildInboxListPayload({ items, draft, project: "/tmp/demo.bpdb" });
+  const second = buildInboxListPayload({ items, draft, project: "/tmp/demo.bpdb" });
+
+  assert.equal(first.count, 2);
+  assert.equal(second.count, 2);
+  assert.equal(first.project, "/tmp/demo.bpdb");
+  assert.equal(first.project_path, "/tmp/demo.bpdb");
+  assert.equal(first.prompt_draft.text, "Check IDOR");
+  assert.equal(first.items[0].id, "mcp-in-explicit");
+  assert.equal(first.items[0].created_at, "2026-12-24T10:00:00.000Z");
+  assert.ok(first.items[0].request.raw.includes("Bearer <REDACTED>"));
+  assert.equal(first.items[0].request.raw.includes("topsecret123"), false);
+  assert.equal(first.items[0].request.body, "{\"id\":9}");
+  assert.equal(first.items[0].response.status, 200);
+  assert.ok(first.items[0].response.summary.includes("HTTP/1.1 200 OK"));
+  assert.ok(first.items[0].response.raw.includes("sid=<REDACTED>"));
+  assert.equal(first.items[1].id, second.items[1].id);
+  assert.ok(first.items[1].id.startsWith("fp-"));
+  assert.equal(
+    first.items[0].fingerprint,
+    computeInboxItemFingerprint({
+      method: "POST",
+      url: "https://example.test/api/orders",
+      rawRequest: rawReq,
+      rawResponse: rawRes,
+      note: "",
+      time: "2026-12-24T10:00:00.000Z",
+    }),
+  );
+  assert.equal(items.length, 2);
+});

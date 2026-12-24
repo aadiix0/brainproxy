@@ -577,7 +577,7 @@ export const MCP_TOOLS: readonly McpToolDef[] = [
   {
     name: "mcp_inbox_list",
     group: "proxy_replay",
-    cliPath: ["mcp", "inbox", "list"],
+    cliPath: ["mcp", "inbox-list"],
     summary: "Fetch requests, responses, and the live prompt sent via right-click Send to MCP / AI.",
     annotations: RO_UNTRUSTED,
     riskLevel: "low",
@@ -588,7 +588,7 @@ export const MCP_TOOLS: readonly McpToolDef[] = [
   {
     name: "mcp_inbox_clear",
     group: "proxy_replay",
-    cliPath: ["mcp", "inbox", "clear"],
+    cliPath: ["mcp", "inbox-clear"],
     summary: "Clear items currently queued in the MCP Inbox.",
     annotations: DESTRUCT,
     riskLevel: "low",
@@ -1269,7 +1269,7 @@ export const MCP_RESOURCES: readonly McpResourceDef[] = [
   },
   {
     uri: "brainproxy://inbox",
-    cliPath: ["mcp", "inbox", "list"],
+    cliPath: ["mcp", "inbox-list"],
     name: "MCP Inbox & Active Prompt",
     description: "Requests/responses sent via right-click Send to MCP / AI plus the operator's active prompt draft.",
     mimeType: "application/json",

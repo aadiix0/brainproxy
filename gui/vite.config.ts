@@ -9,6 +9,7 @@ import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { requestFileArg, withRequestFile } from "./src/requestFiles.ts";
 import { handleBridgeJsCli } from "./src/jsBridgeStore.ts";
+import { DEFAULT_MCP_PROMPT_DRAFT, buildInboxListPayload } from "./src/views/mcpHelpers.ts";
 
 // Dev-only bridge so the UI also runs in a plain browser (`npm run dev`): POST /api/cli runs
 // the brainproxy CLI the same way the Tauri `cli` command does. It answers only requests
@@ -701,7 +702,8 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
         return { ok: true, command: cmd, data: { cleared } };
       }
       const items = Array.isArray(cur.items) ? cur.items : [];
-      return { ok: true, command: cmd, data: { count: items.length, items, draft: cur.draft ?? {} } };
+      const draft = { ...DEFAULT_MCP_PROMPT_DRAFT, ...(cur.draft ?? {}) };
+      return { ok: true, command: cmd, data: buildInboxListPayload({ items, draft, project }) };
     }
     const running = sub2 !== "stop";
     return {

@@ -840,6 +840,12 @@ const RESOURCES: &[(&str, &str, &str, &str)] = &[
         "Every command, flag, exit code, and convention (output of `capabilities`).",
         "capabilities",
     ),
+    (
+        "brainproxy://inbox",
+        "inbox",
+        "Queued MCP Inbox items and active prompt draft (output of `mcp inbox-list`).",
+        "mcp inbox-list",
+    ),
 ];
 
 #[derive(clap::Subcommand)]
@@ -859,6 +865,171 @@ pub enum McpCmd {
 
 const INBOX_META_KEY: &str = "workspace.mcp_inbox";
 
+fn fnv1a64_hex(parts: &[&str]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            hash ^= 0x1fu64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        for b in part.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+fn redact_inbox_text(raw: &str) -> String {
+    use std::sync::OnceLock;
+    if raw.is_empty() {
+        return String::new();
+    }
+    static HEADER_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static BEARER_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static JWT_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let header_re = HEADER_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?im)^((?:proxy-)?authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-session-token|api-key)(\s*:\s*)(.+)$",
+        )
+        .expect("static inbox header redaction regex is valid")
+    });
+    let bearer_re = BEARER_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+            .expect("static bearer redaction regex is valid")
+    });
+    let jwt_re = JWT_RE.get_or_init(|| {
+        regex::Regex::new(r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b")
+            .expect("static jwt redaction regex is valid")
+    });
+
+    let step1 = header_re.replace_all(raw, |caps: &regex::Captures<'_>| {
+        let name = caps.get(1).map_or("", |m| m.as_str());
+        let sep = caps.get(2).map_or(": ", |m| m.as_str());
+        let val = caps.get(3).map_or("", |m| m.as_str());
+        let lower = name.to_ascii_lowercase();
+        if lower == "cookie" || lower == "set-cookie" {
+            let masked = val
+                .split(';')
+                .map(|part| {
+                    if let Some((k, _)) = part.split_once('=') {
+                        format!("{}=<REDACTED>", k.trim())
+                    } else if !part.trim().is_empty() {
+                        "<REDACTED>".to_string()
+                    } else {
+                        String::new()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("{name}{sep}{masked}")
+        } else if val.trim_start().get(..7).is_some_and(|p| p.eq_ignore_ascii_case("bearer ")) {
+            format!("{name}{sep}Bearer <REDACTED>")
+        } else {
+            format!("{name}{sep}<REDACTED>")
+        }
+    });
+    let step2 = bearer_re.replace_all(&step1, "${1}<REDACTED>");
+    jwt_re.replace_all(&step2, "<REDACTED_JWT>").into_owned()
+}
+
+fn split_http_head_body(raw: &str) -> (String, Vec<String>, String) {
+    if raw.is_empty() {
+        return (String::new(), Vec::new(), String::new());
+    }
+    let (head, body) = if let Some(pos) = raw.find("\r\n\r\n") {
+        (&raw[..pos], &raw[pos + 4..])
+    } else if let Some(pos) = raw.find("\n\n") {
+        (&raw[..pos], &raw[pos + 2..])
+    } else {
+        (raw, "")
+    };
+    let mut lines = head.lines();
+    let start_line = lines.next().unwrap_or_default().to_string();
+    let headers = lines.filter(|l| !l.is_empty()).map(String::from).collect();
+    (start_line, headers, body.to_string())
+}
+
+fn parse_status_code(start_line: &str, fallback: Option<u64>) -> Option<u64> {
+    if let Some(rest) = start_line.trim_start().strip_prefix("HTTP/") {
+        if let Some(code) = rest.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
+            if (100..=599).contains(&code) {
+                return Some(code);
+            }
+        }
+    }
+    fallback
+}
+
+fn normalize_inbox_item(item: &Value, redact: bool) -> Value {
+    let method = item.get("method").and_then(Value::as_str).unwrap_or("GET");
+    let url = item.get("url").and_then(Value::as_str).unwrap_or("");
+    let raw_req = item.get("rawRequest").or_else(|| item.get("raw_request")).and_then(Value::as_str).unwrap_or("");
+    let raw_res = item.get("rawResponse").or_else(|| item.get("raw_response")).and_then(Value::as_str).unwrap_or("");
+    let note = item.get("note").and_then(Value::as_str).unwrap_or("");
+    let created_at = item.get("created_at").or_else(|| item.get("time")).and_then(Value::as_str).unwrap_or("");
+
+    let computed_fp = fnv1a64_hex(&[method, url, raw_req, raw_res, note, created_at]);
+    let fingerprint = item
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map_or(computed_fp, String::from);
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(|| format!("fp-{fingerprint}"), String::from);
+
+    let out_req_raw = if redact { redact_inbox_text(raw_req) } else { raw_req.to_string() };
+    let out_res_raw = if redact { redact_inbox_text(raw_res) } else { raw_res.to_string() };
+    let (_, req_headers, req_body) = split_http_head_body(&out_req_raw);
+    let (res_start, res_headers, res_body) = split_http_head_body(&out_res_raw);
+    let status_fallback = item.get("statusCode").or_else(|| item.get("status")).and_then(Value::as_u64);
+    let status = parse_status_code(&res_start, status_fallback);
+    let res_summary = if out_res_raw.is_empty() && status.is_none() {
+        String::new()
+    } else if !res_start.is_empty() {
+        format!("{} · {} B", res_start.trim(), res_body.len())
+    } else if let Some(code) = status {
+        format!("{code} · {} B", res_body.len())
+    } else {
+        format!("{} B", res_body.len())
+    };
+
+    json!({
+        "id": id,
+        "fingerprint": fingerprint,
+        "created_at": created_at,
+        "time": created_at,
+        "sourceView": item.get("sourceView").cloned().unwrap_or(Value::Null),
+        "payloadMode": item.get("payloadMode").cloned().unwrap_or(Value::String("both".into())),
+        "method": method,
+        "url": url,
+        "statusCode": status,
+        "targetOrigin": item.get("targetOrigin").cloned().unwrap_or(Value::Null),
+        "historyId": item.get("historyId").cloned().unwrap_or(Value::Null),
+        "selected": item.get("selected").and_then(Value::as_bool).unwrap_or(true),
+        "trimBody": item.get("trimBody").and_then(Value::as_bool).unwrap_or(false),
+        "note": item.get("note").cloned().unwrap_or(Value::Null),
+        "publishedToAgent": item.get("publishedToAgent").and_then(Value::as_bool).unwrap_or(false),
+        "request": {
+            "method": method,
+            "url": url,
+            "headers": req_headers,
+            "body": req_body,
+            "raw": out_req_raw,
+        },
+        "response": {
+            "status": status,
+            "headers": res_headers,
+            "body": res_body,
+            "summary": res_summary,
+            "raw": out_res_raw,
+        },
+    })
+}
+
 pub fn inbox(project: &Path, clear: bool, out: &crate::output::Out) -> Result<(), Error> {
     let store = brainproxy_core::store::Store::open(project)?;
     let mut state: Value = store
@@ -876,10 +1047,24 @@ pub fn inbox(project: &Path, clear: bool, out: &crate::output::Out) -> Result<()
         out.ok(json!({ "cleared": cleared }), || format!("cleared {cleared} MCP Inbox item(s)"));
         return Ok(());
     }
-    let items = state.get("items").cloned().unwrap_or_else(|| json!([]));
     let draft = state.get("draft").cloned().unwrap_or_else(|| json!({}));
-    let count = items.as_array().map_or(0, Vec::len);
-    out.ok(json!({ "count": count, "items": items, "draft": draft }), || format!("{count} item(s) in MCP Inbox"));
+    let redact = draft.get("redactSecrets").and_then(Value::as_bool).unwrap_or(true);
+    let raw_items = state.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    let items: Vec<Value> = raw_items.iter().map(|it| normalize_inbox_item(it, redact)).collect();
+    let count = items.len();
+    let project_path = project.canonicalize().unwrap_or_else(|_| project.to_path_buf()).display().to_string();
+    out.ok(
+        json!({
+            "project": project_path,
+            "project_path": project_path,
+            "count": count,
+            "redacted": redact,
+            "draft": draft,
+            "prompt_draft": draft,
+            "items": items,
+        }),
+        || format!("{count} item(s) in MCP Inbox"),
+    );
     Ok(())
 }
 
@@ -1112,7 +1297,8 @@ impl Server {
         let not_found = if era == Era::Modern { -32602 } else { -32002 };
         let (_, _, _, command) =
             RESOURCES.iter().find(|r| r.0 == uri).ok_or_else(|| (not_found, format!("resource not found: {uri}")))?;
-        let result = self.run(command, &[command.to_string()], None, &AtomicBool::new(false), None);
+        let argv: Vec<String> = command.split_whitespace().map(String::from).collect();
+        let result = self.run(command, &argv, None, &AtomicBool::new(false), None);
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         if result["isError"] == true {
             return Err((-32603, format!("{command} failed: {text}")));
@@ -1935,5 +2121,34 @@ mod tests {
             }
             assert!(c.get_arguments().any(|a| a.get_id() == arg && repeatable(a)), "{path} {arg}");
         }
+    }
+
+    #[test]
+    fn inbox_normalization_adds_stable_id_fingerprint_and_redacts() {
+        let raw_item = json!({
+            "method": "POST",
+            "url": "https://example.test/api/orders",
+            "time": "2026-12-24T10:00:00Z",
+            "rawRequest": "POST /api/orders HTTP/1.1\r\nHost: example.test\r\nAuthorization: Bearer secret123456\r\nCookie: sid=abc; theme=dark\r\n\r\n{\"id\":7}",
+            "rawResponse": "HTTP/1.1 200 OK\r\nSet-Cookie: sid=xyz; HttpOnly\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}",
+        });
+        let a = normalize_inbox_item(&raw_item, true);
+        let b = normalize_inbox_item(&raw_item, true);
+        assert_eq!(a["id"], b["id"]);
+        assert_eq!(a["fingerprint"], b["fingerprint"]);
+        assert!(a["id"].as_str().unwrap().starts_with("fp-"));
+        assert_eq!(a["created_at"], "2026-12-24T10:00:00Z");
+        assert_eq!(a["request"]["method"], "POST");
+        assert_eq!(a["request"]["url"], "https://example.test/api/orders");
+        assert!(a["request"]["raw"].as_str().unwrap().contains("Bearer <REDACTED>"));
+        assert!(a["request"]["raw"].as_str().unwrap().contains("sid=<REDACTED>; theme=<REDACTED>"));
+        assert_eq!(a["request"]["body"], "{\"id\":7}");
+        assert_eq!(a["response"]["status"], 200);
+        assert!(a["response"]["summary"].as_str().unwrap().contains("HTTP/1.1 200 OK"));
+        assert!(a["response"]["raw"].as_str().unwrap().contains("sid=<REDACTED>"));
+        assert_eq!(a["response"]["body"], "{\"ok\":true}");
+
+        let unredacted = normalize_inbox_item(&raw_item, false);
+        assert!(unredacted["request"]["raw"].as_str().unwrap().contains("secret123456"));
     }
 }

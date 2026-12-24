@@ -518,13 +518,33 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         className={`nav-item${app.tab === t.id ? " on" : ""}${isGlowing ? " nav-glow" : ""}`}
         data-glow-seq={isGlowing ? glowSeq : undefined}
         onClick={() => app.setTab(t.id)}
-        title={collapsed ? withKey(t.label, key) : key || undefined}
+        title={
+          t.id === "mcp"
+            ? app.mcpConnectionStatus === "connected"
+              ? `MCP: Connection established (${app.mcpActiveClient ?? "client"})`
+              : app.mcpConnectionStatus === "waiting"
+                ? "MCP: Server running — waiting for client"
+                : "MCP: Server stopped"
+            : collapsed
+              ? withKey(t.label, key)
+              : key || undefined
+        }
       >
         <Icon name={t.icon} />
         <span className="nav-label">{t.label}</span>
         {t.id === "repeater" && app.repeater.length > 0 && <span className="count">{app.repeater.length}</span>}
         {t.id === "organiser" && app.organiser.items.length > 0 && <span className="count">{app.organiser.items.length}</span>}
         {t.id === "mcp" && app.mcpPendingCount > 0 && <span className="count mcp-nav-alert">{app.mcpPendingCount}</span>}
+        {t.id === "mcp" && app.mcpPendingCount === 0 && app.mcpConnectionStatus !== "stopped" && (
+          <span
+            className={`mcp-nav-conn-dot ${app.mcpConnectionStatus}`}
+            aria-label={
+              app.mcpConnectionStatus === "connected"
+                ? `Connected to ${app.mcpActiveClient ?? "MCP client"}`
+                : "Waiting for MCP client"
+            }
+          />
+        )}
       </button>
     );
   };

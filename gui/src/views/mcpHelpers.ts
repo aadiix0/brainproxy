@@ -5,6 +5,7 @@ export type McpPayloadMode = "request" | "response" | "both";
 
 export interface McpInboxItem {
   id: string;
+  fingerprint?: string;
   time: string;
   sourceView: string;
   payloadMode: McpPayloadMode;
@@ -160,6 +161,148 @@ export function formatInboxItemPayload(item: McpInboxItem, redact: boolean): str
 export function estimateTokens(text: string): number {
   if (!text) return 0;
   return Math.max(1, Math.ceil(text.length / 4));
+}
+
+const UTF8_ENCODER = new TextEncoder();
+
+/** Deterministic FNV-1a 64-bit hex fingerprint matching the Rust CLI implementation. */
+export function computeInboxItemFingerprint(parts: {
+  method?: string;
+  url?: string;
+  rawRequest?: string;
+  rawResponse?: string;
+  note?: string;
+  time?: string;
+}): string {
+  const fields = [
+    parts.method ?? "GET",
+    parts.url ?? "",
+    parts.rawRequest ?? "",
+    parts.rawResponse ?? "",
+    parts.note ?? "",
+    parts.time ?? "",
+  ];
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x0100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (let i = 0; i < fields.length; i += 1) {
+    if (i > 0) {
+      hash = ((hash ^ 0x1fn) * prime) & mask;
+    }
+    const bytes = UTF8_ENCODER.encode(fields[i]);
+    for (let j = 0; j < bytes.length; j += 1) {
+      hash = ((hash ^ BigInt(bytes[j])) * prime) & mask;
+    }
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+export function splitHttpMessage(raw: string): { startLine: string; headers: string[]; body: string } {
+  if (!raw) return { startLine: "", headers: [], body: "" };
+  const crlfIdx = raw.indexOf("\r\n\r\n");
+  const lfIdx = crlfIdx >= 0 ? -1 : raw.indexOf("\n\n");
+  const splitAt = crlfIdx >= 0 ? crlfIdx : lfIdx;
+  const sepLen = crlfIdx >= 0 ? 4 : lfIdx >= 0 ? 2 : 0;
+  const head = splitAt >= 0 ? raw.slice(0, splitAt) : raw;
+  const body = splitAt >= 0 ? raw.slice(splitAt + sepLen) : "";
+  const lines = head.split(/\r?\n/);
+  return {
+    startLine: lines[0] ?? "",
+    headers: lines.slice(1).filter((l) => l.length > 0),
+    body,
+  };
+}
+
+export function normalizeInboxListItem(item: Partial<McpInboxItem> & { created_at?: string }, redact: boolean) {
+  const method = item.method || "GET";
+  const url = item.url || "";
+  const rawReq = item.rawRequest ?? "";
+  const rawRes = item.rawResponse ?? "";
+  const note = item.note ?? "";
+  const createdAt = item.created_at || item.time || "";
+  const computedFp = computeInboxItemFingerprint({
+    method,
+    url,
+    rawRequest: rawReq,
+    rawResponse: rawRes,
+    note,
+    time: createdAt,
+  });
+  const fingerprint = item.fingerprint && item.fingerprint.trim() ? item.fingerprint : computedFp;
+  const id = item.id && item.id.trim() ? item.id : `fp-${fingerprint}`;
+  const outReqRaw = redact ? redactSecrets(rawReq) : rawReq;
+  const outResRaw = redact ? redactSecrets(rawRes) : rawRes;
+  const req = splitHttpMessage(outReqRaw);
+  const res = splitHttpMessage(outResRaw);
+  const status = extractStatusCode(res.startLine) ?? item.statusCode ?? null;
+  const summary =
+    !outResRaw && status === null
+      ? ""
+      : res.startLine
+        ? `${res.startLine.trim()} · ${res.body.length} B`
+        : status !== null
+          ? `${status} · ${res.body.length} B`
+          : `${res.body.length} B`;
+
+  return {
+    id,
+    fingerprint,
+    created_at: createdAt,
+    time: createdAt,
+    sourceView: item.sourceView ?? null,
+    payloadMode: item.payloadMode ?? "both",
+    method,
+    url,
+    statusCode: status,
+    targetOrigin: item.targetOrigin ?? null,
+    historyId: item.historyId ?? null,
+    selected: item.selected ?? true,
+    trimBody: item.trimBody ?? false,
+    note: item.note ?? null,
+    publishedToAgent: item.publishedToAgent ?? false,
+    request: {
+      method,
+      url,
+      headers: req.headers,
+      body: req.body,
+      raw: outReqRaw,
+    },
+    response: {
+      status,
+      headers: res.headers,
+      body: res.body,
+      summary,
+      raw: outResRaw,
+    },
+  };
+}
+
+export function buildInboxListPayload(params: {
+  items: readonly McpInboxItem[];
+  draft: McpPromptDraft;
+  project: string;
+}) {
+  const redact = params.draft.redactSecrets !== false;
+  const items = params.items.map((it) => normalizeInboxListItem(it, redact));
+  const bundle = buildPromptBundle({
+    prompt: params.draft.text,
+    items: params.items,
+    redactSecrets: redact,
+    projectName: params.project,
+  });
+  return {
+    project: params.project,
+    project_path: params.project,
+    count: items.length,
+    redacted: redact,
+    redact_secrets: redact,
+    prompt: params.draft.text,
+    draft: params.draft,
+    prompt_draft: params.draft,
+    tokens_est: bundle.tokens,
+    bundle_markdown: bundle.markdown,
+    items,
+  };
 }
 
 export function buildPromptBundle(params: {
@@ -413,4 +556,104 @@ export function matchesHistoryFilter(
     if (/^([1-5])xx$/.test(sc) && Math.floor(s / 100) !== Number(sc[0])) return false;
   }
   return true;
+}
+
+export type McpConnectionStatus = "stopped" | "waiting" | "connected";
+
+export interface McpConnectedClient {
+  name: string;
+  lastSeen: string;
+  lastSeenMs: number;
+  calls: number;
+  lastTool: string;
+  handshakeSeen: boolean;
+}
+
+export interface McpConnectionSummary {
+  status: McpConnectionStatus;
+  label: string;
+  activeClient: McpConnectedClient | null;
+  clients: McpConnectedClient[];
+}
+
+const SEED_LOG_IDS = new Set(["mcp-log-init-1", "mcp-log-init-2"]);
+const INTERNAL_CLIENTS = new Set(["In-App Tester", "Operator"]);
+
+export function formatRelativeAge(timestampMs: number, nowMs = Date.now()): string {
+  const diffSec = Math.max(0, Math.round((nowMs - timestampMs) / 1000));
+  if (diffSec < 10) return "just now";
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  return `${diffHr}h ago`;
+}
+
+/**
+ * Derives truthful live MCP client connection state from server running state
+ * and recent non-seeded client activity (handshakes or tool calls).
+ */
+export function deriveMcpConnectionState(params: {
+  running: boolean;
+  logs: readonly { id: string; time: string; client: string; method: string; toolOrUri: string; status: string }[];
+  nowMs?: number;
+  activeWindowMs?: number;
+}): McpConnectionSummary {
+  const nowMs = params.nowMs ?? Date.now();
+  const windowMs = params.activeWindowMs ?? 5 * 60_000;
+
+  if (!params.running) {
+    return {
+      status: "stopped",
+      label: "Stopped",
+      activeClient: null,
+      clients: [],
+    };
+  }
+
+  const byClient = new Map<string, McpConnectedClient>();
+  for (const log of params.logs) {
+    if (SEED_LOG_IDS.has(log.id)) continue;
+    if (INTERNAL_CLIENTS.has(log.client)) continue;
+    if (log.status === "denied") continue;
+    const ts = Date.parse(log.time);
+    if (!Number.isFinite(ts) || nowMs - ts > windowMs) continue;
+    const existing = byClient.get(log.client);
+    const isHandshake = log.method === "initialize" || log.toolOrUri === "mcp/handshake";
+    if (!existing) {
+      byClient.set(log.client, {
+        name: log.client,
+        lastSeen: log.time,
+        lastSeenMs: ts,
+        calls: 1,
+        lastTool: log.toolOrUri,
+        handshakeSeen: isHandshake,
+      });
+    } else {
+      existing.calls += 1;
+      existing.handshakeSeen = existing.handshakeSeen || isHandshake;
+      if (ts > existing.lastSeenMs) {
+        existing.lastSeenMs = ts;
+        existing.lastSeen = log.time;
+        existing.lastTool = log.toolOrUri;
+      }
+    }
+  }
+
+  const clients = Array.from(byClient.values()).sort((a, b) => b.lastSeenMs - a.lastSeenMs);
+  if (clients.length === 0) {
+    return {
+      status: "waiting",
+      label: "Waiting for client",
+      activeClient: null,
+      clients: [],
+    };
+  }
+
+  return {
+    status: "connected",
+    label: `Connected · ${clients[0].name}`,
+    activeClient: clients[0],
+    clients,
+  };
 }
