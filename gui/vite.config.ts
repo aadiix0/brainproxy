@@ -687,6 +687,89 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
   if (sub === "findings" && sub2 === "timeline") return { ok: true, command: cmd, data: { events: [] } };
   if (sub === "findings" && sub2 === "trail") return { ok: true, command: cmd, data: { agent_involved: false, requests_total: 0, reviewed_by: null, reviewed_at: null } };
 
+  if (sub === "mcp") {
+    if (sub2 === "inbox-list" || sub2 === "inbox-clear") {
+      let map = mockProjectState.get(project);
+      if (!map) {
+        map = new Map();
+        mockProjectState.set(project, map);
+      }
+      const cur = (map.get("mcp_inbox") as { items?: any[]; draft?: Record<string, unknown>; batches?: any[] } | undefined) ?? { items: [], draft: {}, batches: [] };
+      if (sub2 === "inbox-clear") {
+        const cleared = Array.isArray(cur.items) ? cur.items.length : 0;
+        map.set("mcp_inbox", { ...cur, items: [] });
+        return { ok: true, command: cmd, data: { cleared } };
+      }
+      const items = Array.isArray(cur.items) ? cur.items : [];
+      return { ok: true, command: cmd, data: { count: items.length, items, draft: cur.draft ?? {} } };
+    }
+    const running = sub2 !== "stop";
+    return {
+      ok: true,
+      command: cmd,
+      data: {
+        running,
+        action: sub2 || "status",
+        protocol_versions: ["2025-11-25", "2026-07-28"],
+        transports: ["stdio", "http"],
+      },
+    };
+  }
+  if (sub === "schema") {
+    return {
+      ok: true,
+      command: cmd,
+      data: {
+        tables: ["history", "findings", "issues", "ws_messages", "sse_events", "oob_interactions", "jobs", "scope_log"],
+        note: "Read-only SQLite schema exposed via brainproxy://schema",
+      },
+    };
+  }
+  if (sub === "capabilities") {
+    return {
+      ok: true,
+      command: cmd,
+      data: {
+        version: "0.11.0",
+        mcp: true,
+        transports: ["stdio", "http"],
+        exit_codes: { ok: 0, usage: 2, out_of_scope: 3, connect: 4 },
+      },
+    };
+  }
+  if (sub === "wordlists" && sub2 === "list") {
+    return {
+      ok: true,
+      command: cmd,
+      data: { wordlists: ["xss", "sqli", "nosqli", "ssti", "path-traversal", "command-injection", "parameters", "headers", "content-discovery"] },
+    };
+  }
+  if (sub === "codec" && (sub2 === "encode" || sub2 === "decode")) {
+    const codecIdx = args.indexOf("--codec");
+    const codec = codecIdx >= 0 ? String(args[codecIdx + 1] ?? "base64") : "base64";
+    const input = String(args[args.length - 1] ?? "");
+    let output = input;
+    if (codec === "base64") {
+      output = sub2 === "encode" ? Buffer.from(input, "utf8").toString("base64") : Buffer.from(input, "base64").toString("utf8");
+    } else if (codec === "hex") {
+      output = sub2 === "encode" ? Buffer.from(input, "utf8").toString("hex") : Buffer.from(input, "hex").toString("utf8");
+    } else if (codec === "url") {
+      output = sub2 === "encode" ? encodeURIComponent(input) : decodeURIComponent(input);
+    }
+    return { ok: true, command: cmd, data: { codec, operation: sub2, input, output } };
+  }
+  if (sub === "sequence" && sub2 === "analyze") {
+    const tokIdx = args.indexOf("--tokens");
+    const raw = tokIdx >= 0 ? String(args[tokIdx + 1] ?? "") : "";
+    const tokens = raw.split(/[\s,]+/).filter(Boolean);
+    const chars = new Set(tokens.join("")).size;
+    return { ok: true, command: cmd, data: { count: tokens.length, unique_chars: chars, estimated_bits_per_token: tokens.length ? Math.round(Math.log2(Math.max(2, chars)) * (tokens[0]?.length ?? 1)) : 0 } };
+  }
+  if (sub === "compare") {
+    const left = String(args[1] ?? "");
+    const right = String(args[2] ?? "");
+    return { ok: true, command: cmd, data: { left, right, identical: left === right, diff_summary: left === right ? "no differences" : "inputs differ" } };
+  }
   if (sub === "auth" && sub2 === "list") return { ok: true, command: cmd, data: { profiles: [] } };
   if (sub === "auth" && sub2 === "show") {
     return {
@@ -921,7 +1004,23 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
   }
   if (sub === "intercept") return { ok: true, command: cmd, data: { items: [] } };
 
+  if (sub === "ws" && sub2 === "messages") return { ok: true, command: cmd, data: { id: Number(sub3) || 1, messages: [] } };
+  if (sub === "ws" && sub2 === "send") {
+    const url = sub3 || "wss://example.test/socket";
+    const msg = flagValue(args, "--message") ?? "";
+    return { ok: true, command: cmd, data: { url, sent: msg, replies: [{ direction: "in", payload: JSON.stringify({ echo: msg, ok: true }) }] } };
+  }
   if (sub === "ws") return { ok: true, command: cmd, data: { items: [] } };
+  if (sub === "poc" && sub2 === "csrf") {
+    const hid = Number(sub3) || 1;
+    const html = `<!doctype html><html><body><h3>CSRF PoC (history #${hid})</h3><form action="https://example.test/action" method="POST"><input type="submit" value="Submit" /></form></body></html>`;
+    return { ok: true, command: cmd, data: { kind: "csrf", history_id: hid, html } };
+  }
+  if (sub === "poc" && sub2 === "clickjacking") {
+    const url = sub3 || "https://example.test/";
+    const html = `<!doctype html><html><body><iframe src="${url.replace(/"/g, "&quot;")}" width="800" height="600" style="opacity:0.5"></iframe></body></html>`;
+    return { ok: true, command: cmd, data: { kind: "clickjacking", url, html } };
+  }
   if (sub === "sse") return { ok: true, command: cmd, data: { items: [] } };
 
   if (sub === "fuzz" && sub2 === "status") return { ok: true, command: cmd, data: { run: { id: Number(sub3) || 0, state: "stopped", done: 0, total: 0, matched: 0, errors: 0 }, summary: null } };
@@ -1038,7 +1137,23 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
   }
 
   if (sub === "report-profile") return { ok: true, command: cmd, data: { profiles: [] } };
-  if (sub === "report-summary") return { ok: true, command: cmd, data: { summary: null } };
+  if (sub === "report-summary") {
+    let map = mockProjectState.get(project);
+    if (!map) {
+      map = new Map();
+      mockProjectState.set(project, map);
+    }
+    if (sub2 === "review") {
+      return { ok: false, command: cmd, error: { kind: "invalid_input", message: "report-summary review requires a human operator" } };
+    }
+    if (sub2 === "set") {
+      const text = flagValue(args, "--text") ?? stdinText ?? "";
+      const summary = { text, status: "draft", updated_at: new Date().toISOString() };
+      map.set("report_summary", summary);
+      return { ok: true, command: cmd, data: { saved: true, summary } };
+    }
+    return { ok: true, command: cmd, data: { summary: map.get("report_summary") ?? null } };
+  }
   if (sub === "report" && sub2 === "json") return { ok: true, command: cmd, data: { summary: { left_out: [] } } };
   if (sub === "report") return { ok: true, command: cmd, data: { content: "", total: 0, included: 0, truncated: false, redacted: 0 } };
 
@@ -1090,6 +1205,73 @@ function handleMockCli(args: string[], project = "", stdinText = "", requestFile
       } catch (e) {
         return { ok: false, command: cmd, error: { kind: "invalid_input", message: String(e) } };
       }
+    }
+    const ensureOrg = () => {
+      let state = mockOrganiser.get(project) as { v?: number; nextId?: number; activeCollectionId?: string; collections?: any[]; items?: any[] } | undefined;
+      if (!state || typeof state !== "object") {
+        state = { v: 1, nextId: 1, activeCollectionId: "inbox", collections: [{ id: "inbox", name: "Inbox" }], items: [] };
+        mockOrganiser.set(project, state);
+      }
+      if (!Array.isArray(state.collections)) state.collections = [{ id: "inbox", name: "Inbox" }];
+      if (!Array.isArray(state.items)) state.items = [];
+      if (typeof state.nextId !== "number") state.nextId = 1;
+      return state;
+    };
+    const ensureFolder = (state: ReturnType<typeof ensureOrg>, rawName: string) => {
+      const name = rawName.trim() || "AI Findings";
+      const found = state.collections!.find((c) => String(c.name || "").toLowerCase() === name.toLowerCase());
+      if (found) return { id: String(found.id), name: String(found.name), created: false };
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "folder";
+      const id = `mcp-${slug}`;
+      state.collections!.push({ id, name });
+      return { id, name, created: true };
+    };
+    if (sub2 === "folder-list") {
+      const state = ensureOrg();
+      const folders = state.collections!.map((c) => ({
+        id: c.id,
+        name: c.name,
+        count: state.items!.filter((i) => i.collectionId === c.id).length,
+      }));
+      return { ok: true, command: cmd, data: { folders } };
+    }
+    if (sub2 === "folder-create") {
+      const state = ensureOrg();
+      const name = flagValue(args, "--name") ?? "AI Findings";
+      const made = ensureFolder(state, name);
+      return { ok: true, command: cmd, data: { folder_id: made.id, name: made.name, created: made.created } };
+    }
+    if (sub2 === "add") {
+      const state = ensureOrg();
+      const folder = flagValue(args, "--folder") ?? "AI Findings";
+      const made = ensureFolder(state, folder);
+      const itemId = state.nextId!++;
+      state.items!.push({
+        id: itemId,
+        collectionId: made.id,
+        url: flagValue(args, "--url") ?? "https://example.test/",
+        method: (flagValue(args, "--method") ?? "GET").toUpperCase(),
+        rawRequest: flagValue(args, "--raw-request") ?? "",
+        rawResponse: flagValue(args, "--raw-response") ?? "",
+        color: (flagValue(args, "--color") ?? "none").toLowerCase(),
+        status: (flagValue(args, "--status") ?? "new").toLowerCase().replace(/\s+/g, "_"),
+        notes: flagValue(args, "--notes") ?? "",
+        tool: "MCP (cli)",
+      });
+      return { ok: true, command: cmd, data: { item_id: itemId, folder_id: made.id, folder: made.name, created_folder: made.created } };
+    }
+    if (sub2 === "update") {
+      const state = ensureOrg();
+      const itemId = Number(flagValue(args, "--item-id"));
+      const item = state.items!.find((i) => i.id === itemId);
+      if (!item) return { ok: false, command: cmd, error: { kind: "not_found", message: `Organiser item #${itemId} not found` } };
+      const c = flagValue(args, "--color");
+      const s = flagValue(args, "--status");
+      const n = flagValue(args, "--notes");
+      if (c != null) item.color = c.toLowerCase();
+      if (s != null) item.status = s.toLowerCase().replace(/\s+/g, "_");
+      if (n != null) item.notes = n;
+      return { ok: true, command: cmd, data: { item_id: itemId, updated: true } };
     }
   }
 

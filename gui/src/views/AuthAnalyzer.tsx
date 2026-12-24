@@ -3450,6 +3450,22 @@ function MessageTabsPane({
                     })
                 : undefined,
               organiserCollections: app.organiser.collections,
+              mcpConnected: app.mcpConnected,
+              mcpHasResponse: Boolean(respRaw),
+              onSendToMcp: reqRaw
+                ? (mode) =>
+                    app.sendToMcp({
+                      sourceView: sessObj ? `Auth Analyzer (${sessObj.name})` : "Auth Analyzer",
+                      payloadMode: mode,
+                      method: row.method,
+                      url: row.url,
+                      statusCode: validTab === "original" ? row.originalStatus : sessResult?.status ?? null,
+                      rawRequest: reqRaw,
+                      rawResponse: respRaw,
+                      targetOrigin: originOf(row.url),
+                      historyId: row.historyId ?? undefined,
+                    })
+                : undefined,
               onSendToFuzzer:
                 !isResponse && reqRaw
                   ? () => app.sendToFuzzer({ target: originOf(row.url), raw: reqRaw })

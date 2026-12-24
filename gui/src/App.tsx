@@ -19,6 +19,7 @@ import { OrganiserView } from "./views/Organiser.tsx";
 import { LoggerView } from "./views/Logger.tsx";
 import { SequencerView } from "./views/SequencerView";
 import { ParamMinerView } from "./views/ParamMiner";
+import { McpView } from "./views/Mcp";
 import { ParamMinerDialog } from "./views/ParamMinerDialog";
 import { loadSavedAttackConfig, saveAttackConfig } from "./views/paramMinerCatalog";
 import { PROXY_PORTS, proxyListen, savedProxyPort, startPorts, startProxy, stopOwned, stopProxy } from "./views/proxyPort";
@@ -523,6 +524,7 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         <span className="nav-label">{t.label}</span>
         {t.id === "repeater" && app.repeater.length > 0 && <span className="count">{app.repeater.length}</span>}
         {t.id === "organiser" && app.organiser.items.length > 0 && <span className="count">{app.organiser.items.length}</span>}
+        {t.id === "mcp" && app.mcpPendingCount > 0 && <span className="count mcp-nav-alert">{app.mcpPendingCount}</span>}
       </button>
     );
   };
@@ -715,6 +717,9 @@ function Shell({ onClose, onOpen, toggleTheme }: { onClose: () => Promise<void>;
         </div>
         <div hidden={app.tab !== "workflow"} className="view-slot">
           <Boundary><WorkflowsView active={app.tab === "workflow"} /></Boundary>
+        </div>
+        <div hidden={app.tab !== "mcp"} className="view-slot">
+          <Boundary><McpView active={app.tab === "mcp"} /></Boundary>
         </div>
         <div hidden={app.tab !== "decoder"} className="view-slot">
           <Boundary><DecoderView /></Boundary>

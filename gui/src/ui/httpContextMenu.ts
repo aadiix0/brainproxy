@@ -22,6 +22,10 @@ export interface MessageContextMenuOptions {
   onSendToReplay?: () => void;
   onSendToOrganiser?: (collectionId?: string) => void;
   organiserCollections?: ContextCollection[];
+  onSendToMcp?: (mode: "request" | "response" | "both") => void;
+  mcpConnected?: boolean;
+  mcpHasResponse?: boolean;
+  mcpCount?: number;
   onSendToFuzzer?: () => void;
   onSendToAuthAnalyzer?: () => void;
   onSendToParamMiner?: (mode: ParamMinerMode) => void;
@@ -162,6 +166,35 @@ export function buildMessageContextMenu(opts: MessageContextMenuOptions): MenuEn
         children: [
           { label: "Inbox (default)", action: () => sendOrg("inbox") },
           ...customCols.map((c) => ({ label: c.name, action: () => sendOrg(c.id) })),
+        ],
+      });
+    }
+  }
+  if (opts.onSendToMcp) {
+    const sendMcp = opts.onSendToMcp;
+    const connected = opts.mcpConnected !== false;
+    const hasResp = opts.mcpHasResponse !== false;
+    const label = opts.mcpCount && opts.mcpCount > 1 ? `Send to MCP / AI (${opts.mcpCount})` : "Send to MCP / AI";
+    if (!connected) {
+      topSendItems.push({
+        label,
+        tag: "MCP",
+        disabled: true,
+        hint: "MCP server is stopped — start it under Results › MCP",
+      });
+    } else {
+      topSendItems.push({
+        label,
+        tag: "MCP",
+        children: [
+          { label: "Request only", action: () => sendMcp("request") },
+          {
+            label: "Response only",
+            disabled: !hasResp,
+            hint: hasResp ? undefined : "No response recorded yet",
+            action: () => sendMcp("response"),
+          },
+          { label: "Request + Response", action: () => sendMcp("both") },
         ],
       });
     }

@@ -939,6 +939,28 @@ function History({
         ),
       onSendToOrganiser: sendOrg,
       organiserCollections: app.organiser.collections,
+      mcpConnected: app.mcpConnected,
+      mcpCount: targetIds.length,
+      mcpHasResponse: targetIds.length > 1 || r.status != null,
+      onSendToMcp: (mode) => {
+        void Promise.all(
+          targetIds.map((id) =>
+            historyRequest(id).then(({ raw, entry }) => ({
+              sourceView: "Proxy",
+              payloadMode: mode,
+              method: entry.entry.method,
+              url: entry.url,
+              statusCode: entry.response?.status ?? null,
+              rawRequest: raw,
+              rawResponse: rawResponse(entry),
+              targetOrigin: originOf(entry.url),
+              historyId: id,
+            })),
+          ),
+        )
+          .then((items) => app.sendToMcp(items))
+          .catch((e: Error) => app.toast(e.message, "error"));
+      },
       onSendToFuzzer: () => handoff(r.id, app.sendToFuzzer),
       onSendToAuthAnalyzer: () => app.sendToAuthAnalyzer(r.id),
       onSendToParamMiner: (mode) => handoff(r.id, (h) => app.sendToParamMiner(mode, h)),
@@ -1078,6 +1100,22 @@ function History({
       },
       onSendToAuthAnalyzer: () => app.sendToAuthAnalyzer(activeRow.id),
       onSendToParamMiner: (mode) => handoff(activeRow.id, (h) => app.sendToParamMiner(mode, h)),
+      mcpConnected: app.mcpConnected,
+      mcpHasResponse: activeRow.status != null,
+      onSendToMcp: (mode) =>
+        handoff(activeRow.id, (h) =>
+          app.sendToMcp({
+            sourceView: "Proxy",
+            payloadMode: mode,
+            method: activeRow.method,
+            url: activeRow.url,
+            statusCode: activeRow.status ?? h.entry.response?.status ?? null,
+            rawRequest: h.raw,
+            rawResponse: rawResponse(h.entry),
+            targetOrigin: h.target,
+            historyId: activeRow.id,
+          }),
+        ),
       onSendToOrganiser: (collectionId) =>
         handoff(activeRow.id, (h) =>
           app.sendToOrganiser({

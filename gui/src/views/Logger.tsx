@@ -673,6 +673,19 @@ export function LoggerView({ active }: { active: boolean }) {
     return buildMessageContextMenu({
       isResponse,
       organiserCollections: app.organiser.collections,
+      mcpConnected: app.mcpConnected,
+      mcpHasResponse: Boolean(selectedEntry.rawResponse),
+      onSendToMcp: (mode) =>
+        app.sendToMcp({
+          sourceView: "Logger",
+          payloadMode: mode,
+          method: selectedEntry.method,
+          url: selectedEntry.url,
+          statusCode: selectedEntry.status || null,
+          rawRequest: selectedEntry.rawRequest,
+          rawResponse: selectedEntry.rawResponse,
+          targetOrigin,
+        }),
       onSendToReplay: () =>
         app.sendToRepeater({
           raw: selectedEntry.rawRequest,

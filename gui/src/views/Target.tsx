@@ -1252,6 +1252,24 @@ function SiteMap({
       onSendToAuthAnalyzer: () => app.sendToAuthAnalyzer(selRow.id),
       onSendToOrganiser: (colId) => toOrganiser(selRow.id, colId),
       organiserCollections: app.organiser.collections,
+      mcpConnected: app.mcpConnected,
+      mcpHasResponse: selRow.status != null,
+      onSendToMcp: (mode) =>
+        historyRequest(selRow.id)
+          .then(({ raw, entry: e }) =>
+            app.sendToMcp({
+              sourceView: "Site Map",
+              payloadMode: mode,
+              method: e.entry.method,
+              url: e.url,
+              statusCode: e.response?.status ?? null,
+              rawRequest: raw,
+              rawResponse: rawResponse(e),
+              targetOrigin: originOf(e.url),
+              historyId: selRow.id,
+            }),
+          )
+          .catch((e: Error) => app.toast(e.message, "error")),
       onSendToFuzzer: () =>
         historyRequest(selRow.id)
           .then(({ raw, binary, entry: e }) => app.sendToFuzzer({ raw, binary, target: originOf(e.url) }))

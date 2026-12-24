@@ -281,3 +281,45 @@ test("buildMessageContextMenu includes Param Miner cascading submenu with all 16
   (paramMiner.children[0] as MenuItem).action?.();
   assert.deepEqual(chosenModes, ["Guess headers"]);
 });
+
+test("buildMessageContextMenu exposes Send to MCP / AI with payload options and offline disabled state", () => {
+  const sent: string[] = [];
+  const onlineItems = buildMessageContextMenu({
+    isResponse: false,
+    onSendToReplay: () => {},
+    mcpConnected: true,
+    mcpHasResponse: false,
+    mcpCount: 3,
+    onSendToMcp: (mode) => sent.push(mode),
+  });
+
+  const sendTo = findItem(onlineItems, "Send to");
+  assert.ok(sendTo?.children);
+  const mcpItem = findItem(sendTo.children, "Send to MCP / AI (3)");
+  assert.ok(mcpItem);
+  assert.ok(!mcpItem.disabled);
+  assert.equal(mcpItem.tag, "MCP");
+  assert.deepEqual(labelsOf(mcpItem.children ?? []), [
+    "Request only",
+    "Response only",
+    "Request + Response",
+  ]);
+  const resOnly = findItem(mcpItem.children ?? [], "Response only");
+  assert.equal(resOnly?.disabled, true);
+  findItem(mcpItem.children ?? [], "Request only")?.action?.();
+  findItem(mcpItem.children ?? [], "Request + Response")?.action?.();
+  assert.deepEqual(sent, ["request", "both"]);
+
+  const offlineItems = buildMessageContextMenu({
+    isResponse: false,
+    onSendToReplay: () => {},
+    mcpConnected: false,
+    mcpHasResponse: true,
+    onSendToMcp: () => {},
+  });
+  const offlineMcp = findItem(findItem(offlineItems, "Send to")?.children ?? [], "Send to MCP / AI");
+  assert.ok(offlineMcp);
+  assert.equal(offlineMcp.disabled, true);
+  assert.equal(offlineMcp.hint, "MCP server is stopped — start it under Results › MCP");
+});
+

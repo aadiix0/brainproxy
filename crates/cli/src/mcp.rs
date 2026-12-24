@@ -595,6 +595,10 @@ const HINTS: &[(&str, Hints)] = &[
     ("auth-analyzer save-rows", REPLACE),
     ("organiser show", READ),
     ("organiser save", REPLACE),
+    ("organiser folder-list", READ),
+    ("organiser folder-create", ADD),
+    ("organiser add", ADD),
+    ("organiser update", SET),
     ("js scan", ADD),
     ("js summary", READ),
     ("js endpoints", READ),
@@ -818,6 +822,8 @@ const HINTS: &[(&str, Hints)] = &[
     ("encode", READ),
     ("decode", READ),
     ("hash", READ),
+    ("mcp inbox-list", READ),
+    ("mcp inbox-clear", REPLACE),
 ];
 
 /// Read-only resources: (URI, name, description, command whose JSON output is the content).
@@ -845,6 +851,39 @@ pub enum McpCmd {
         is set when the exit code is not 0. Calls run concurrently and can be cancelled \
         (notifications/cancelled); use --background and job_wait for long work. See docs/MCP.md.")]
     Serve(ServeArgs),
+    /// List requests/responses and prompt draft queued in the MCP Inbox.
+    InboxList,
+    /// Clear queued items from the MCP Inbox while preserving saved prompt templates.
+    InboxClear,
+}
+
+const INBOX_META_KEY: &str = "workspace.mcp_inbox";
+
+pub fn inbox(project: &Path, clear: bool, out: &crate::output::Out) -> Result<(), Error> {
+    let store = brainproxy_core::store::Store::open(project)?;
+    let mut state: Value = store
+        .meta_get(INBOX_META_KEY)?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &Value| v.is_object())
+        .unwrap_or_else(|| json!({ "items": [], "draft": {}, "batches": [] }));
+    if clear {
+        let cleared = state.get("items").and_then(Value::as_array).map_or(0, Vec::len);
+        if let Some(obj) = state.as_object_mut() {
+            obj.insert("items".into(), json!([]));
+        }
+        let encoded = serde_json::to_string(&state)
+            .map_err(|e| Error::InvalidInput(format!("mcp inbox: {e}")))?;
+        store.meta_set(INBOX_META_KEY, Some(&encoded))?;
+        out.ok(json!({ "cleared": cleared }), || format!("cleared {cleared} MCP Inbox item(s)"));
+        return Ok(());
+    }
+    let items = state.get("items").cloned().unwrap_or_else(|| json!([]));
+    let draft = state.get("draft").cloned().unwrap_or_else(|| json!({}));
+    let count = items.as_array().map_or(0, Vec::len);
+    out.ok(json!({ "count": count, "items": items, "draft": draft }), || {
+        format!("{count} item(s) in MCP Inbox")
+    });
+    Ok(())
 }
 
 #[derive(clap::Args)]

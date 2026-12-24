@@ -46,6 +46,14 @@ import {
   normalizeTargetScope,
   type TargetScopeData,
 } from "./views/scopeMatcher";
+import {
+  DEFAULT_MCP_PROMPT_DRAFT,
+  slugFolderId,
+  type McpAgentBatch,
+  type McpInboxInput,
+  type McpInboxItem,
+  type McpPromptDraft,
+} from "./views/mcpHelpers.ts";
 
 export interface BackupConfig {
   enabled: boolean;
@@ -81,6 +89,7 @@ export type Tab =
   | "findings"
   | "oob"
   | "workflow"
+  | "mcp"
   | "decoder"
   | "comparer"
   | "sequencer"
@@ -128,6 +137,21 @@ export interface RepeaterTab extends Handoff {
   wsWait?: number;
   wsUntil?: string;
   historyId?: number | null;
+}
+
+/** Live response fetched by MCP replay_send / replay_share_batch so Replay tab panes show it immediately. */
+export interface McpReplayTabResponse {
+  timestamp: number;
+  url: string;
+  status: number;
+  reason?: string;
+  headers: string[];
+  body: string;
+  duration_ms: number;
+  historyId?: number | null;
+  rawRequest: string;
+  target: string;
+  error?: string | null;
 }
 
 interface Toast {
@@ -256,6 +280,34 @@ interface State {
   hasScopeRules: boolean;
   refreshTargetScope: () => Promise<void>;
   isUrlInScope: (urlOrHost: string) => boolean;
+  /** Live pending MCP approval count displayed as a sidebar badge. */
+  mcpPendingCount: number;
+  setMcpPendingCount: (count: number) => void;
+  /** Whether the MCP server is currently running/connected (gates Send to MCP context menu). */
+  mcpConnected: boolean;
+  setMcpConnected: (connected: boolean) => void;
+  /** Shared MCP Inbox queue fed by right-click "Send to MCP / AI" across all views. */
+  mcpInbox: McpInboxItem[];
+  setMcpInbox: (f: (cur: McpInboxItem[]) => McpInboxItem[]) => void;
+  sendToMcp: (input: McpInboxInput | McpInboxInput[]) => void;
+  /** Shared live prompt composer state for MCP › Inbox. */
+  mcpPromptDraft: McpPromptDraft;
+  setMcpPromptDraft: (f: (cur: McpPromptDraft) => McpPromptDraft) => void;
+  /** Signal counter telling McpView to switch directly to the Inbox sub-tab. */
+  mcpFocusInboxKey: number;
+  openMcpInbox: () => void;
+  /** Agent-created Replay / Organiser folder batches supporting one-click Undo. */
+  mcpBatches: McpAgentBatch[];
+  recordMcpBatch: (batch: McpAgentBatch) => void;
+  undoMcpBatch: (batchId: string) => void;
+  /** Adds request tabs into a Replay folder (find-or-create) with unique tab keys. */
+  addReplayTabsInFolder: (
+    folderName: string,
+    tabs: Omit<RepeaterTab, "key" | "folder">[],
+  ) => { folderId: string; folderName: string; createdFolder: boolean; tabKeys: number[] };
+  /** Latest live responses written back into Replay tabs from MCP replay_send. */
+  replayTabResponses: Record<number, McpReplayTabResponse>;
+  recordReplayTabResponse: (tabKey: number, resp: McpReplayTabResponse) => void;
 }
 
 const Ctx = createContext<State | null>(null);
@@ -371,6 +423,20 @@ export function AppProvider({
   const [targetScope, setTargetScope] = useState<TargetScopeData>(() => ({ ...EMPTY_TARGET_SCOPE }));
   const targetScopeRef = useRef<TargetScopeData>(targetScope);
   targetScopeRef.current = targetScope;
+  const [mcpPendingCount, setMcpPendingCount] = useState(0);
+  const [mcpConnected, setMcpConnected] = useState(true);
+  const mcpConnectedRef = useRef(mcpConnected);
+  mcpConnectedRef.current = mcpConnected;
+  const mcpInboxStorageKey = `brainproxy.mcp_inbox.v1:${project || "_default"}`;
+  const [mcpInbox, setMcpInboxState] = useState<McpInboxItem[]>([]);
+  const mcpInboxRef = useRef<McpInboxItem[]>([]);
+  const [mcpPromptDraft, setMcpPromptDraftState] = useState<McpPromptDraft>(DEFAULT_MCP_PROMPT_DRAFT);
+  const mcpPromptDraftRef = useRef<McpPromptDraft>(DEFAULT_MCP_PROMPT_DRAFT);
+  const [mcpBatches, setMcpBatchesState] = useState<McpAgentBatch[]>([]);
+  const mcpBatchesRef = useRef<McpAgentBatch[]>([]);
+  const [mcpFocusInboxKey, setMcpFocusInboxKey] = useState(0);
+  const mcpInboxLoadedRef = useRef(false);
+  const [replayTabResponses, setReplayTabResponses] = useState<Record<number, McpReplayTabResponse>>({});
   // Mutated in place: the views read it when they act, nothing renders from it.
   const proxy = useRef(proxyControl()).current;
   // Keys of tabs and toasts, from 1 in each project. Replay keeps sends in flight and results
@@ -1118,6 +1184,227 @@ export function AppProvider({
     [pulseTab, setOrganiser, setTab, toast],
   );
 
+  const persistMcpInboxNow = useCallback(
+    (items: McpInboxItem[], draft: McpPromptDraft, batches: McpAgentBatch[]) => {
+      const payload = { items, draft, batches };
+      try {
+        localStorage.setItem(mcpInboxStorageKey, JSON.stringify(payload));
+      } catch {}
+      return run(["project", "state", "mcp_inbox", "--set"], { project, stdin: JSON.stringify(payload) }).catch(() => {});
+    },
+    [mcpInboxStorageKey, project],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    mcpInboxLoadedRef.current = false;
+    const apply = (data: { items?: unknown; draft?: unknown; batches?: unknown }) => {
+      if (Array.isArray(data.items)) {
+        mcpInboxRef.current = data.items as McpInboxItem[];
+        setMcpInboxState(mcpInboxRef.current);
+      }
+      if (data.draft && typeof data.draft === "object") {
+        mcpPromptDraftRef.current = { ...DEFAULT_MCP_PROMPT_DRAFT, ...(data.draft as Partial<McpPromptDraft>) };
+        setMcpPromptDraftState(mcpPromptDraftRef.current);
+      }
+      if (Array.isArray(data.batches)) {
+        mcpBatchesRef.current = data.batches as McpAgentBatch[];
+        setMcpBatchesState(mcpBatchesRef.current);
+      }
+    };
+    run<{ present?: boolean; data?: { items?: unknown; draft?: unknown; batches?: unknown } }>(
+      ["project", "state", "mcp_inbox"],
+      { project },
+    )
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.present && res.data) {
+          apply(res.data);
+        } else {
+          try {
+            const raw = localStorage.getItem(mcpInboxStorageKey);
+            if (raw) apply(JSON.parse(raw));
+          } catch {}
+        }
+        mcpInboxLoadedRef.current = true;
+      })
+      .catch(() => {
+        if (cancelled) return;
+        try {
+          const raw = localStorage.getItem(mcpInboxStorageKey);
+          if (raw) apply(JSON.parse(raw));
+        } catch {}
+        mcpInboxLoadedRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mcpInboxStorageKey, project]);
+
+  const setMcpInbox = useCallback(
+    (f: (cur: McpInboxItem[]) => McpInboxItem[]) => {
+      const next = f(mcpInboxRef.current).slice(0, 120);
+      mcpInboxRef.current = next;
+      setMcpInboxState(next);
+      void persistMcpInboxNow(next, mcpPromptDraftRef.current, mcpBatchesRef.current);
+    },
+    [persistMcpInboxNow],
+  );
+
+  const setMcpPromptDraft = useCallback(
+    (f: (cur: McpPromptDraft) => McpPromptDraft) => {
+      const next = f(mcpPromptDraftRef.current);
+      mcpPromptDraftRef.current = next;
+      setMcpPromptDraftState(next);
+      void persistMcpInboxNow(mcpInboxRef.current, next, mcpBatchesRef.current);
+    },
+    [persistMcpInboxNow],
+  );
+
+  const recordMcpBatch = useCallback(
+    (batch: McpAgentBatch) => {
+      const next = [batch, ...mcpBatchesRef.current].slice(0, 40);
+      mcpBatchesRef.current = next;
+      setMcpBatchesState(next);
+      void persistMcpInboxNow(mcpInboxRef.current, mcpPromptDraftRef.current, next);
+    },
+    [persistMcpInboxNow],
+  );
+
+  const openMcpInbox = useCallback(() => {
+    setMcpFocusInboxKey((k) => k + 1);
+    setTab("mcp");
+  }, [setTab]);
+
+  const sendToMcp = useCallback(
+    (input: McpInboxInput | McpInboxInput[]) => {
+      if (!mcpConnectedRef.current) {
+        toast("MCP server is stopped — start it under Results › MCP first.", "error", () => setTab("mcp"));
+        return;
+      }
+      const list = Array.isArray(input) ? input : [input];
+      if (list.length === 0) return;
+      const now = new Date().toISOString();
+      const created: McpInboxItem[] = list.map((item) => ({
+        id: `mcp-in-${Date.now()}-${newKey()}`,
+        time: now,
+        sourceView: item.sourceView,
+        payloadMode: item.payloadMode,
+        method: item.method || (item.rawRequest?.split(/\s+/)[0]?.toUpperCase() || "GET"),
+        url: item.url,
+        statusCode: item.statusCode ?? null,
+        rawRequest: item.rawRequest,
+        rawResponse: item.rawResponse,
+        targetOrigin: item.targetOrigin,
+        historyId: item.historyId ?? null,
+        selected: true,
+        trimBody: false,
+        note: item.note,
+        publishedToAgent: false,
+      }));
+      setMcpInbox((cur) => [...created, ...cur]);
+      pulseTab("mcp");
+      const modeLabel =
+        list.length === 1
+          ? list[0].payloadMode === "both"
+            ? "Request + Response"
+            : list[0].payloadMode === "request"
+              ? "Request"
+              : "Response"
+          : `${list.length} items`;
+      toast(`Sent ${modeLabel} to MCP Inbox`, "info", () => openMcpInbox());
+    },
+    [newKey, openMcpInbox, pulseTab, setMcpInbox, setTab, toast],
+  );
+
+  const addReplayTabsInFolder = useCallback(
+    (folderName: string, tabsToAdd: Omit<RepeaterTab, "key" | "folder">[]) => {
+      const cleanName = folderName.trim() || "AI Batch";
+      let existing = replayFoldersRef.current.find(
+        (f) => f.name.toLowerCase() === cleanName.toLowerCase(),
+      );
+      let createdFolder = false;
+      if (!existing) {
+        let candidate = slugFolderId("mcp", cleanName);
+        if (replayFoldersRef.current.some((f) => f.id === candidate)) {
+          candidate = `${candidate}-${newKey()}`;
+        }
+        existing = { id: candidate, name: cleanName };
+        createdFolder = true;
+        setReplayFolders((cur) => [...cur, existing!]);
+      }
+      const folderId = existing.id;
+      const tabKeys: number[] = [];
+      const createdTabs: RepeaterTab[] = tabsToAdd.map((t) => {
+        const key = newKey();
+        tabKeys.push(key);
+        return {
+          ...t,
+          key,
+          folder: folderId === INBOX_FOLDER_ID ? undefined : folderId,
+        };
+      });
+      if (createdTabs.length > 0) {
+        setRepeater((cur) => [...cur, ...createdTabs]);
+        setReplayActiveFolder(folderId);
+        setRepeaterActive(createdTabs[0].key);
+        pulseTab("repeater");
+      }
+      return { folderId, folderName: existing.name, createdFolder, tabKeys };
+    },
+    [newKey, pulseTab, setRepeater, setRepeaterActive, setReplayActiveFolder, setReplayFolders],
+  );
+
+  const recordReplayTabResponse = useCallback(
+    (tabKey: number, resp: McpReplayTabResponse) => {
+      setReplayTabResponses((cur) => ({ ...cur, [tabKey]: resp }));
+      if (resp.historyId != null) {
+        setRepeater((cur) =>
+          cur.map((t) => (t.key === tabKey ? { ...t, historyId: resp.historyId } : t)),
+        );
+      }
+    },
+    [setRepeater],
+  );
+
+  const undoMcpBatch = useCallback(
+    (batchId: string) => {
+      const batch = mcpBatchesRef.current.find((b) => b.id === batchId);
+      if (!batch) return;
+      if (batch.kind === "organiser") {
+        setOrganiser((cur) => {
+          const collections =
+            batch.createdFolder && batch.folderId !== INBOX_COLLECTION_ID
+              ? cur.collections.filter((c) => c.id !== batch.folderId)
+              : cur.collections;
+          const activeCollectionId = collections.some((c) => c.id === cur.activeCollectionId)
+            ? cur.activeCollectionId
+            : INBOX_COLLECTION_ID;
+          return {
+            ...cur,
+            collections,
+            activeCollectionId,
+            items: cur.items.filter((i) => !batch.itemIds.includes(i.id)),
+          };
+        });
+      } else {
+        setRepeater((cur) => cur.filter((t) => !batch.tabKeys.includes(t.key)));
+        if (batch.createdFolder && batch.folderId !== INBOX_FOLDER_ID) {
+          setReplayFolders((cur) => cur.filter((f) => f.id !== batch.folderId));
+          if (replayActiveFolderRef.current === batch.folderId) {
+            setReplayActiveFolder(INBOX_FOLDER_ID);
+          }
+        }
+      }
+      const nextBatches = mcpBatchesRef.current.filter((b) => b.id !== batchId);
+      mcpBatchesRef.current = nextBatches;
+      setMcpBatchesState(nextBatches);
+      void persistMcpInboxNow(mcpInboxRef.current, mcpPromptDraftRef.current, nextBatches);
+      toast(`Removed MCP batch "${batch.folderName}"`);
+    },
+    [persistMcpInboxNow, setOrganiser, setRepeater, setReplayActiveFolder, setReplayFolders, toast],
+  );
+
   const sendToFuzzer = useCallback((h: Handoff) => {
     setFuzzerInput({ ...h });
     pulseTab("fuzzer");
@@ -1341,10 +1628,27 @@ export function AppProvider({
       sendToParamMiner,
       paramMinerLaunchTrigger,
       triggerParamMinerLaunch,
+      mcpPendingCount,
+      setMcpPendingCount,
+      mcpConnected,
+      setMcpConnected,
+      mcpInbox,
+      setMcpInbox,
+      sendToMcp,
+      mcpPromptDraft,
+      setMcpPromptDraft,
+      mcpFocusInboxKey,
+      openMcpInbox,
+      mcpBatches,
+      recordMcpBatch,
+      undoMcpBatch,
+      addReplayTabsInFolder,
+      replayTabResponses,
+      recordReplayTabResponse,
     }),
     [project, temp, saveAsWithTabs, flushReplayTabs, flushAllProjectData, cleanupBackupOnQuit, tab, setTab, glowingTabs, pulseTab, dashboardSub,
        repeater, setRepeater, replayFolders, setReplayFolders, replayActiveFolder, setReplayActiveFolder, addReplayEditor, repeaterActive, setRepeaterActive, sendToRepeater, organiser, setOrganiser, sendToOrganiser, fuzzerInput, sendToFuzzer, accessInput, sendToAccess, jobFocus, showJob, comparer, sendToComparer, setComparer, decoderInput, sendToDecoder, authAnalyzerInput, sendToAuthAnalyzer, findingDraft, newFinding, toasts, toast, wizardOpen, openWizard, apiImport, openApiImport, traffic, openTraffic, focusFinding, openFinding, feedOpen, feedTab, openFeed, feedEvents, recordFeedEvent, clearFeedEvents, backupConfig, backupPath, backupExists, backupRunning, backupProgressVisible, updateBackupConfig, runBackupNow, proxy, uiPrefs, uiPrefsLoaded, getTablePref, setTablePref, resetTablePref, getViewPref, setViewPref, targetScope, hasScopeRules, refreshTargetScope, isUrlInScope,
-       paramMinerModal, openParamMinerModal, closeParamMinerModal, paramMinerShowDialog, setParamMinerShowDialog, sendToParamMiner, paramMinerLaunchTrigger, triggerParamMinerLaunch],
+       paramMinerModal, openParamMinerModal, closeParamMinerModal, paramMinerShowDialog, setParamMinerShowDialog, sendToParamMiner, paramMinerLaunchTrigger, triggerParamMinerLaunch, mcpPendingCount, mcpConnected, mcpInbox, setMcpInbox, sendToMcp, mcpPromptDraft, setMcpPromptDraft, mcpFocusInboxKey, openMcpInbox, mcpBatches, recordMcpBatch, undoMcpBatch, addReplayTabsInFolder, replayTabResponses, recordReplayTabResponse],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

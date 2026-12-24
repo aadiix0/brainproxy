@@ -50,6 +50,98 @@ export interface RepeaterInspectorProps {
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE"];
 const VERSIONS = ["HTTP/1.1", "HTTP/2", "HTTP/3", "HTTP/1.0"];
 
+function IconDockTabs() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="1.5" y="2.5" width="13" height="11" rx="1.6" stroke="currentColor" strokeWidth="1.3" />
+      <line x1="6" y1="2.5" x2="6" y2="13.5" stroke="currentColor" strokeWidth="1.3" />
+      <rect x="2.6" y="3.8" width="2.3" height="8.4" rx="0.5" fill="currentColor" opacity="0.7" />
+    </svg>
+  );
+}
+
+function IconDockStacked() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="1.5" y="2.5" width="13" height="11" rx="1.6" stroke="currentColor" strokeWidth="1.3" />
+      <line x1="10" y1="2.5" x2="10" y2="13.5" stroke="currentColor" strokeWidth="1.3" />
+      <rect x="11.1" y="3.8" width="2.3" height="8.4" rx="0.5" fill="currentColor" opacity="0.7" />
+    </svg>
+  );
+}
+
+function IconExpandAll() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <line x1="2.5" y1="2.5" x2="13.5" y2="2.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      <line x1="2.5" y1="13.5" x2="13.5" y2="13.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      <path d="M5.5 6.8L8 4.3L10.5 6.8" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M5.5 9.2L8 11.7L10.5 9.2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function IconCollapseAll() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <line x1="2.5" y1="8" x2="13.5" y2="8" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      <path d="M5.5 3.3L8 5.8L10.5 3.3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M5.5 12.7L8 10.2L10.5 12.7" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function IconClose() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function AccordionHeader({
+  title,
+  count,
+  open,
+  highlight,
+  badge,
+  onClick,
+}: {
+  title: string;
+  count?: number;
+  open: boolean;
+  highlight?: boolean;
+  badge?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`accordion-header${highlight ? " highlight" : ""}`}
+      aria-expanded={open}
+      onClick={onClick}
+    >
+      <span className="accordion-title">
+        {title}
+        {badge && <span className="insp-kind-badge">{badge}</span>}
+      </span>
+      <span className="accordion-right">
+        {count !== undefined && <span className="insp-count-pill mono">{count}</span>}
+        <svg
+          className={`accordion-chevron${open ? " open" : ""}`}
+          width="12"
+          height="12"
+          viewBox="0 0 12 12"
+          fill="none"
+          aria-hidden="true"
+        >
+          <path d="M2.5 4.25L6 7.75L9.5 4.25" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </span>
+    </button>
+  );
+}
+
 function EditableKeyCell({
   value,
   onCommit,
@@ -236,26 +328,61 @@ export function RepeaterInspector({
           <span>Inspector</span>
         </div>
         <div className="drawer-head-actions">
-          <button type="button" className="icon-btn tiny" onClick={() => setAllSections(true)} title="Expand all sections" aria-label="Expand all">
-            ⊞
-          </button>
-          <button type="button" className="icon-btn tiny" onClick={() => setAllSections(false)} title="Collapse all sections" aria-label="Collapse all">
-            ⊟
-          </button>
           {onToggleDock && (
+            <div className="insp-seg-toggle" role="group" aria-label="Drawer layout">
+              <button
+                type="button"
+                className={`insp-seg-btn${dockLayout !== "stacked" ? " active" : ""}`}
+                onClick={() => {
+                  if (dockLayout === "stacked") onToggleDock();
+                }}
+                title="Tabbed drawer (one panel at a time)"
+                aria-label="Tabbed drawer"
+                aria-pressed={dockLayout !== "stacked"}
+              >
+                <IconDockTabs />
+              </button>
+              <button
+                type="button"
+                className={`insp-seg-btn${dockLayout === "stacked" ? " active" : ""}`}
+                onClick={() => {
+                  if (dockLayout !== "stacked") onToggleDock();
+                }}
+                title="Stacked drawer (Inspector + Notes)"
+                aria-label="Stacked drawer"
+                aria-pressed={dockLayout === "stacked"}
+              >
+                <IconDockStacked />
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            className="icon-btn tiny"
+            onClick={() => setAllSections(true)}
+            title="Expand all sections"
+            aria-label="Expand all sections"
+          >
+            <IconExpandAll />
+          </button>
+          <button
+            type="button"
+            className="icon-btn tiny"
+            onClick={() => setAllSections(false)}
+            title="Collapse all sections"
+            aria-label="Collapse all sections"
+          >
+            <IconCollapseAll />
+          </button>
+          {onClose && (
             <button
               type="button"
               className="icon-btn tiny"
-              onClick={onToggleDock}
-              title={dockLayout === "stacked" ? "Switch to tabbed drawer" : "Stack drawer panels"}
-              aria-label="Toggle drawer layout"
+              onClick={onClose}
+              title="Close inspector"
+              aria-label="Close inspector"
             >
-              {dockLayout === "stacked" ? "⊟" : "⊞"}
-            </button>
-          )}
-          {onClose && (
-            <button type="button" className="icon-btn tiny" onClick={onClose} title="Close inspector" aria-label="Close inspector">
-              ×
+              <IconClose />
             </button>
           )}
         </div>
@@ -274,13 +401,13 @@ export function RepeaterInspector({
             {/* Live Selection Decoder */}
             {selectedText.trim() && (
               <div className="inspector-accordion">
-                <button type="button" className="accordion-header highlight" onClick={() => toggleSection("selection")}>
-                  <span className="accordion-caret">{openSections.selection ? "▼" : "▶"}</span>
-                  <span className="accordion-title">
-                    Selection Decoded ({decodedCandidates.length})
-                    {selectionOrigin ? ` · ${selectionOrigin === "req" ? "Request" : "Response"}` : ""}
-                  </span>
-                </button>
+                <AccordionHeader
+                  title={`Selection Decoded${selectionOrigin ? ` · ${selectionOrigin === "req" ? "Request" : "Response"}` : ""}`}
+                  count={decodedCandidates.length}
+                  open={!!openSections.selection}
+                  highlight
+                  onClick={() => toggleSection("selection")}
+                />
                 {openSections.selection && (
                   <div className="accordion-body">
                     <div className="insp-selection-meta mono">
@@ -326,10 +453,12 @@ export function RepeaterInspector({
 
             {/* Request Attributes */}
             <div className="inspector-accordion">
-              <button type="button" className="accordion-header" onClick={() => toggleSection("attributes")}>
-                <span className="accordion-caret">{openSections.attributes ? "▼" : "▶"}</span>
-                <span className="accordion-title">Request Attributes</span>
-              </button>
+              <AccordionHeader
+                title="Request Attributes"
+                count={4}
+                open={!!openSections.attributes}
+                onClick={() => toggleSection("attributes")}
+              />
               {openSections.attributes && (
                 <div className="accordion-body">
                   <table className="inspector-table">
@@ -457,10 +586,12 @@ export function RepeaterInspector({
 
             {/* Query Parameters */}
             <div className="inspector-accordion">
-              <button type="button" className="accordion-header" onClick={() => toggleSection("query")}>
-                <span className="accordion-caret">{openSections.query ? "▼" : "▶"}</span>
-                <span className="accordion-title">Query Parameters ({parsedReq.queryParams.length})</span>
-              </button>
+              <AccordionHeader
+                title="Query Parameters"
+                count={parsedReq.queryParams.length}
+                open={!!openSections.query}
+                onClick={() => toggleSection("query")}
+              />
               {openSections.query && (
                 <div className="accordion-body">
                   {parsedReq.queryParams.length === 0 && !addingQuery ? (
@@ -568,13 +699,13 @@ export function RepeaterInspector({
 
             {/* Body Parameters */}
             <div className="inspector-accordion">
-              <button type="button" className="accordion-header" onClick={() => toggleSection("body")}>
-                <span className="accordion-caret">{openSections.body ? "▼" : "▶"}</span>
-                <span className="accordion-title">
-                  Body Parameters ({parsedReq.bodyParams.length}
-                  {parsedReq.bodyKind !== "empty" ? ` · ${parsedReq.bodyKind}` : ""})
-                </span>
-              </button>
+              <AccordionHeader
+                title="Body Parameters"
+                count={parsedReq.bodyParams.length}
+                badge={parsedReq.bodyKind !== "empty" ? parsedReq.bodyKind : undefined}
+                open={!!openSections.body}
+                onClick={() => toggleSection("body")}
+              />
               {openSections.body && (
                 <div className="accordion-body">
                   {parsedReq.bodyParams.length === 0 && !addingBody ? (
@@ -666,10 +797,12 @@ export function RepeaterInspector({
 
             {/* Request Cookies */}
             <div className="inspector-accordion">
-              <button type="button" className="accordion-header" onClick={() => toggleSection("cookies")}>
-                <span className="accordion-caret">{openSections.cookies ? "▼" : "▶"}</span>
-                <span className="accordion-title">Request Cookies ({parsedReq.cookies.length})</span>
-              </button>
+              <AccordionHeader
+                title="Request Cookies"
+                count={parsedReq.cookies.length}
+                open={!!openSections.cookies}
+                onClick={() => toggleSection("cookies")}
+              />
               {openSections.cookies && (
                 <div className="accordion-body">
                   {parsedReq.cookies.length === 0 && !addingCookie ? (
@@ -759,10 +892,12 @@ export function RepeaterInspector({
 
             {/* Request Headers */}
             <div className="inspector-accordion">
-              <button type="button" className="accordion-header" onClick={() => toggleSection("headers")}>
-                <span className="accordion-caret">{openSections.headers ? "▼" : "▶"}</span>
-                <span className="accordion-title">Request Headers ({parsedReq.headers.length})</span>
-              </button>
+              <AccordionHeader
+                title="Request Headers"
+                count={parsedReq.headers.length}
+                open={!!openSections.headers}
+                onClick={() => toggleSection("headers")}
+              />
               {openSections.headers && (
                 <div className="accordion-body">
                   {parsedReq.headers.length > 4 && (
@@ -875,10 +1010,12 @@ export function RepeaterInspector({
             {/* Response Headers */}
             {parsedResp && (
               <div className="inspector-accordion">
-                <button type="button" className="accordion-header" onClick={() => toggleSection("respHeaders")}>
-                  <span className="accordion-caret">{openSections.respHeaders ? "▼" : "▶"}</span>
-                  <span className="accordion-title">Response Headers ({parsedResp.headers.length})</span>
-                </button>
+                <AccordionHeader
+                  title="Response Headers"
+                  count={parsedResp.headers.length}
+                  open={!!openSections.respHeaders}
+                  onClick={() => toggleSection("respHeaders")}
+                />
                 {openSections.respHeaders && (
                   <div className="accordion-body">
                     {parsedResp.headers.length > 4 && (
@@ -930,10 +1067,12 @@ export function RepeaterInspector({
             {/* Response Cookies */}
             {parsedResp && parsedResp.cookies.length > 0 && (
               <div className="inspector-accordion">
-                <button type="button" className="accordion-header" onClick={() => toggleSection("respCookies")}>
-                  <span className="accordion-caret">{openSections.respCookies ? "▼" : "▶"}</span>
-                  <span className="accordion-title">Response Set-Cookie ({parsedResp.cookies.length})</span>
-                </button>
+                <AccordionHeader
+                  title="Response Set-Cookie"
+                  count={parsedResp.cookies.length}
+                  open={!!openSections.respCookies}
+                  onClick={() => toggleSection("respCookies")}
+                />
                 {openSections.respCookies && (
                   <div className="accordion-body">
                     <div className="insp-cookies-list">

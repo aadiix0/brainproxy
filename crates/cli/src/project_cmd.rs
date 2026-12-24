@@ -67,6 +67,8 @@ const ALLOWED_STATE_KEYS: &[&str] = &[
     "sitemap_prefs",
     "ui_prefs",
     "param_miner_custom",
+    "mcp_inbox",
+    "mcp_workbench",
 ];
 
 fn backup_file_for(project: &Path) -> Result<PathBuf, Error> {

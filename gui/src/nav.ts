@@ -37,6 +37,7 @@ export const NAV: { group: string; items: NavItem[] }[] = [
     items: [
       { id: "oob", label: "Callbacks", icon: "callbacks", keys: "Mod+9" },
       { id: "workflow", label: "Workflows", icon: "workflow" },
+      { id: "mcp", label: "MCP", icon: "mcp", keys: "Mod+0" },
     ],
   },
   {

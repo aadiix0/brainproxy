@@ -29,6 +29,7 @@ const PATHS: Record<string, string> = {
   feed: "M2 12h4l2.5-7 4 14 3-7H22",
   paramMiner: "M3 3h18v18H3z M8 12h8 M12 8v8 M6 6l3 3 M18 18l-3-3 M18 6l-3 3 M6 18l3-3",
   workflow: "M6 3v6 M6 9a3 3 0 0 0 3 3h6a3 3 0 0 1 3 3v6 M18 15a3 3 0 0 0-3-3H9 M6 21v-6 M6 3a3 3 0 1 1 0 6 M6 15a3 3 0 1 1 0 6 M18 15a3 3 0 1 0 0 6",
+  mcp: "M12 2.5 19.5 6.8v8.6L12 19.7 4.5 15.4V6.8L12 2.5z M9 11.1a3 3 0 1 0 6 0 3 3 0 1 0-6 0 M12 2.5v5.6 M4.5 15.4l4.9-2.8 M19.5 15.4l-4.9-2.8",
 };
 
 export function Icon({ name, size = 16 }: { name: keyof typeof PATHS | string; size?: number }) {

@@ -322,6 +322,24 @@ export function FeedOverlay({
       onSendToReplay: hasHist ? sendIssueToReplay : undefined,
       onSendToOrganiser: hasHist ? (colId) => sendIssueToOrganiser(colId) : undefined,
       organiserCollections: app.organiser.collections,
+      mcpConnected: app.mcpConnected,
+      mcpHasResponse: Boolean(rawResp),
+      onSendToMcp:
+        rawReq || rawResp
+          ? (mode) => {
+              app.sendToMcp({
+                payloadMode: mode,
+                rawRequest: mode === "response" ? "" : rawReq,
+                rawResponse: mode === "request" ? "" : rawResp,
+                url: f.url,
+                method: f.method || "GET",
+                statusCode: entry?.response?.status ?? null,
+                sourceView: "Findings",
+                historyId: f.history_id ?? undefined,
+              });
+              app.toast(`Sent ${mode === "both" ? "request + response" : mode} to MCP Inbox`);
+            }
+          : undefined,
       onSendToAuthAnalyzer: hasHist ? () => app.sendToAuthAnalyzer(f.history_id!) : undefined,
       onSendToFuzzer:
         !isResponse && hasHist && entry

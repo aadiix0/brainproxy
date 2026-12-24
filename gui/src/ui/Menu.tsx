@@ -82,31 +82,47 @@ function SubmenuPanel({
   preferLeft?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const shiftYRef = useRef(0);
   const [flipLeft, setFlipLeft] = useState(preferLeft);
   const [shiftY, setShiftY] = useState(0);
 
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
     const pad = 10;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    // Measure horizontal flip against the parent anchor so flipping never feeds back into itself.
+    const parentRect = el.parentElement?.getBoundingClientRect();
+    const width = el.offsetWidth;
     let nextFlip = preferLeft;
-    if (!preferLeft && rect.right > window.innerWidth - pad) {
-      nextFlip = true;
-    } else if (preferLeft && rect.left < pad) {
-      nextFlip = false;
+    if (parentRect) {
+      const rightRoom = vw - pad - parentRect.right;
+      const leftRoom = parentRect.left - pad;
+      if (!preferLeft && width > rightRoom && leftRoom > rightRoom) {
+        nextFlip = true;
+      } else if (preferLeft && width > leftRoom && rightRoom > leftRoom) {
+        nextFlip = false;
+      }
     }
-    if (nextFlip !== flipLeft) {
-      setFlipLeft(nextFlip);
+    setFlipLeft((cur) => (cur === nextFlip ? cur : nextFlip));
+
+    // Measure vertical clamp from the unshifted position so translateY never oscillates with 0.
+    const rect = el.getBoundingClientRect();
+    const baseTop = rect.top - shiftYRef.current;
+    const baseBottom = baseTop + el.offsetHeight;
+    let nextShiftY = 0;
+    if (baseBottom > vh - pad) {
+      nextShiftY = Math.max(pad - baseTop, vh - pad - baseBottom);
+    } else if (baseTop < pad) {
+      nextShiftY = pad - baseTop;
     }
-    if (rect.bottom > window.innerHeight - pad) {
-      setShiftY(Math.max(-(rect.top - pad), window.innerHeight - pad - rect.bottom));
-    } else if (rect.top < pad) {
-      setShiftY(pad - rect.top);
-    } else {
-      setShiftY(0);
+    if (Math.abs(nextShiftY - shiftYRef.current) > 0.5) {
+      shiftYRef.current = nextShiftY;
+      setShiftY(nextShiftY);
     }
-  }, [items, preferLeft, flipLeft]);
+  }, [items, preferLeft]);
 
   return (
     <div
@@ -338,7 +354,7 @@ export function Menu({ menu, close }: { menu: MenuState; close: () => void }) {
     const h = el ? el.offsetHeight : 360;
     const left = Math.max(pad, Math.min(menu.x, window.innerWidth - w - pad));
     const top = Math.max(pad, Math.min(menu.y, window.innerHeight - h - pad));
-    setPos({ left, top });
+    setPos((cur) => (cur && cur.left === left && cur.top === top ? cur : { left, top }));
   }, [menu, cleanedItems, query]);
 
   if (!menu) return null;

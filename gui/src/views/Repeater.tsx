@@ -340,6 +340,51 @@ export function RepeaterView() {
       folder: folderId === INBOX_FOLDER_ID ? undefined : folderId,
     });
 
+  // Sync live responses fetched via MCP replay_send straight into each Replay tab's Response pane.
+  const appliedMcpRespRef = useRef<Record<number, number>>({});
+  useEffect(() => {
+    const entries = Object.entries(app.replayTabResponses);
+    if (entries.length === 0) return;
+    for (const [keyStr, resp] of entries) {
+      const tabKey = Number(keyStr);
+      if (!Number.isFinite(tabKey)) continue;
+      if ((appliedMcpRespRef.current[tabKey] ?? 0) >= resp.timestamp) continue;
+      appliedMcpRespRef.current[tabKey] = resp.timestamp;
+      const sendResult: SendResult | null = resp.error
+        ? null
+        : {
+            id: resp.historyId ?? 0,
+            url: resp.url,
+            duration_ms: resp.duration_ms,
+            response: {
+              status: resp.status,
+              reason: resp.reason ?? (resp.status >= 400 ? "Error" : "OK"),
+              headers: resp.headers,
+              body: {
+                encoding: "utf8",
+                content: resp.body,
+                length: resp.body.length,
+                truncated: false,
+              },
+            },
+          };
+      const entry: Sent = {
+        timestamp: resp.timestamp,
+        raw: resp.rawRequest,
+        target: resp.target,
+        sent: resp.rawRequest,
+        encoded: 0,
+        labels: ["MCP"],
+        result: sendResult,
+        error: resp.error ?? null,
+      };
+      sentByTab.update(tabKey, (s) => {
+        const nextList = [...s.list, entry].slice(-MAX_PERSISTED_HIST);
+        return { list: nextList, at: nextList.length - 1, draft: null };
+      });
+    }
+  }, [app.replayTabResponses]);
+
   const sendTabToOrganiser = (src: RepeaterTab, collectionId?: string) => {
     if (active && src.key === active.key) commitActiveRef.current?.();
     const latest = app.repeater.find((t) => t.key === src.key) ?? src;
@@ -2386,6 +2431,19 @@ function RepeaterTabView({
     const reqUrl = effTarget ? `${effTarget.replace(/\/$/, "")}${reqParts[1] || "/"}` : reqParts[1] || "";
     return buildMessageContextMenu({
       isResponse,
+      mcpConnected: app.mcpConnected,
+      mcpHasResponse: Boolean(respRawStr),
+      onSendToMcp: (mode) =>
+        app.sendToMcp({
+          sourceView: "Replay",
+          payloadMode: mode,
+          method: reqParts[0] || "GET",
+          url: reqUrl || effTarget || "unknown",
+          statusCode: shownResult?.response?.status ?? null,
+          rawRequest: current?.sent ?? raw,
+          rawResponse: respRawStr,
+          targetOrigin: effTarget,
+        }),
       extraTop: tab.finding != null
         ? [{
             label: comparing ? "Comparing with baseline…" : "Compare with baseline",

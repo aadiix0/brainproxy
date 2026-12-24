@@ -871,6 +871,8 @@ fn run(cli: Cli, out: &Out) -> Result<(), Error> {
         Cmd::Decode(a) => decode_cmd(a, out)?,
         Cmd::Hash(a) => codec_cmd(a, out, |k, b| codec::hash(k, b).map(String::into_bytes))?,
         Cmd::Mcp(mcp::McpCmd::Serve(args)) => mcp::serve(Cli::command(), &cli.project, cli.home.as_deref(), args)?,
+        Cmd::Mcp(mcp::McpCmd::InboxList) => mcp::inbox(&cli.project, false, out)?,
+        Cmd::Mcp(mcp::McpCmd::InboxClear) => mcp::inbox(&cli.project, true, out)?,
         // For Jean-Luc Picard.
         Cmd::Engage => out.ok(json!({"order": "Make it so."}), || "Make it so.".into()),
     }

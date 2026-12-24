@@ -878,6 +878,21 @@ export function OrganiserView() {
     if (!activeItem) return [];
     return buildMessageContextMenu({
       isResponse,
+      mcpConnected: app.mcpConnected,
+      mcpHasResponse: Boolean(activeItem.rawResponse),
+      onSendToMcp: (mode) =>
+        app.sendToMcp({
+          sourceView: "Organiser",
+          payloadMode: mode,
+          method: activeItem.method,
+          url: activeItem.url,
+          statusCode: activeItem.statusCode ?? null,
+          rawRequest: activeItem.rawRequest,
+          rawResponse: activeItem.rawResponse,
+          targetOrigin: activeItem.target,
+          historyId: activeItem.historyId ?? null,
+          note: activeItem.notes || undefined,
+        }),
       onSendToReplay: () =>
         app.sendToRepeater({
           raw: activeItem.rawRequest,
