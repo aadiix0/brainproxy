@@ -2,10 +2,13 @@
 //!
 //! Binds strictly to `127.0.0.1:<port>`, validates `Host` against localhost (blocking DNS
 //! rebinding), and requires a random per-session Bearer token on `POST /mcp`. Every valid
-//! JSON-RPC 2.0 request is forwarded to `brainproxy --project <active_project> mcp serve`,
-//! where `active_project` is updated live whenever the user opens or switches a project in
-//! the GUI. This reuses 100% of the CLI's MCP implementation, exclusions, secret checks,
-//! and `guard.rs` scope enforcement without duplicating protocol logic or weakening guards.
+//! JSON-RPC 2.0 request is forwarded to `brainproxy --project <target> mcp serve`, where
+//! `active_project` is updated live whenever the user opens or switches a project in the GUI.
+//! When `inbox_project` is configured (Shared Universal DB mode), only inbox operations
+//! (`mcp_inbox_list`, `mcp_inbox_clear`, and `brainproxy://inbox`) route to `inbox_project`;
+//! all other tools remain on `active_project`. This reuses 100% of the CLI's MCP implementation,
+//! exclusions, secret checks, and `guard.rs` scope enforcement without duplicating protocol logic
+//! or weakening guards.
 
 use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
@@ -14,7 +17,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -24,6 +27,7 @@ const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 const MAX_LOG_ENTRIES: usize = 100;
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Shared state for the embedded localhost HTTP MCP server.
 pub struct McpHttpState {
@@ -35,6 +39,7 @@ struct Inner {
     port: u16,
     token: Arc<Mutex<String>>,
     active_project: Arc<Mutex<String>>,
+    inbox_project: Arc<Mutex<String>>,
     stop: Option<Arc<AtomicBool>>,
     calls: Arc<Mutex<CallLog>>,
 }
@@ -52,6 +57,7 @@ impl Default for McpHttpState {
                 port: DEFAULT_PORT,
                 token: Arc::new(Mutex::new(random_token())),
                 active_project: Arc::new(Mutex::new(String::new())),
+                inbox_project: Arc::new(Mutex::new(String::new())),
                 stop: None,
                 calls: Arc::new(Mutex::new(CallLog { next_seq: 1, entries: VecDeque::new() })),
             }),
@@ -124,22 +130,55 @@ fn push_call(calls: &Arc<Mutex<CallLog>>, mut entry: Value) {
     }
 }
 
+fn is_inbox_rpc(rpc: &Value) -> bool {
+    let Some(method) = rpc.get("method").and_then(Value::as_str) else {
+        return false;
+    };
+    let params = rpc.get("params");
+    match method {
+        "tools/call" => {
+            matches!(params.and_then(|p| p.get("name")).and_then(Value::as_str), Some("mcp_inbox_list" | "mcp_inbox_clear"))
+        }
+        "resources/read" => params.and_then(|p| p.get("uri")).and_then(Value::as_str) == Some("brainproxy://inbox"),
+        _ => false,
+    }
+}
+
+fn resolve_target_project(rpc: &Value, active_project: &str, inbox_project: &str) -> String {
+    if is_inbox_rpc(rpc) && !inbox_project.trim().is_empty() {
+        inbox_project.to_string()
+    } else {
+        active_project.to_string()
+    }
+}
+
 impl McpHttpState {
-    pub fn start(&self, port: Option<u16>, active_project: Option<String>) -> Result<Value, String> {
+    pub fn start(
+        &self,
+        port: Option<u16>,
+        active_project: Option<String>,
+        inbox_project: Option<String>,
+    ) -> Result<Value, String> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = active_project {
             let mut ap = inner.active_project.lock().unwrap_or_else(|e| e.into_inner());
             *ap = p;
         }
+        if let Some(ip) = inbox_project {
+            let mut ip_guard = inner.inbox_project.lock().unwrap_or_else(|e| e.into_inner());
+            *ip_guard = ip;
+        }
         if inner.running {
             let token = inner.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let ap = inner.active_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let ip = inner.inbox_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
             return Ok(json!({
                 "running": true,
                 "port": inner.port,
                 "url": url_for(inner.port),
                 "token": token,
                 "active_project": ap,
+                "inbox_project": ip,
             }));
         }
         let chosen = port.unwrap_or(inner.port);
@@ -153,6 +192,7 @@ impl McpHttpState {
         let stop_bg = Arc::clone(&stop);
         let token_bg = Arc::clone(&inner.token);
         let project_bg = Arc::clone(&inner.active_project);
+        let inbox_bg = Arc::clone(&inner.inbox_project);
         let calls_bg = Arc::clone(&inner.calls);
 
         std::thread::spawn(move || {
@@ -163,9 +203,10 @@ impl McpHttpState {
                 let Ok(stream) = incoming else { continue };
                 let token_c = Arc::clone(&token_bg);
                 let project_c = Arc::clone(&project_bg);
+                let inbox_c = Arc::clone(&inbox_bg);
                 let calls_c = Arc::clone(&calls_bg);
                 std::thread::spawn(move || {
-                    let _ = handle_connection(stream, &token_c, &project_c, &calls_c);
+                    let _ = handle_connection(stream, &token_c, &project_c, &inbox_c, &calls_c);
                 });
             }
         });
@@ -175,12 +216,14 @@ impl McpHttpState {
         inner.stop = Some(stop);
         let token = inner.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let ap = inner.active_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ip = inner.inbox_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Ok(json!({
             "running": true,
             "port": chosen,
             "url": url_for(chosen),
             "token": token,
             "active_project": ap,
+            "inbox_project": ip,
         }))
     }
 
@@ -201,6 +244,7 @@ impl McpHttpState {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let token = inner.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let ap = inner.active_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ip = inner.inbox_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let call_count = inner.calls.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
         json!({
             "running": inner.running,
@@ -208,15 +252,22 @@ impl McpHttpState {
             "url": url_for(inner.port),
             "token": token,
             "active_project": ap,
+            "inbox_project": ip,
             "call_count": call_count,
         })
     }
 
-    pub fn set_project(&self, project: String) -> Value {
+    pub fn set_project(&self, project: String, inbox_project: Option<String>) -> Value {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut ap = inner.active_project.lock().unwrap_or_else(|e| e.into_inner());
         *ap = project.clone();
-        json!({ "active_project": project })
+        drop(ap);
+        let mut ip_guard = inner.inbox_project.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ip) = inbox_project {
+            *ip_guard = ip;
+        }
+        let ip_out = ip_guard.clone();
+        json!({ "active_project": project, "inbox_project": ip_out })
     }
 
     pub fn rotate_token(&self) -> Value {
@@ -259,6 +310,7 @@ fn handle_connection(
     mut stream: TcpStream,
     token: &Arc<Mutex<String>>,
     active_project: &Arc<Mutex<String>>,
+    inbox_project: &Arc<Mutex<String>>,
     calls: &Arc<Mutex<CallLog>>,
 ) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT));
@@ -346,17 +398,6 @@ fn handle_connection(
         }
     };
 
-    let project = active_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if project.trim().is_empty() {
-        let id = rpc.get("id").cloned().unwrap_or(Value::Null);
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32000, "message": "No active project is open in Brainproxy." }
-        });
-        return send_http(&mut stream, "200 OK", "application/json", &msg.to_string());
-    }
-
     let rpc_method = rpc.get("method").and_then(Value::as_str).unwrap_or("unknown").to_string();
     let tool_or_uri = rpc
         .get("params")
@@ -374,7 +415,36 @@ fn handle_connection(
         .and_then(Value::as_str)
         .unwrap_or("HTTP MCP Client")
         .to_string();
+    let active_proj = active_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let inbox_proj = inbox_project.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let project = resolve_target_project(&rpc, &active_proj, &inbox_proj);
     let is_notification = rpc.get("id").is_none();
+
+    if is_notification {
+        push_call(
+            calls,
+            json!({
+                "time_ms": iso_now_ms(),
+                "client": client_name,
+                "method": rpc_method,
+                "tool_or_uri": tool_or_uri,
+                "project": project,
+                "status": "ok",
+                "duration_ms": 0,
+            }),
+        );
+        return send_http(&mut stream, "202 Accepted", "application/json", "");
+    }
+
+    if project.trim().is_empty() {
+        let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32000, "message": "No active project is open in Brainproxy." }
+        });
+        return send_http(&mut stream, "200 OK", "application/json", &msg.to_string());
+    }
 
     let started = Instant::now();
     let response_json = forward_to_cli_mcp(&project, &rpc);
@@ -395,72 +465,152 @@ fn handle_connection(
         }),
     );
 
-    if is_notification {
-        return send_http(&mut stream, "202 Accepted", "application/json", "");
-    }
     send_http(&mut stream, "200 OK", "application/json", &response_json.to_string())
 }
 
 fn forward_to_cli_mcp(project: &str, rpc: &Value) -> Value {
     let mut cmd = Command::new(crate::binary());
-    cmd.args(["--project", project, "mcp", "serve"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(["--project", project, "mcp", "serve"]);
     // CREATE_NO_WINDOW on Windows avoids flashing a console window per HTTP MCP request.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return json!({
-                "jsonrpc": "2.0",
-                "id": rpc.get("id").cloned().unwrap_or(Value::Null),
-                "error": { "code": -32603, "message": format!("failed to launch brainproxy mcp serve: {e}") }
-            });
-        }
-    };
+    forward_command_mcp(&mut cmd, rpc, MCP_CALL_TIMEOUT)
+}
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let line = format!("{}\n", rpc);
-        let _ = stdin.write_all(line.as_bytes());
-        drop(stdin);
-    }
-
-    let out = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => {
-            return json!({
-                "jsonrpc": "2.0",
-                "id": rpc.get("id").cloned().unwrap_or(Value::Null),
-                "error": { "code": -32603, "message": format!("mcp serve failed: {e}") }
-            });
-        }
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for line in stdout.lines() {
-        if let Ok(v) = serde_json::from_str::<Value>(line) {
-            if v.get("jsonrpc").is_some() {
-                return v;
-            }
-        }
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
+fn rpc_error_response(id: &Value, code: i64, message: String) -> Value {
     json!({
         "jsonrpc": "2.0",
-        "id": rpc.get("id").cloned().unwrap_or(Value::Null),
-        "error": {
-            "code": -32603,
-            "message": if stderr.trim().is_empty() {
-                "empty response from mcp serve".into()
-            } else {
-                stderr.trim().to_string()
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}
+
+fn finish_child(child: &mut std::process::Child, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
             }
         }
-    })
+    }
+}
+
+fn forward_command_mcp(cmd: &mut Command, rpc: &Value, timeout: Duration) -> Value {
+    let req_id = rpc.get("id").cloned().unwrap_or(Value::Null);
+    let expected_id = rpc.get("id");
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return rpc_error_response(&req_id, -32603, format!("failed to launch brainproxy mcp serve: {e}")),
+    };
+
+    // Keep stdin open until the matching JSON-RPC response arrives: `brainproxy mcp serve`
+    // cancels and joins active `tools/call` worker threads as soon as stdin reaches EOF.
+    let mut stdin = child.stdin.take();
+    if let Some(pipe) = stdin.as_mut() {
+        let line = format!("{rpc}\n");
+        if let Err(e) = pipe.write_all(line.as_bytes()).and_then(|()| pipe.flush()) {
+            drop(stdin);
+            finish_child(&mut child, Duration::from_secs(1));
+            return rpc_error_response(&req_id, -32603, format!("failed to write to mcp serve stdin: {e}"));
+        }
+    }
+
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let (tx, rx) = mpsc::channel::<String>();
+    if let Some(pipe) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let reader = BufReader::new(pipe);
+            for line in reader.lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    } else {
+        drop(tx);
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut matched: Option<Value> = None;
+    let mut timed_out = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if v.get("jsonrpc").is_some() {
+                        let id_matches = expected_id.is_some() && v.get("id") == expected_id;
+                        let proto_error = v.get("id").is_some_and(Value::is_null) && v.get("error").is_some();
+                        if id_matches || proto_error {
+                            matched = Some(v);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                timed_out = true;
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // Close stdin so `mcp serve` sees EOF and exits cleanly.
+    drop(stdin);
+    drop(rx);
+
+    if timed_out {
+        let _ = child.kill();
+        let _ = child.wait();
+        return rpc_error_response(
+            &req_id,
+            -32603,
+            format!("mcp serve timed out after {}ms", timeout.as_millis()),
+        );
+    }
+
+    if let Some(resp) = matched {
+        finish_child(&mut child, Duration::from_secs(2));
+        return resp;
+    }
+
+    finish_child(&mut child, Duration::from_secs(2));
+    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    rpc_error_response(
+        &req_id,
+        -32603,
+        if stderr.trim().is_empty() {
+            "empty response from mcp serve".into()
+        } else {
+            stderr.trim().to_string()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -487,5 +637,152 @@ mod tests {
         assert!(constant_time_eq(&t1, &t1));
         assert!(!constant_time_eq(&t1, &t2));
         assert!(!constant_time_eq("", ""));
+    }
+
+    #[test]
+    fn routes_only_inbox_rpcs_to_inbox_project() {
+        let active = "/projects/active.bpdb";
+        let shared = "/projects/shared.bpdb";
+
+        let list_rpc = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mcp_inbox_list", "arguments": {}}});
+        let clear_rpc = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mcp_inbox_clear", "arguments": {}}});
+        let res_inbox = json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "brainproxy://inbox"}});
+        let history_rpc = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "history_list", "arguments": {}}});
+        let send_rpc = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "send", "arguments": {}}});
+        let res_schema = json!({"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "brainproxy://schema"}});
+        let tools_list = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}});
+
+        assert_eq!(resolve_target_project(&list_rpc, active, shared), shared);
+        assert_eq!(resolve_target_project(&clear_rpc, active, shared), shared);
+        assert_eq!(resolve_target_project(&res_inbox, active, shared), shared);
+        assert_eq!(resolve_target_project(&history_rpc, active, shared), active);
+        assert_eq!(resolve_target_project(&send_rpc, active, shared), active);
+        assert_eq!(resolve_target_project(&res_schema, active, shared), active);
+        assert_eq!(resolve_target_project(&tools_list, active, shared), active);
+
+        // When inbox_project is empty, inbox RPCs fall back to active_project.
+        assert_eq!(resolve_target_project(&list_rpc, active, ""), active);
+        assert_eq!(resolve_target_project(&clear_rpc, active, "   "), active);
+        assert_eq!(resolve_target_project(&res_inbox, active, ""), active);
+    }
+
+    #[test]
+    fn notifications_return_202_without_spawning_cli() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = Arc::new(Mutex::new("test-token-123".to_string()));
+        let active = Arc::new(Mutex::new(String::new()));
+        let inbox = Arc::new(Mutex::new(String::new()));
+        let calls = Arc::new(Mutex::new(CallLog { next_seq: 1, entries: VecDeque::new() }));
+
+        let t_bg = Arc::clone(&token);
+        let a_bg = Arc::clone(&active);
+        let i_bg = Arc::clone(&inbox);
+        let c_bg = Arc::clone(&calls);
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_connection(stream, &t_bg, &a_bg, &i_bg, &c_bg);
+        });
+
+        let body = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer test-token-123\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            addr.port(),
+            body.len(),
+            body
+        );
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(req.as_bytes()).unwrap();
+        client.flush().unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        srv.join().unwrap();
+
+        assert!(resp.starts_with("HTTP/1.1 202 Accepted\r\n"), "{resp}");
+        assert!(resp.ends_with("\r\n\r\n"), "{resp}");
+        let log = calls.lock().unwrap();
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0]["status"], "ok");
+        assert_eq!(log.entries[0]["method"], "notifications/initialized");
+    }
+
+    #[test]
+    fn mcp_http_test_child_helper() {
+        let Ok(mode) = std::env::var("BRAINPROXY_MCP_HTTP_TEST_MODE") else { return };
+        let mut line = String::new();
+        {
+            let mut stdin = std::io::stdin().lock();
+            let _ = stdin.read_line(&mut line);
+        }
+        let mut stdout = std::io::stdout().lock();
+        let rpc: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+        let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+        match mode.as_str() {
+            "require_open_stdin" => {
+                // Mirrors `brainproxy mcp serve`: closing stdin cancels the active call and emits nothing.
+                let (tx, rx) = mpsc::channel();
+                let eof = Arc::new(AtomicBool::new(false));
+                let eof_bg = Arc::clone(&eof);
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = std::io::stdin().read_to_end(&mut buf);
+                    eof_bg.store(true, Ordering::SeqCst);
+                    let _ = tx.send(());
+                });
+                std::thread::sleep(Duration::from_millis(120));
+                if !eof.load(Ordering::SeqCst) {
+                    let _ = writeln!(
+                        stdout,
+                        "\n{}",
+                        json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}})
+                    );
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": 999, "result": {"wrong_id": true}})
+                    );
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": "capabilities-ok"}], "isError": false}})
+                    );
+                    let _ = stdout.flush();
+                }
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+            "timeout" => {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            _ => {}
+        }
+    }
+
+    fn helper_command(mode: &str) -> Command {
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.args(["mcp_http::tests::mcp_http_test_child_helper", "--exact", "--nocapture"])
+            .env("BRAINPROXY_MCP_HTTP_TEST_MODE", mode);
+        cmd
+    }
+
+    #[test]
+    fn forward_keeps_stdin_open_and_matches_response_id() {
+        let rpc = json!({"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {"name": "capabilities", "arguments": {}}});
+        let mut cmd = helper_command("require_open_stdin");
+        let resp = forward_command_mcp(&mut cmd, &rpc, Duration::from_secs(5));
+        assert_eq!(resp["id"], 42, "{resp}");
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        assert_eq!(resp["result"]["content"][0]["text"], "capabilities-ok", "{resp}");
+    }
+
+    #[test]
+    fn forward_returns_error_on_timeout() {
+        let rpc = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "slow", "arguments": {}}});
+        let mut cmd = helper_command("timeout");
+        let started = Instant::now();
+        let resp = forward_command_mcp(&mut cmd, &rpc, Duration::from_millis(200));
+        assert_eq!(resp["id"], 7, "{resp}");
+        assert!(resp["error"]["message"].as_str().unwrap_or("").contains("timed out"), "{resp}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

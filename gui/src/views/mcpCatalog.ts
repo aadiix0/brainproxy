@@ -1582,12 +1582,14 @@ export function buildClientConfig(params: {
   mode: "local" | "remote";
   config: McpServerConfig;
   projectPath: string;
+  activeProjectPath?: string;
   disabledTools: readonly string[];
   httpUrl?: string;
   httpAuthToken?: string;
 }): { content: string; language: "json" | "toml"; fileName: string; cliCommand: string } {
-  const { client, mode, config, projectPath, disabledTools, httpUrl: overrideUrl, httpAuthToken } = params;
+  const { client, mode, config, projectPath, activeProjectPath, disabledTools, httpUrl: overrideUrl, httpAuthToken } = params;
   const proj = projectPath || "engagement.bpdb";
+  const activeProj = activeProjectPath || proj;
   const endpoints = buildMcpEndpoints(config);
   const effectiveHttpUrl = overrideUrl || endpoints.httpUrl;
   const authHeaderValue = httpAuthToken ? `Bearer ${httpAuthToken}` : "Bearer <BRAINPROXY_MCP_TOKEN>";
@@ -1714,7 +1716,7 @@ export function buildClientConfig(params: {
             }
           : { command: "brainproxy", args: stdioArgs }),
       },
-      ...(mode === "remote" ? { activeProjectHint: proj } : { project: proj }),
+      ...(mode === "remote" ? { activeProjectHint: activeProj } : { project: proj }),
       safety: {
         requireScope: config.requireScope,
         readOnlyMode: config.readOnlyMode,

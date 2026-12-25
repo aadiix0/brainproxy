@@ -51,6 +51,7 @@ function cliBridge(): Plugin {
         port: 9876,
         token: randomBytes(32).toString("hex"),
         active_project: "",
+        inbox_project: "",
         nextSeq: 1,
         calls: [] as Array<Record<string, unknown>>,
       };
@@ -68,7 +69,7 @@ function cliBridge(): Plugin {
           res.setHeader("content-type", "application/json");
           const url = `http://127.0.0.1:${mcpHttpState.port}/mcp`;
           if (action === "status") {
-            res.end(JSON.stringify({ running: mcpHttpState.running, port: mcpHttpState.port, url, token: mcpHttpState.token, active_project: mcpHttpState.active_project, call_count: mcpHttpState.calls.length }));
+            res.end(JSON.stringify({ running: mcpHttpState.running, port: mcpHttpState.port, url, token: mcpHttpState.token, active_project: mcpHttpState.active_project, inbox_project: mcpHttpState.inbox_project, call_count: mcpHttpState.calls.length }));
             return;
           }
           if (action === "start") {
@@ -80,8 +81,9 @@ function cliBridge(): Plugin {
             }
             mcpHttpState.port = pNum;
             if (typeof payload.active_project === "string") mcpHttpState.active_project = payload.active_project;
+            if (typeof payload.inbox_project === "string") mcpHttpState.inbox_project = payload.inbox_project;
             mcpHttpState.running = true;
-            res.end(JSON.stringify({ running: true, port: pNum, url: `http://127.0.0.1:${pNum}/mcp`, token: mcpHttpState.token, active_project: mcpHttpState.active_project }));
+            res.end(JSON.stringify({ running: true, port: pNum, url: `http://127.0.0.1:${pNum}/mcp`, token: mcpHttpState.token, active_project: mcpHttpState.active_project, inbox_project: mcpHttpState.inbox_project }));
             return;
           }
           if (action === "stop") {
@@ -91,7 +93,8 @@ function cliBridge(): Plugin {
           }
           if (action === "set-project") {
             if (typeof payload.project === "string") mcpHttpState.active_project = payload.project;
-            res.end(JSON.stringify({ active_project: mcpHttpState.active_project }));
+            if (typeof payload.inbox_project === "string") mcpHttpState.inbox_project = payload.inbox_project;
+            res.end(JSON.stringify({ active_project: mcpHttpState.active_project, inbox_project: mcpHttpState.inbox_project }));
             return;
           }
           if (action === "rotate-token") {

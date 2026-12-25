@@ -87,7 +87,8 @@ test("buildClientConfig generates schema-accurate snippets for OpenCode, VS Code
       client: "orchestrator",
       mode: "remote",
       config: DEFAULT_MCP_CONFIG,
-      projectPath: "/tmp/demo.bpdb",
+      projectPath: "/tmp/shared.bpdb",
+      activeProjectPath: "/tmp/active.bpdb",
       disabledTools: [],
       httpUrl: liveUrl,
       httpAuthToken: liveToken,
@@ -97,6 +98,7 @@ test("buildClientConfig generates schema-accurate snippets for OpenCode, VS Code
   assert.equal(orchLive.mcp.url, liveUrl);
   assert.equal(orchLive.mcp.headers.Authorization, expectedAuth);
   assert.equal(orchLive.mcp.routing, "active_open_project");
+  assert.equal(orchLive.activeProjectHint, "/tmp/active.bpdb");
 
   const opencodeLive = JSON.parse(
     buildClientConfig({

@@ -357,9 +357,10 @@ async fn project_delete(project: String, force: Option<bool>) -> Result<Value, S
 fn mcp_http_start(
     port: Option<u16>,
     active_project: Option<String>,
+    inbox_project: Option<String>,
     state: tauri::State<'_, mcp_http::McpHttpState>,
 ) -> Result<Value, String> {
-    state.start(port, active_project)
+    state.start(port, active_project, inbox_project)
 }
 
 #[tauri::command]
@@ -373,8 +374,12 @@ fn mcp_http_status(state: tauri::State<'_, mcp_http::McpHttpState>) -> Value {
 }
 
 #[tauri::command]
-fn mcp_http_set_project(project: String, state: tauri::State<'_, mcp_http::McpHttpState>) -> Value {
-    state.set_project(project)
+fn mcp_http_set_project(
+    project: String,
+    inbox_project: Option<String>,
+    state: tauri::State<'_, mcp_http::McpHttpState>,
+) -> Value {
+    state.set_project(project, inbox_project)
 }
 
 #[tauri::command]

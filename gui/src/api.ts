@@ -120,6 +120,7 @@ export interface McpHttpStatus {
   url: string;
   token: string;
   active_project: string;
+  inbox_project?: string;
   call_count?: number;
 }
 
@@ -148,18 +149,26 @@ async function bridgeMcpHttp<T>(action: string, payload: Record<string, unknown>
 export const mcpHttp = {
   status: (): Promise<McpHttpStatus> =>
     inTauri ? shell<McpHttpStatus>("mcp_http_status") : bridgeMcpHttp<McpHttpStatus>("status"),
-  start: (port?: number, activeProject?: string): Promise<McpHttpStatus> =>
+  start: (port?: number, activeProject?: string, inboxProject?: string): Promise<McpHttpStatus> =>
     inTauri
-      ? shell<McpHttpStatus>("mcp_http_start", { port: port ?? null, activeProject: activeProject ?? project })
-      : bridgeMcpHttp<McpHttpStatus>("start", { port, active_project: activeProject ?? project }),
+      ? shell<McpHttpStatus>("mcp_http_start", {
+          port: port ?? null,
+          activeProject: activeProject ?? project,
+          inboxProject: inboxProject ?? "",
+        })
+      : bridgeMcpHttp<McpHttpStatus>("start", {
+          port,
+          active_project: activeProject ?? project,
+          inbox_project: inboxProject ?? "",
+        }),
   stop: (): Promise<{ running: boolean; port: number; url: string }> =>
     inTauri
       ? shell("mcp_http_stop")
       : bridgeMcpHttp("stop"),
-  setProject: (proj: string): Promise<{ active_project: string }> =>
+  setProject: (proj: string, inboxProject?: string): Promise<{ active_project: string; inbox_project: string }> =>
     inTauri
-      ? shell("mcp_http_set_project", { project: proj })
-      : bridgeMcpHttp("set-project", { project: proj }),
+      ? shell("mcp_http_set_project", { project: proj, inboxProject: inboxProject ?? "" })
+      : bridgeMcpHttp("set-project", { project: proj, inbox_project: inboxProject ?? "" }),
   rotateToken: (): Promise<{ token: string }> =>
     inTauri
       ? shell("mcp_http_rotate_token")

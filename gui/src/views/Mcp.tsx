@@ -142,7 +142,9 @@ export function McpView({ active: _active }: { active: boolean }) {
     url: "http://127.0.0.1:9876/mcp",
     token: "",
     active_project: "",
+    inbox_project: "",
   });
+  const httpInboxProject = app.mcpTargetSettings.mode === "shared" ? app.effectiveMcpProject : "";
   const [httpPortDraft, setHttpPortDraft] = useState("9876");
   const [httpBusy, setHttpBusy] = useState(false);
   const [httpErr, setHttpErr] = useState<string | null>(null);
@@ -1296,14 +1298,18 @@ export function McpView({ active: _active }: { active: boolean }) {
   }, []);
 
   useEffect(() => {
-    if (!app.project) return;
+    if (!app.project && !httpInboxProject) return;
     mcpHttp
-      .setProject(app.project)
+      .setProject(app.project, httpInboxProject)
       .then((res) => {
-        setHttpStatus((cur) => ({ ...cur, active_project: res.active_project }));
+        setHttpStatus((cur) => ({
+          ...cur,
+          active_project: res.active_project,
+          inbox_project: res.inbox_project,
+        }));
       })
       .catch(() => {});
-  }, [app.project]);
+  }, [app.project, httpInboxProject]);
 
   useEffect(() => {
     if (!httpStatus.running) return;
@@ -1354,7 +1360,7 @@ export function McpView({ active: _active }: { active: boolean }) {
           setHttpErr("Port must be an integer between 1024 and 65535.");
           return;
         }
-        const res = await mcpHttp.start(parsed, app.project);
+        const res = await mcpHttp.start(parsed, app.project, httpInboxProject);
         setHttpStatus(res);
         setHttpPortDraft(String(res.port));
         app.toast(`HTTP MCP server listening on ${res.url}`);
@@ -1383,11 +1389,12 @@ export function McpView({ active: _active }: { active: boolean }) {
         mode: snippetMode,
         config: state.config,
         projectPath: app.effectiveMcpProject,
+        activeProjectPath: app.project,
         disabledTools: state.disabledTools,
         httpUrl: httpStatus.url,
         httpAuthToken: httpStatus.token,
       }),
-    [app.effectiveMcpProject, clientId, httpStatus.token, httpStatus.url, snippetMode, state.config, state.disabledTools],
+    [app.effectiveMcpProject, app.project, clientId, httpStatus.token, httpStatus.url, snippetMode, state.config, state.disabledTools],
   );
 
   const sharedServeCmd = useMemo(
@@ -1825,15 +1832,27 @@ export function McpView({ active: _active }: { active: boolean }) {
                 </div>
                 <div className="mcp-endpoint-row">
                   <span className="muted small">Routing</span>
-                  <code className="mono grow ellipsis" title={app.project}>
-                    {projectBaseName(app.project)}
+                  <code className="mono grow ellipsis" title={httpStatus.active_project || app.project}>
+                    {projectBaseName(httpStatus.active_project || app.project)}
                   </code>
                   <span className={`mcp-tag ${app.hasScopeRules ? "ro" : "net"}`}>
                     {app.hasScopeRules ? "Scope configured" : "No scope locked"}
                   </span>
                 </div>
+                <div className="mcp-endpoint-row">
+                  <span className="muted small">Inbox DB</span>
+                  <code
+                    className="mono grow ellipsis"
+                    title={httpStatus.inbox_project || httpStatus.active_project || app.project}
+                  >
+                    {projectBaseName(httpStatus.inbox_project || httpStatus.active_project || app.project)}
+                  </code>
+                  <span className={`mcp-tag ${httpStatus.inbox_project ? "net" : "ro"}`}>
+                    {httpStatus.inbox_project ? "Shared" : "Active project"}
+                  </span>
+                </div>
                 <div className="muted small">
-                  Binds strictly to <code className="mono">127.0.0.1</code> with Bearer auth. Every outbound request still passes through <code className="mono">guard.rs</code> using the currently open project&apos;s engagement scope.
+                  Binds strictly to <code className="mono">127.0.0.1</code> with Bearer auth. Inbox tools (<code className="mono">mcp_inbox_list</code>, <code className="mono">mcp_inbox_clear</code>, <code className="mono">brainproxy://inbox</code>) route to the Inbox DB; all other tools and <code className="mono">guard.rs</code> scope enforcement use the active open project.
                 </div>
               </div>
 
