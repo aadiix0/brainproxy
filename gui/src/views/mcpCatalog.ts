@@ -1586,8 +1586,9 @@ export function buildClientConfig(params: {
   disabledTools: readonly string[];
   httpUrl?: string;
   httpAuthToken?: string;
+  httpTokenFile?: string;
 }): { content: string; language: "json" | "toml"; fileName: string; cliCommand: string } {
-  const { client, mode, config, projectPath, activeProjectPath, disabledTools, httpUrl: overrideUrl, httpAuthToken } = params;
+  const { client, mode, config, projectPath, activeProjectPath, disabledTools, httpUrl: overrideUrl, httpAuthToken, httpTokenFile } = params;
   const proj = projectPath || "engagement.bpdb";
   const activeProj = activeProjectPath || proj;
   const endpoints = buildMcpEndpoints(config);
@@ -1712,6 +1713,7 @@ export function buildClientConfig(params: {
               headers: {
                 Authorization: authHeaderValue,
               },
+              ...(httpTokenFile ? { tokenFile: httpTokenFile } : {}),
               routing: "active_open_project",
             }
           : { command: "brainproxy", args: stdioArgs }),

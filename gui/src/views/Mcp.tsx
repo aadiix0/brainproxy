@@ -141,6 +141,7 @@ export function McpView({ active: _active }: { active: boolean }) {
     port: 9876,
     url: "http://127.0.0.1:9876/mcp",
     token: "",
+    token_file: "",
     active_project: "",
     inbox_project: "",
   });
@@ -1375,8 +1376,12 @@ export function McpView({ active: _active }: { active: boolean }) {
   const handleRotateHttpToken = async () => {
     try {
       const res = await mcpHttp.rotateToken();
-      setHttpStatus((cur) => ({ ...cur, token: res.token }));
-      app.toast("Rotated HTTP MCP bearer token — update your client header");
+      setHttpStatus((cur) => ({
+        ...cur,
+        token: res.token,
+        token_file: res.token_file ?? cur.token_file,
+      }));
+      app.toast("Rotated HTTP MCP bearer token — update your client header or re-read token file");
     } catch (e) {
       app.toast(e instanceof Error ? e.message : "Failed to rotate token", "error");
     }
@@ -1392,9 +1397,21 @@ export function McpView({ active: _active }: { active: boolean }) {
         activeProjectPath: app.project,
         disabledTools: state.disabledTools,
         httpUrl: httpStatus.url,
-        httpAuthToken: httpStatus.token,
+        httpAuthToken: showHttpToken ? httpStatus.token : undefined,
+        httpTokenFile: httpStatus.token_file,
       }),
-    [app.effectiveMcpProject, app.project, clientId, httpStatus.token, httpStatus.url, snippetMode, state.config, state.disabledTools],
+    [
+      app.effectiveMcpProject,
+      app.project,
+      clientId,
+      httpStatus.token,
+      httpStatus.token_file,
+      httpStatus.url,
+      showHttpToken,
+      snippetMode,
+      state.config,
+      state.disabledTools,
+    ],
   );
 
   const sharedServeCmd = useMemo(
@@ -1830,6 +1847,25 @@ export function McpView({ active: _active }: { active: boolean }) {
                     Rotate
                   </button>
                 </div>
+                {httpStatus.token_file && (
+                  <div className="mcp-endpoint-row">
+                    <span className="muted small">Token file</span>
+                    <code className="mono grow ellipsis" title={httpStatus.token_file}>
+                      {httpStatus.token_file}
+                    </code>
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() =>
+                        void copyText(httpStatus.token_file ?? "").then(() =>
+                          flashCopied("http-tok-file", "Copied token file path"),
+                        )
+                      }
+                    >
+                      {copiedTag === "http-tok-file" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                )}
                 <div className="mcp-endpoint-row">
                   <span className="muted small">Routing</span>
                   <code className="mono grow ellipsis" title={httpStatus.active_project || app.project}>

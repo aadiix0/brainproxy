@@ -2,9 +2,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "node:zlib";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { resolve, join } from "node:path";
-import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { resolve, join, dirname } from "node:path";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, renameSync, writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { requestFileArg, withRequestFile } from "./src/requestFiles.ts";
@@ -46,10 +46,47 @@ function cliBridge(): Plugin {
         const local = server.resolvedUrls?.local[0] ?? "http://127.0.0.1:5173/";
         server.config.logger.info(`  brainproxy dev bridge: open ${local}#bridge=${token}`);
       };
+      const mcpTokenFile = (() => {
+        const base =
+          process.env.BRAINPROXY_HOME ||
+          (process.env.XDG_DATA_HOME ? join(process.env.XDG_DATA_HOME, "brainproxy") : "") ||
+          (process.platform === "win32" && process.env.APPDATA ? join(process.env.APPDATA, "brainproxy") : "") ||
+          join(homedir(), ".local", "share", "brainproxy");
+        return join(base, "mcp-http-token");
+      })();
+      const isValidMcpToken = (t: string) => /^[0-9a-fA-F]{32,256}$/.test(t);
+      const writeMcpToken = (filePath: string, value: string) => {
+        try {
+          if (existsSync(filePath) && lstatSync(filePath).isSymbolicLink()) return false;
+          mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+          const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+          writeFileSync(tmp, value, { mode: 0o600 });
+          try { chmodSync(tmp, 0o600); } catch {}
+          renameSync(tmp, filePath);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const loadOrCreateMcpToken = (filePath: string) => {
+        try {
+          if (existsSync(filePath)) {
+            const st = lstatSync(filePath);
+            if (!st.isSymbolicLink() && st.isFile()) {
+              const raw = readFileSync(filePath, "utf8").trim();
+              if (isValidMcpToken(raw)) return raw;
+            }
+          }
+        } catch {}
+        const created = randomBytes(32).toString("hex");
+        writeMcpToken(filePath, created);
+        return created;
+      };
       const mcpHttpState = {
         running: false,
         port: 9876,
-        token: randomBytes(32).toString("hex"),
+        token: loadOrCreateMcpToken(mcpTokenFile),
+        token_file: mcpTokenFile,
         active_project: "",
         inbox_project: "",
         nextSeq: 1,
@@ -69,7 +106,7 @@ function cliBridge(): Plugin {
           res.setHeader("content-type", "application/json");
           const url = `http://127.0.0.1:${mcpHttpState.port}/mcp`;
           if (action === "status") {
-            res.end(JSON.stringify({ running: mcpHttpState.running, port: mcpHttpState.port, url, token: mcpHttpState.token, active_project: mcpHttpState.active_project, inbox_project: mcpHttpState.inbox_project, call_count: mcpHttpState.calls.length }));
+            res.end(JSON.stringify({ running: mcpHttpState.running, port: mcpHttpState.port, url, token: mcpHttpState.token, token_file: mcpHttpState.token_file, active_project: mcpHttpState.active_project, inbox_project: mcpHttpState.inbox_project, call_count: mcpHttpState.calls.length }));
             return;
           }
           if (action === "start") {
@@ -83,7 +120,7 @@ function cliBridge(): Plugin {
             if (typeof payload.active_project === "string") mcpHttpState.active_project = payload.active_project;
             if (typeof payload.inbox_project === "string") mcpHttpState.inbox_project = payload.inbox_project;
             mcpHttpState.running = true;
-            res.end(JSON.stringify({ running: true, port: pNum, url: `http://127.0.0.1:${pNum}/mcp`, token: mcpHttpState.token, active_project: mcpHttpState.active_project, inbox_project: mcpHttpState.inbox_project }));
+            res.end(JSON.stringify({ running: true, port: pNum, url: `http://127.0.0.1:${pNum}/mcp`, token: mcpHttpState.token, token_file: mcpHttpState.token_file, active_project: mcpHttpState.active_project, inbox_project: mcpHttpState.inbox_project }));
             return;
           }
           if (action === "stop") {
@@ -99,7 +136,8 @@ function cliBridge(): Plugin {
           }
           if (action === "rotate-token") {
             mcpHttpState.token = randomBytes(32).toString("hex");
-            res.end(JSON.stringify({ token: mcpHttpState.token }));
+            const persisted = writeMcpToken(mcpHttpState.token_file, mcpHttpState.token);
+            res.end(JSON.stringify({ token: mcpHttpState.token, token_file: mcpHttpState.token_file, persisted }));
             return;
           }
           if (action === "calls") {

@@ -119,6 +119,7 @@ export interface McpHttpStatus {
   port: number;
   url: string;
   token: string;
+  token_file?: string;
   active_project: string;
   inbox_project?: string;
   call_count?: number;
@@ -169,7 +170,7 @@ export const mcpHttp = {
     inTauri
       ? shell("mcp_http_set_project", { project: proj, inboxProject: inboxProject ?? "" })
       : bridgeMcpHttp("set-project", { project: proj, inbox_project: inboxProject ?? "" }),
-  rotateToken: (): Promise<{ token: string }> =>
+  rotateToken: (): Promise<{ token: string; token_file?: string; persisted?: boolean }> =>
     inTauri
       ? shell("mcp_http_rotate_token")
       : bridgeMcpHttp("rotate-token"),

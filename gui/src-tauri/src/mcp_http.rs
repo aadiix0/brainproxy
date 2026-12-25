@@ -1,7 +1,8 @@
 //! Burp-style localhost HTTP MCP server for the desktop app.
 //!
 //! Binds strictly to `127.0.0.1:<port>`, validates `Host` against localhost (blocking DNS
-//! rebinding), and requires a random per-session Bearer token on `POST /mcp`. Every valid
+//! rebinding), and requires a persisted Bearer token (saved owner-only in the per-user
+//! brainproxy data directory and updated on rotation) on `POST /mcp`. Every valid
 //! JSON-RPC 2.0 request is forwarded to `brainproxy --project <target> mcp serve`, where
 //! `active_project` is updated live whenever the user opens or switches a project in the GUI.
 //! When `inbox_project` is configured (Shared Universal DB mode), only inbox operations
@@ -12,9 +13,11 @@
 
 use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -38,6 +41,7 @@ struct Inner {
     running: bool,
     port: u16,
     token: Arc<Mutex<String>>,
+    token_file: PathBuf,
     active_project: Arc<Mutex<String>>,
     inbox_project: Arc<Mutex<String>>,
     stop: Option<Arc<AtomicBool>>,
@@ -49,13 +53,112 @@ struct CallLog {
     entries: VecDeque<Value>,
 }
 
+const TOKEN_FILE_NAME: &str = "mcp-http-token";
+
+/// Same per-user data directory convention as `crates/cli/src/proxy_cmd.rs::resolve_home`.
+fn default_token_file_path() -> PathBuf {
+    let home = std::env::var_os("BRAINPROXY_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("brainproxy")))
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .filter(|_| cfg!(windows))
+                .filter(|v| !v.is_empty())
+                .map(|d| PathBuf::from(d).join("brainproxy"))
+        })
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".local/share/brainproxy")))
+        .unwrap_or_else(|| PathBuf::from(".brainproxy"));
+    home.join(TOKEN_FILE_NAME)
+}
+
+fn is_valid_token(tok: &str) -> bool {
+    (32..=256).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_token_file(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    is_valid_token(trimmed).then(|| trimmed.to_string())
+}
+
+fn write_token_file(path: &Path, token: &str) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write MCP token to a symlink",
+            ));
+        }
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut dir_builder = DirBuilder::new();
+        dir_builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir_builder.mode(0o700);
+        }
+        dir_builder.create(parent)?;
+    }
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let tmp = path.with_file_name(format!("{TOKEN_FILE_NAME}.tmp-{}-{stamp}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(token.as_bytes())?;
+        f.flush()?;
+        let _ = f.sync_all();
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+fn load_or_create_token_at(path: &Path) -> String {
+    if let Some(existing) = read_token_file(path) {
+        return existing;
+    }
+    let next = random_token();
+    let _ = write_token_file(path, &next);
+    next
+}
+
 impl Default for McpHttpState {
     fn default() -> Self {
+        let token_file = default_token_file_path();
+        let token = load_or_create_token_at(&token_file);
         Self {
             inner: Mutex::new(Inner {
                 running: false,
                 port: DEFAULT_PORT,
-                token: Arc::new(Mutex::new(random_token())),
+                token: Arc::new(Mutex::new(token)),
+                token_file,
                 active_project: Arc::new(Mutex::new(String::new())),
                 inbox_project: Arc::new(Mutex::new(String::new())),
                 stop: None,
@@ -177,6 +280,7 @@ impl McpHttpState {
                 "port": inner.port,
                 "url": url_for(inner.port),
                 "token": token,
+                "token_file": inner.token_file.to_string_lossy(),
                 "active_project": ap,
                 "inbox_project": ip,
             }));
@@ -222,6 +326,7 @@ impl McpHttpState {
             "port": chosen,
             "url": url_for(chosen),
             "token": token,
+            "token_file": inner.token_file.to_string_lossy(),
             "active_project": ap,
             "inbox_project": ip,
         }))
@@ -251,6 +356,7 @@ impl McpHttpState {
             "port": inner.port,
             "url": url_for(inner.port),
             "token": token,
+            "token_file": inner.token_file.to_string_lossy(),
             "active_project": ap,
             "inbox_project": ip,
             "call_count": call_count,
@@ -273,9 +379,14 @@ impl McpHttpState {
     pub fn rotate_token(&self) -> Value {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let next = random_token();
+        let persisted = write_token_file(&inner.token_file, &next).is_ok();
         let mut tok = inner.token.lock().unwrap_or_else(|e| e.into_inner());
         *tok = next.clone();
-        json!({ "token": next })
+        json!({
+            "token": next,
+            "token_file": inner.token_file.to_string_lossy(),
+            "persisted": persisted,
+        })
     }
 
     pub fn calls_since(&self, since_seq: u64) -> Value {
@@ -637,6 +748,38 @@ mod tests {
         assert!(constant_time_eq(&t1, &t1));
         assert!(!constant_time_eq(&t1, &t2));
         assert!(!constant_time_eq("", ""));
+    }
+
+    #[test]
+    fn token_persists_across_reload_and_updates_on_rotation() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("bp-mcp-tok-test-{}-{stamp}", std::process::id()));
+        let token_path = dir.join("mcp-http-token");
+
+        let first = load_or_create_token_at(&token_path);
+        assert!(is_valid_token(&first));
+        let reloaded = load_or_create_token_at(&token_path);
+        assert_eq!(first, reloaded);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(&token_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let rotated = random_token();
+        write_token_file(&token_path, &rotated).unwrap();
+        assert_ne!(first, rotated);
+        assert_eq!(load_or_create_token_at(&token_path), rotated);
+
+        // Corrupted token file is safely replaced.
+        fs::write(&token_path, "not-a-valid-token").unwrap();
+        let regenerated = load_or_create_token_at(&token_path);
+        assert!(is_valid_token(&regenerated));
+        assert_ne!(regenerated, "not-a-valid-token");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

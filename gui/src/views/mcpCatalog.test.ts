@@ -92,13 +92,30 @@ test("buildClientConfig generates schema-accurate snippets for OpenCode, VS Code
       disabledTools: [],
       httpUrl: liveUrl,
       httpAuthToken: liveToken,
+      httpTokenFile: "/home/user/.local/share/brainproxy/mcp-http-token",
     }).content,
   );
   assert.equal(orchLive.mcp.transport, "http");
   assert.equal(orchLive.mcp.url, liveUrl);
   assert.equal(orchLive.mcp.headers.Authorization, expectedAuth);
+  assert.equal(orchLive.mcp.tokenFile, "/home/user/.local/share/brainproxy/mcp-http-token");
   assert.equal(orchLive.mcp.routing, "active_open_project");
   assert.equal(orchLive.activeProjectHint, "/tmp/active.bpdb");
+
+  const orchRedacted = JSON.parse(
+    buildClientConfig({
+      client: "orchestrator",
+      mode: "remote",
+      config: DEFAULT_MCP_CONFIG,
+      projectPath: "/tmp/shared.bpdb",
+      activeProjectPath: "/tmp/active.bpdb",
+      disabledTools: [],
+      httpUrl: liveUrl,
+      httpTokenFile: "/home/user/.local/share/brainproxy/mcp-http-token",
+    }).content,
+  );
+  assert.equal(orchRedacted.mcp.headers.Authorization, "Bearer <BRAINPROXY_MCP_TOKEN>");
+  assert.equal(orchRedacted.mcp.tokenFile, "/home/user/.local/share/brainproxy/mcp-http-token");
 
   const opencodeLive = JSON.parse(
     buildClientConfig({
